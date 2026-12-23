@@ -14,6 +14,7 @@
 #include "main/xgl_2.h"
 #include "main/xgl_matrix_stack.h"
 #include "main/xzSegmentBox.h"
+#include "x3_cheats.h"
 
 /* The part of the buffer that the path agent tables took on the console, which x3_pathAgentSystemInitBuffer is given.
  */
@@ -36,7 +37,6 @@ static u8 sPlayerMotionTable[32];
 static u8 sPathTablesReserve[PATH_TABLES_RESERVE_BYTES];
 /* The work block of the handlers (at 0x70003F10 of the scratchpad on the console). */
 static FieldAiWorkBlock sWorkBlock;
-static s32 gWarningOffFrames[2];
 
 /* The actor a binding stands for. The binding keeps a reference number of it (x3_sb_ref). */
 XenoActor *x3_slotBindingActor(const SlotBinding *binding) {
@@ -702,14 +702,14 @@ void x3_fieldAiSetPlayerActor(XenoActor *actor) {
     x3_gFieldAiWork[0].playerActor = actor;
 }
 
-/* Sets the warning counter (gWarningOffFrames[0]): while it runs, no character notices the player. */
+/* Sets the warning counter (x3_gFieldAiWork[0].warningFrames): while it runs, no character notices the player. */
 void x3_warningOffFramesSet(s32 pendingCount) {
-    gWarningOffFrames[0] = pendingCount;
+    x3_gFieldAiWork[0].warningFrames = pendingCount;
 }
 
-/* Returns the warning counter (gWarningOffFrames[0]). */
+/* Returns the warning counter (x3_gFieldAiWork[0].warningFrames). */
 s32 x3_warningOffFramesGet(void) {
-    return gWarningOffFrames[0];
+    return x3_gFieldAiWork[0].warningFrames;
 }
 
 /* Sums the first summedLength bytes of gSectionOffsetBytes (at most 10): the offset a record section starts from. */
@@ -911,6 +911,9 @@ s32 x3_fieldAiWarningOn(void) {
 
 /* Sets bit 2 of the frame requests of the field AI. */
 void x3_npcRaiseWarning(void) {
+    if (x3_cheat_enemies_ignore()) {
+        return;
+    }
     x3_gFieldAiWork[0].frameRequests = x3_gFieldAiWork[0].frameRequests | 2;
 }
 
@@ -1635,6 +1638,15 @@ void x3_npcSenseCheck(void) {
 
     work = x3_fieldAiWorkBlockGet();
     keyModel = x3_RgDispModelFindByKey(0);
+    if (x3_cheat_enemies_ignore() && work != 0 && work->actorRef != 0 &&
+        (work->actorRef->bindingBits & 0x02000000) != 0) {
+        work->request = x3_fieldAiCurrentRecordGet();
+        sense = (SenseRequest *)work->request;
+        if (sense != 0) {
+            sense->issuedBits = 0;
+        }
+        return;
+    }
     if (x3_warningOffFramesGet() != 0) {
         return;
     }

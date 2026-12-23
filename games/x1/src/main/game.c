@@ -247,6 +247,7 @@ extern void x1_UwamonoBgmFadeOut(void);
 extern void x1_ACT_init(void);
 extern void x1_XTK_setWindowOwner(void *owner);
 extern void x1_ResetShootSys(void);
+extern void x1_KowareLoadedAt(const Vector4 *position);
 extern void x1_Player_System_Init(Actor *player_actor);
 extern void x1_SCRIPT_incCfTime(void);
 extern int x1_SCRIPT_sceneChangeTimeGet(void);
@@ -260,7 +261,7 @@ extern void x1_battleProc(void);
 extern int x1_battleRetCodeGet(void);
 extern int x1_WindowTexLoad(unsigned char *buffer, unsigned int request);
 extern void x1_CallMethod_I(const char *name, int argument);
-extern int x1_Enemy_After_Battle(int result);
+extern void x1_Enemy_After_Battle(int result);
 extern void x1_Actor_LookAt_Init(Actor *actors);
 extern void x1_Actor_LookAt(Actor *x1_actor);
 extern void x1_ACT_updateSequence(Actor *x1_actor);
@@ -1354,8 +1355,6 @@ static void FieldMapPartsShow(void) {
         x1_UwamonoPartsShow();
     }
 }
-/* The length of the piece that the field loop advanced last, 1 after a loop of whole frames. */
-static float sFieldPieceBefore = 1.0f;
 static int sFieldFreeze = -1; /* X1_STEP_FREEZE */
 
 void x1_GameDrawSync(void) {
@@ -2083,6 +2082,7 @@ void x1_Game(void) {
         position_dst = (Quadword *)&player->position;
         x1_Java_xeno_util_Runtime_jump_sub(x1_GameLoopState.current_event_id, -1);
         QuadwordCopy(position_dst, &x1_GameLoopState.saved_actor_position);
+        x1_KowareLoadedAt(&player->position);
         x1_GameLoopState.camera_flags |= 0xa0;
     } else {
         x1_Java_xeno_util_Runtime_jump_sub(x1_GameLoopState.current_event_id, -1);
@@ -2100,8 +2100,7 @@ void x1_Game(void) {
         for (piece = 0; piece < piece_count && !leave; piece++) {
             x1_Step = pieces[piece];
             x1_StepUndrawn = (piece < piece_count - 1);
-            x1_StepSince = sFieldPieceBefore;
-            sFieldPieceBefore = x1_Step.dt;
+            x1_StepSince = x1_Step.dt;
             /* A developer's check (the environment variable X1_STEP_FREEZE): no time goes by on a
              * piece that starts no logic frame, so a frame made of such pieces must show the
              * picture before it. A picture that differs points at something that advances once
@@ -2133,6 +2132,8 @@ void x1_Game(void) {
             }
             x1_nmlModelSendPauseSignal(x1_GameLoopState.flags & GAME_FLAG_PAUSE);
             x1_SCRIPT_sceneChangeTimeDec();
+            const uint32_t camera_cuts_before = x1_frame_camera_cuts();
+
             x1_Disp_Homing();
             if (x1_GameLoopState.status != 0) {
                 x1_GameLoopState.status--;
@@ -2151,9 +2152,13 @@ void x1_Game(void) {
                 break;
             }
             x1_xglTaskExecute(x1_GameLoopState.scheduler);
-            x1_FieldStepShow();
+            if (x1_frame_camera_cuts() == camera_cuts_before) {
+                x1_FieldStepShow();
+            }
             x1_xglStudioFlushActiveCamera();
-            x1_ACT_stepMotionMoved();
+            if (x1_frame_camera_cuts() == camera_cuts_before) {
+                x1_ACT_stepMotionMoved();
+            }
             FieldMapPartsShow();
             /* What the logic frame printed shows on the frames up to the next one too. */
             x1_xglFontTickEnd();

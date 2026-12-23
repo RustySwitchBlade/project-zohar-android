@@ -61,17 +61,20 @@ enum {
     ZP_EVENT_FOCUS_LOST,
     ZP_EVENT_RESIZED,         /* a = drawable width, b = drawable height */
     ZP_EVENT_DISPLAY_CHANGED, /* the window moved to another display or displays changed */
-    ZP_EVENT_KEY_DOWN,        /* a = scancode, b = repeat flag, c = 1 while an Alt key is held */
+    ZP_EVENT_KEY_DOWN,        /* a = scancode, b = repeat flag, c = the modifier keys held (ZP_KEY_MOD_) */
     ZP_EVENT_KEY_UP,          /* a = scancode */
     ZP_EVENT_TEXT,            /* text holds UTF-8 */
     ZP_EVENT_MOUSE_MOVE,      /* x, y in drawable pixels, dx, dy the motion since the last one */
     ZP_EVENT_MOUSE_BUTTON,    /* a = button (1 left, 2 middle, 3 right), b = down flag */
     ZP_EVENT_MOUSE_WHEEL,     /* x, y = amounts */
-    ZP_EVENT_GAMEPAD_ADDED,   /* a = device id, text = model (zp_gamepad_model) */
+    ZP_EVENT_GAMEPAD_ADDED,   /* a = device id, b = player index + 1 (0 when unknown), text = model (zp_gamepad_model) */
     ZP_EVENT_GAMEPAD_REMOVED, /* a = device id */
     ZP_EVENT_GAMEPAD_BUTTON,  /* a = device id, b = button, c = down flag */
     ZP_EVENT_GAMEPAD_AXIS     /* a = device id, b = axis, c = value -32768..32767 */
 };
+
+/* The modifier keys held when a key went down (c of ZP_EVENT_KEY_DOWN). AltGr counts as Control and Alt. */
+enum { ZP_KEY_MOD_ALT = 1, ZP_KEY_MOD_CTRL = 2, ZP_KEY_MOD_SHIFT = 4, ZP_KEY_MOD_GUI = 8 };
 
 typedef struct ZpEvent {
     int type;
@@ -143,6 +146,8 @@ bool zp_in_gamescope(void);
 /* False while nothing of the window can be seen: it is minimised, hidden or wholly covered. A
  * program has no picture to draw then. */
 bool zp_window_shown(ZpWindow *w);
+/* Whether the window currently holds keyboard/input focus. */
+bool zp_window_focused(ZpWindow *w);
 /* The platform library's own window object, for code that must hand it on (the debug overlay). */
 void *zp_window_library_handle(ZpWindow *w);
 void zp_window_text_input(ZpWindow *w, bool enabled);
@@ -154,6 +159,8 @@ bool zp_window_relative_mouse(ZpWindow *w);
 /* The shape of the pointer over the application's windows. */
 enum { ZP_CURSOR_DEFAULT = 0, ZP_CURSOR_POINTER = 1, ZP_CURSOR_TEXT = 2 };
 void zp_set_cursor(int cursor);
+/* Shows or hides the mouse cursor while it is over the application's windows. */
+void zp_set_cursor_visible(bool visible);
 
 int zp_display_list(ZpDisplayInfo *out, int max); /* returns the number of displays */
 int zp_display_modes(int display, ZpDisplayMode *out, int max);
@@ -172,6 +179,16 @@ int zp_gamepad_model(int device, char *out, size_t size);
  * buttons are called (the bottom face button is A on one, Cross on another). */
 enum { ZP_GAMEPAD_GENERIC = 0, ZP_GAMEPAD_XBOX = 1, ZP_GAMEPAD_SHAPES = 2, ZP_GAMEPAD_NINTENDO = 3 };
 int zp_gamepad_family(int device);
+/* The platform's player index for a gamepad (0 for player 1, 1 for player 2, ...), or -1 when
+ * unknown. Follows XInput user indices and Steam Input virtual gamepad slots when available. */
+int zp_gamepad_player_index(int device);
+/* Whether gamepad button and axis events are delivered while no window of the program has the
+ * focus. Off by default. */
+void zp_gamepad_set_background_events(bool allow);
+bool zp_gamepad_background_events(void);
+/* Opts out of OS background CPU/timer throttling (e.g. Windows 11 EcoQoS and unfocused timer
+ * resolution throttling) while a game session is configured to keep running unfocused. */
+void zp_set_background_execution(bool keep_active);
 
 /* Returns 1 and fills out when an event was waiting, 0 otherwise. */
 int zp_poll_event(ZpEvent *out);
@@ -223,6 +240,10 @@ void zp_wall_clock_fix(const ZpDateTime *at);
 
 /* Writes the folder with a trailing separator, creating it if needed. */
 int zp_path(int which, char *out, size_t size);
+/* Writes the path of an installed sans-serif system font with broad Unicode coverage (Greek,
+ * Cyrillic, symbols) for fallback glyph rendering, or returns Z_ERROR_NOT_FOUND when none is
+ * found. */
+int zp_system_fallback_font(char *out, size_t size);
 /* The languages the user prefers in the system's settings, best first, as ISO 639 codes with an
  * optional region after an underscore ("es", "pt_BR"), separated by commas. Empty when the
  * system names none. */

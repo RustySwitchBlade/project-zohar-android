@@ -816,7 +816,7 @@ bool zdbg_freecam_event(const ZpEvent *event, int phase) {
     State &s = g();
     std::lock_guard<std::recursive_mutex> lock(s.mutex);
     /* The gamepad's sticks are followed whether the camera is on or not, to give them back. */
-    if (event->type == ZP_EVENT_GAMEPAD_AXIS && phase == ZDBG_FREECAM_AFTER_OVERLAY)
+    if (event->type == ZP_EVENT_GAMEPAD_AXIS && phase == ZDBG_FREECAM_BEFORE_OVERLAY)
         s.axes[{event->a, event->b}] = event->c;
     if (event->type == ZP_EVENT_GAMEPAD_REMOVED) {
         for (auto it = s.axes.begin(); it != s.axes.end();)
@@ -824,6 +824,10 @@ bool zdbg_freecam_event(const ZpEvent *event, int phase) {
     }
     if (event->type == ZP_EVENT_FOCUS_LOST) {
         release(s);
+        if (!zp_gamepad_background_events()) {
+            for (auto &entry : s.axes)
+                entry.second = 0;
+        }
         return false;
     }
     /* A key let go is let go for the camera whoever uses the event. */
@@ -932,8 +936,10 @@ void zdbg_freecam_turn(uint64_t now_ns, bool input_blocked) {
     }
     if (!zdbg_freecam_active())
         return;
-    if (input_blocked)
+    if (input_blocked) {
         release(s);
+        return;
+    }
     if (!(dt > 0.0f))
         return;
     if (dt > kMaxStep)

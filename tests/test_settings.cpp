@@ -5,6 +5,7 @@
 #include "autosave.h"
 #include "debug_wiring.h"
 #include "display.h"
+#include "achievement_options.h"
 #include "field_options.h"
 #include "input_options.h"
 #include "mods.h"
@@ -90,6 +91,8 @@ int main(int argc, char **argv) {
     autosave_register_options(r, &autosave_options);
     FieldOptions field_options;
     field_register_options(r, &field_options);
+    AchievementOptions achievement_options;
+    achievement_register_options(r, &achievement_options);
     ZTEST_CHECK(!zcfg_get_bool(debug.tester_tools)); /* the tools that change the game are off at first */
     /* Options of the kinds a game registers. */
     ZcfgMeta now = {"settings.game.test.fix.a", ZCFG_APPLY_NEXT_SCENE};
@@ -101,10 +104,10 @@ int main(int argc, char **argv) {
     ui_register_option_strings(r);
 
     /* ---- The category and section of each option ---- */
-    const char *const order[] = {"display", "graphics", "audio", "input", "game", "ui", "mods", "advanced"};
-    for (int i = 0; i < 8; i++)
+    const char *const order[] = {"display", "graphics", "audio", "input", "game", "ui", "mods", "advanced", "achievements"};
+    for (int i = 0; i < 9; i++)
         ZTEST_CHECK_STR(zsettings_group_id(i), order[i]);
-    ZTEST_CHECK(zsettings_group_id(8) == nullptr);
+    ZTEST_CHECK(zsettings_group_id(9) == nullptr);
     /* The texture levels and the anisotropy: choices beside the other graphics options, both off by default. */
     ZTEST_CHECK_STR(place(display.mipmaps).c_str(), "graphics/quality");
     ZTEST_CHECK_STR(place(display.anisotropy).c_str(), "graphics/quality");
@@ -147,14 +150,19 @@ int main(int argc, char **argv) {
     ZTEST_CHECK(zsettings_listed(autosave_options.minutes));
     ZTEST_CHECK(zsettings_enabled(r, autosave_options.minutes));
     ZTEST_CHECK(!zcfg_get_bool(field_options.quick_heal)); /* off by default, as the original */
+    ZTEST_CHECK(!zcfg_get_bool(field_options.fast_text));  /* off by default, as the original */
     ZTEST_CHECK(zcfg_get_bool(field_options.quick_heal_notice));
+    ZTEST_CHECK(zcfg_get_bool(field_options.quick_heal_confirm));
     ZTEST_CHECK_STR(zcfg_enum_name(field_options.quick_heal_priority, zcfg_get_int(field_options.quick_heal_priority)),
                     "items");
-    for (ZcfgOption *o : {field_options.quick_heal, field_options.quick_heal_priority, field_options.quick_heal_notice}) {
+    for (ZcfgOption *o : {field_options.fast_text, field_options.quick_heal, field_options.quick_heal_priority,
+                          field_options.quick_heal_notice, field_options.quick_heal_confirm}) {
         ZTEST_CHECK(zsettings_listed(o));
         ZTEST_CHECK_STR(place(o).c_str(), "game/field");
     }
-    for (ZcfgOption *o : {field_options.quick_heal_priority, field_options.quick_heal_notice}) {
+    ZTEST_CHECK(!zsettings_dependent(field_options.fast_text) && zsettings_enabled(r, field_options.fast_text));
+    for (ZcfgOption *o :
+         {field_options.quick_heal_priority, field_options.quick_heal_notice, field_options.quick_heal_confirm}) {
         ZTEST_CHECK(zsettings_dependent(o) && !zsettings_enabled(r, o));
         zcfg_set_bool(field_options.quick_heal, true);
         ZTEST_CHECK(zsettings_enabled(r, o));
@@ -192,19 +200,61 @@ int main(int argc, char **argv) {
         ZTEST_CHECK(gameplay_tab > ZSETTINGS_PAGE_TAB_GAME);
         zcfg_set_bool(field_options.quick_heal, true);
         int n = zsettings_page_rows(r, gameplay_tab, rows, 64);
+        ZTEST_CHECK(has_row(rows, n, field_options.fast_text));
         ZTEST_CHECK(has_row(rows, n, field_options.quick_heal));
         ZTEST_CHECK(has_row(rows, n, field_options.quick_heal_priority));
         ZTEST_CHECK(has_row(rows, n, field_options.quick_heal_notice));
+        ZTEST_CHECK(has_row(rows, n, field_options.quick_heal_confirm));
         ZTEST_CHECK(!has_row(rows, n, game_bool));
         zcfg_reset(field_options.quick_heal);
         n = zsettings_page_rows(r, gameplay_tab, rows, 64);
+        ZTEST_CHECK(has_row(rows, n, field_options.fast_text));
         ZTEST_CHECK(has_row(rows, n, field_options.quick_heal));
         ZTEST_CHECK(!has_row(rows, n, field_options.quick_heal_priority));
         ZTEST_CHECK(!has_row(rows, n, field_options.quick_heal_notice));
+        ZTEST_CHECK(!has_row(rows, n, field_options.quick_heal_confirm));
     }
     zcfg_set_bool(autosave_options.enabled, false);
     ZTEST_CHECK(!zsettings_enabled(r, autosave_options.minutes) && !zsettings_enabled(r, autosave_options.notice));
     zcfg_reset(autosave_options.enabled);
+
+    /* ---- Achievements: category, unlisted user, and chained enable rules ---- */
+    ZTEST_CHECK(!zcfg_get_bool(achievement_options.enabled));
+    ZTEST_CHECK_STR(place(achievement_options.enabled).c_str(), "achievements/");
+    ZTEST_CHECK(!zsettings_listed(achievement_options.user));
+    ZTEST_CHECK(zsettings_listed(achievement_options.enabled));
+    ZTEST_CHECK(!ui_option_description(achievement_options.enabled).empty());
+    for (ZcfgOption *o : {achievement_options.popups, achievement_options.position, achievement_options.indicators,
+                          achievement_options.indicator_position, achievement_options.progress,
+                          achievement_options.progress_position, achievement_options.sound}) {
+        ZTEST_CHECK(zsettings_listed(o));
+        ZTEST_CHECK_STR(place(o).c_str(), "achievements/show");
+        ZTEST_CHECK(!ui_option_description(o).empty());
+        ZTEST_CHECK(zsettings_dependent(o) && !zsettings_enabled(r, o));
+    }
+    zcfg_set_bool(achievement_options.enabled, true);
+    for (ZcfgOption *o : {achievement_options.popups, achievement_options.position, achievement_options.indicators,
+                          achievement_options.indicator_position, achievement_options.progress,
+                          achievement_options.progress_position, achievement_options.sound})
+        ZTEST_CHECK(zsettings_enabled(r, o));
+    /* Turning off popups disables both popup_position and sound; indicators and progress stay enabled. */
+    zcfg_set_bool(achievement_options.popups, false);
+    ZTEST_CHECK(!zsettings_enabled(r, achievement_options.position));
+    ZTEST_CHECK(!zsettings_enabled(r, achievement_options.sound));
+    ZTEST_CHECK(zsettings_enabled(r, achievement_options.indicator_position));
+    ZTEST_CHECK(zsettings_enabled(r, achievement_options.progress_position));
+    zcfg_set_bool(achievement_options.indicators, false);
+    ZTEST_CHECK(!zsettings_enabled(r, achievement_options.indicator_position));
+    zcfg_set_bool(achievement_options.progress, false);
+    ZTEST_CHECK(!zsettings_enabled(r, achievement_options.progress_position));
+    zcfg_reset(achievement_options.popups);
+    zcfg_reset(achievement_options.indicators);
+    zcfg_reset(achievement_options.progress);
+    zcfg_reset(achievement_options.enabled);
+    for (ZcfgOption *o : {achievement_options.popups, achievement_options.position, achievement_options.indicators,
+                          achievement_options.indicator_position, achievement_options.progress,
+                          achievement_options.progress_position, achievement_options.sound})
+        ZTEST_CHECK(!zsettings_enabled(r, o));
 
     /* ---- Labels, descriptions and choices in English ---- */
     ZTEST_CHECK_STR(ui_option_label(display.vsync).c_str(), "VSync");
@@ -304,6 +354,13 @@ int main(int argc, char **argv) {
     zi_set_actions(nullptr, 0); /* the console pad's controls, which the game module's equal */
     ui_register_option_strings(r);
     /* The test's own options are not the program's: their keys are the only ones allowed to lack. */
+    /* The English texts of the program, as the app loads them (app/strings/english.cpp): without them
+     * every key of the program would be unknown here, and only the test's own would be known. */
+    int english_problems = 0;
+    std::string english = read_file(source + "/app/lang/en.toml");
+    ZTEST_CHECK(!english.empty());
+    zstr_add_text(english.data(), english.size(), count_problem, &english_problems);
+    ZTEST_CHECK_EQ(english_problems, 0);
     int problems = 0;
     zstr_check_file((source + "/app/lang/es.toml").c_str(), count_problem, &problems);
     int test_keys = 0;
@@ -330,8 +387,15 @@ int main(int argc, char **argv) {
     ZTEST_CHECK_STR(ui_option_description(game_bool).c_str(), "A fix of the test game.");
     ZTEST_CHECK_STR(ui_text("settings.group.display"), "Pantalla");
     ZTEST_CHECK_STR(ui_text("settings.group.graphics"), "Gráficos");
+    ZTEST_CHECK_STR(ui_option_label(input.swap_confirm).c_str(), "Intercambiar Aceptar y Cancelar en el juego");
+    ZTEST_CHECK_STR(ui_option_label(input.launcher_swap_confirm).c_str(),
+                    "Intercambiar Aceptar y Cancelar en el lanzador");
+    ZTEST_CHECK_STR(ui_option_label(input.background_gamepad).c_str(), "Mando en segundo plano");
     zcfg_set_string(language, "en");
     ZTEST_CHECK_STR(ui_text("launcher.play"), "Play");
+    ZTEST_CHECK_STR(ui_option_label(input.swap_confirm).c_str(), "Swap Confirm and Cancel in-game");
+    ZTEST_CHECK_STR(ui_option_label(input.launcher_swap_confirm).c_str(), "Swap Confirm and Cancel in launcher");
+    ZTEST_CHECK_STR(ui_option_label(input.background_gamepad).c_str(), "Gamepad in the background");
     /* A language file of the user's with a damaged line: English stays. */
     {
         std::ofstream out(lang_folder + "xx.toml");
@@ -348,9 +412,10 @@ int main(int argc, char **argv) {
                                    "debug/debug_wiring.cpp",       "debug/perf_stats.cpp",
                                    "launcher/settings_rows.cpp",   "launcher/launcher_settings.cpp",
                                    "launcher/launcher_home.cpp",   "mods/mods_rows.cpp",
-                                   "launcher/save_files.cpp"};
+                                   "launcher/save_files.cpp",      "achievements/achievements.cpp",
+                                   "achievements/achievement_account.cpp"};
     std::regex lookup(R"re((?:ui_text|ui_format|ui_label|zstr_get|text)\(\s*"([a-z0-9_.]+)")re");
-    std::regex choice(R"re(\?\s*"((?:launcher|settings|input)\.[a-z0-9_.]+)"\s*:)re");
+    std::regex choice(R"re(\?\s*"((?:launcher|settings|input|achievements)\.[a-z0-9_.]+)"\s*:)re");
     int looked_up = 0;
     for (const char *file : sources) {
         std::string code = read_file(source + "/app/" + file);

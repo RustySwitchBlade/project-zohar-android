@@ -15,19 +15,23 @@ extern short x3_seVolumeCurveTable[36];
 /* Maps a sound level to a volume: interpolates linearly between the points of seVolumeCurveTable (one per
  * four levels) below SOUND_LEVEL_MAX, and gives 0 at SOUND_LEVEL_MAX and above. */
 int x3_seVolumeCurve(int level) {
-    int fraction = level & 3;
+    int fraction;
     int curveValue;
 
-    if (level < SOUND_LEVEL_MAX && fraction != 0) {
+    if (level < 0) {
+        return x3_seVolumeCurveTable[0];
+    }
+    if (level >= SOUND_LEVEL_MAX) {
+        return 0;
+    }
+    fraction = level & 3;
+    if (fraction != 0) {
         int lowerCurvePoint = x3_seVolumeCurveTable[level >> 2];
         int upperCurvePoint = x3_seVolumeCurveTable[(level + 4) >> 2];
 
         curveValue = lowerCurvePoint + (((upperCurvePoint - lowerCurvePoint) * fraction) >> 2);
     } else {
         curveValue = x3_seVolumeCurveTable[level >> 2];
-        if (level >= SOUND_LEVEL_MAX) {
-            curveValue = 0;
-        }
     }
     return curveValue;
 }

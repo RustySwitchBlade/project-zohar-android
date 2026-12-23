@@ -183,16 +183,15 @@ void x1_RgPicWrite(RgPic *pic, int handle) {
         x1_assert_prog(x1_picListAssertPicNotNil, x1_picListSourcePath, 110);
 
     /*
-     * The picture record is copied through a plain byte pointer, so the
-     * moves stay unaligned (the same way RgPicListRead copies its header).
+     * Serialize the fixed-size 32-bit binary layout directly from struct members
+     * so 64-bit pointer size in pic->tex does not shift the offsets.
      */
-    src = (unsigned char *)pic;
-    __builtin_memcpy(buffer, src, 32);
-    __builtin_memcpy(&buffer[32], src + 36, 4);
-    __builtin_memcpy(&buffer[36], src + 40, 4);
-    __builtin_memcpy(&buffer[40], src + 44, 4);
-    __builtin_memcpy(&buffer[44], src + 48, 4);
-    __builtin_memcpy(&buffer[48], src + 52, 4);
+    __builtin_memcpy(buffer, pic->name, 32);
+    __builtin_memcpy(&buffer[32], &pic->x, 4);
+    __builtin_memcpy(&buffer[36], &pic->y, 4);
+    __builtin_memcpy(&buffer[40], &pic->alpha, 4);
+    __builtin_memcpy(&buffer[44], &pic->dark, 4);
+    __builtin_memcpy(&buffer[48], &pic->notDraw, 4);
     x1_cursor = &buffer[52];
     remaining = 203;
     do {

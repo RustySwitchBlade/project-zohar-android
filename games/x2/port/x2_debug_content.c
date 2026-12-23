@@ -4,6 +4,7 @@
 
 #include "x2_battle_tools.h"
 #include "x2_boot.h"
+#include "x2_cheats.h"
 #include "x2_debug_actions.h"
 #include "x2_debug_data.h"
 #include "x2_debug_panels.h"
@@ -15,9 +16,11 @@
 #include "x2_debug_world.h"
 #include "x2_freecam.h"
 #include "x2_pick.h"
+#include "x2_sound.h"
 #include "main/game_data.h"
 #include "main/msg_balance.h"
 #include "main/pt_member.h"
+#include "main/sound_driver.h"
 #include "main/xgl_cd.h"
 
 #include "zohar/zdbg_content.h"
@@ -37,6 +40,7 @@ void x2_debug_register(void) {
     x2_debug_world_register();
     x2_freecam_register();
     x2_pick_register();
+    x2_cheats_register();
     zdbg_add_layout("tester", 0, "x2.where,x2.travel,x2.tester,x2.party,x2.battle,x2.members,x2.items,x2.time_save");
     zdbg_add_layout("scripts", "overlay.layout.scripts",
                     "x2.script_threads,x2.script_debugger,x2.script_calls,x2.script_memory");
@@ -154,7 +158,20 @@ bool x2_debug_in_battle(void) {
 }
 
 bool x2_debug_in_cutscene(void) {
-    return x2_debug_in_game() && (x2_gameWork.control & CONTROL_CFE_SCENE) != 0;
+    if (!x2_debug_in_game())
+        return false;
+    if ((x2_gameWork.control & CONTROL_CFE_SCENE) != 0)
+        return true;
+    if (x2_debug_in_battle())
+        return false;
+    if ((x2_gameWork.control & CONTROL_SCRIPTED) != 0)
+        return true;
+    if (x2_soundCtrl.slots[1].ramp.pause_value == 0) {
+        const int status = x2_soundSlotStatus(1);
+        if (status == X2_SND_STREAM_PLAYING || status == X2_SND_STREAM_DECEND)
+            return true;
+    }
+    return false;
 }
 
 void x2_debug_state_text(char *buffer, int size, int detail) {

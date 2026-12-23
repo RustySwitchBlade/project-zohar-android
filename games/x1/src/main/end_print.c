@@ -1456,14 +1456,9 @@ static void PrintThumbnail(FontDrawCursor *context, void *param) {
     if (thumbnail->x1_image == NULL) {
         return;
     }
-    image = x1_picture_image(thumbnail->x1_image, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT);
-    if (image == NULL) {
-        return;
-    }
     print_state(&state, PRINT_TEST_DEPTH);
     state.blend = ZR_BLEND_NONE;
     state.texture.kind = ZR_TEXTURE_IMAGE;
-    state.texture.image = image;
     /* PORT: above the original resolution, the save's sharper picture where it has one: the part of the
      * picture these texels show, at about the size it is drawn at, filtered (x1_save_picture.h). */
     large = zgs_save_picture_image(x1_save_picture_game(), thumbnail->x1_image, 0, 0);
@@ -1475,7 +1470,12 @@ static void PrintThumbnail(FontDrawCursor *context, void *param) {
         u = 1.0f;
         v = 1.0f;
     } else {
+        image = x1_picture_image(thumbnail->x1_image, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT);
+        if (image == NULL) {
+            return;
+        }
         zr_image_update(image, thumbnail->x1_image);
+        state.texture.image = image;
     }
     zr_2d_set_state(context->frame, &state);
     x = thumbnail->x * 16 + END_PRINT_SPACE_OFFSET_X;

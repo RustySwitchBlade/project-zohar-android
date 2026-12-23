@@ -30,6 +30,7 @@
 #include "x1_autosave.h"
 #include "x1_field_screens.h"
 #include "x1_frame.h"
+#include "x1_picture.h"
 #include "x1_save_picture.h"
 #include "zohar/zlog.h"
 #include "zohar/zr.h"
@@ -124,13 +125,14 @@ enum FileSlotState {
 #define FILE_CARD_SAVE_KB 165
 #define FILE_HDD_SAVE_KB 225
 
-/* Thumbnails are 4 KB JPEGs of 128 by 112 pixels; five decoder buffers hold the slots
- * around the cursor. */
+/* Thumbnails are 4 KB JPEGs of 128 by 112 pixels; decoded buffers are kept in an LRU cache
+ * matching zgs_save_picture's shelf size so scrolling through slots avoids re-decoding. */
 #define FILE_THUMBNAIL_SIZE X1_SAVE_THUMBNAIL_SIZE
 #define FILE_THUMBNAIL_QUALITY 30
 #define FILE_THUMBNAIL_WIDTH 128
 #define FILE_THUMBNAIL_HEIGHT 112
-#define FILE_JPEG_BUFFERS 5
+#define FILE_JPEG_BUFFERS 32
+#define FILE_JPEG_WINDOW 5
 
 /* The card data image (data\carddata.new, the icon files of a save folder) and the
  * directory scan work. */
@@ -267,6 +269,7 @@ enum FileLoadState {
  */
 typedef struct FileJpegDecodeSlotView {
     signed char number;
+    unsigned int last_used;
     unsigned char x1_image[FILE_THUMBNAIL_WIDTH * FILE_THUMBNAIL_HEIGHT * 4];
 } FileJpegDecodeSlotView;
 
@@ -595,6 +598,7 @@ static FileTaskWork fileTaskWork;
 static unsigned char fileCardData[FILE_CARD_DATA_BUF_SIZE];
 static FileObjectSystem fileObjectSystem;
 static FileJpegDecodeSlotView fileJpegSlots[FILE_JPEG_BUFFERS];
+static unsigned int fileJpegTick;
 static FileObjectEntryView fileObjects[FILE_ENTRY_COUNT];
 static FileSaveRecord fileSaveRecord;
 static unsigned char fileExistCheck[FILE_EXIST_CHECK_SIZE];
@@ -665,8 +669,11 @@ void x1_FileObjectDataClear(void) {
     }
     x1_FileObjectData[FILE_ENTRY_AUTOSAVE].state = 0;
     x1_FileObjectData[FILE_ENTRY_AUTOSAVE].number = -1;
-    for (i = 0; i <= FILE_JPEG_BUFFERS - 1; ++i)
+    fileJpegTick = 0;
+    for (i = 0; i <= FILE_JPEG_BUFFERS - 1; ++i) {
         x1_FileJpegDec[i].number = -1;
+        x1_FileJpegDec[i].last_used = 0;
+    }
 }
 
 /*
@@ -806,9 +813,10 @@ void x1_FileObjectDataInput(int number, int state) {
     entry->number = number;
 }
 
-/* Frees the JPEG decoder buffers whose object number is not one of the slots around the current slot. */
+/* Refreshes LRU stamps for the slots visible around the current slot so they are never evicted
+ * while active; previously decoded slots remain cached in the LRU pool until needed. */
 void x1_FileJpegCheck(void) {
-    signed char valid_numbers[FILE_JPEG_BUFFERS];
+    signed char valid_numbers[FILE_JPEG_WINDOW];
     FileJpegDecodeSlotView *slot;
     int i;
     int j;
@@ -817,16 +825,18 @@ void x1_FileJpegCheck(void) {
     do {
         valid_numbers[i + 1] = x1_FileObjectDataNoGet(x1_FileWork->current_slot, i);
         i = i + 1;
-    } while (i < FILE_JPEG_BUFFERS - 1);
+    } while (i < FILE_JPEG_WINDOW - 1);
 
     for (i = 0; i < FILE_JPEG_BUFFERS; ++i) {
         slot = x1_FileJpegDec + i;
-        for (j = 0; j < FILE_JPEG_BUFFERS; ++j) {
-            if (slot->number == valid_numbers[j])
+        if (slot->number < 0)
+            continue;
+        for (j = 0; j < FILE_JPEG_WINDOW; ++j) {
+            if (slot->number == valid_numbers[j]) {
+                slot->last_used = ++fileJpegTick;
                 break;
+            }
         }
-        if (j == FILE_JPEG_BUFFERS)
-            slot->number = -1;
     }
 }
 
@@ -840,38 +850,52 @@ static int FileStoreSlot(int number) {
     return number == FILE_ENTRY_AUTOSAVE ? ZSV_SLOT_AUTOSAVE : -2;
 }
 
-/* Queues the thumbnail of object number for decoding into a free JPEG buffer; returns at once if a buffer already holds
+/* Decodes the thumbnail of object number into a free or LRU JPEG buffer; returns at once if a buffer already holds
  * it. */
 void x1_FileJpegDecode(int number) {
-    FileObjectEntryView *entry = x1_FileObjectData + number;
+    FileObjectEntryView *entry;
     FileJpegDecodeSlotView *jpeg = x1_FileJpegDec;
     FileJpegDecodeSlotView *queued;
-    FileJpegDecodeSlotView *slot;
+    FileJpegDecodeSlotView *victim = 0;
     int i;
 
+    if (number < 0)
+        return;
+    entry = x1_FileObjectData + number;
     queued = jpeg;
     for (i = 0; i < FILE_JPEG_BUFFERS; ++i) {
-        if (queued->number == number)
+        if (queued->number == number) {
+            queued->last_used = ++fileJpegTick;
+            entry->jpeg = queued;
             return;
+        }
         ++queued;
     }
     /* PORT: the autosave entry has a thumbnail only when it holds a save. */
     if (number == FILE_ENTRY_AUTOSAVE && x1_FileObjectDataSystem->state[number] != FILE_SLOT_EXISTING)
         return;
 
-    slot = jpeg;
     for (i = 0; i < FILE_JPEG_BUFFERS; ++i) {
+        FileJpegDecodeSlotView *slot = jpeg + i;
+
         if (slot->number < 0) {
-            x1_FileThumbnailDecode(entry->thumbnail, slot->x1_image);
-            /* PORT: the sharper picture of the slot's save, drawn in place of these pixels above the
-             * original resolution when the slot has one for this thumbnail (engine/zgs_save_picture.h). */
-            zgs_save_picture_load(x1_save_picture_game(), slot->x1_image, FileStoreSlot(number), entry->thumbnail);
-            entry->jpeg = slot;
-            slot->number = number;
-            return;
+            victim = slot;
+            break;
         }
-        ++slot;
+        if (victim == 0 || slot->last_used < victim->last_used)
+            victim = slot;
     }
+    if (victim == 0)
+        return;
+    if (victim->number >= 0 && x1_FileObjectData[victim->number].jpeg == victim)
+        x1_FileObjectData[victim->number].jpeg = 0;
+    x1_FileThumbnailDecode(entry->thumbnail, victim->x1_image);
+    /* PORT: the sharper picture of the slot's save, drawn in place of these pixels above the
+     * original resolution when the slot has one for this thumbnail (engine/zgs_save_picture.h). */
+    zgs_save_picture_load(x1_save_picture_game(), victim->x1_image, FileStoreSlot(number), entry->thumbnail);
+    entry->jpeg = victim;
+    victim->number = (signed char)number;
+    victim->last_used = ++fileJpegTick;
 }
 
 /* Queues thumbnail decodes for the save slots around the current slot. */
@@ -885,7 +909,7 @@ void x1_FileObjectJpegSet(void) {
         slot = x1_FileObjectDataNoGet(x1_FileWork->current_slot, offset);
         offset += 1;
         x1_FileJpegDecode(slot);
-    } while (offset < FILE_JPEG_BUFFERS - 1);
+    } while (offset < FILE_JPEG_WINDOW - 1);
 }
 
 /* Re-queues the thumbnail of number when a JPEG buffer holds it, after its save data changed. */
@@ -897,6 +921,9 @@ void x1_FileObjectJpegDecChange(int number) {
 
         if (slot->number == number) {
             slot->number = -1;
+            slot->last_used = 0;
+            if (number >= 0 && x1_FileObjectData[number].jpeg == slot)
+                x1_FileObjectData[number].jpeg = 0;
             x1_FileJpegDecode(number);
             break;
         }
@@ -904,9 +931,10 @@ void x1_FileObjectJpegDecChange(int number) {
 }
 
 /*
- * Advances the load of every existing save slot by one step: reads the slot
- * from the HDD or memory card and fills its entry. Returns 1 while the load
- * runs and 0 once it has finished or failed.
+ * Advances the load of existing save slots: reads slots from the HDD or memory card and fills
+ * their entries, batching immediate host card reads per tick while preserving checksum/corrupt
+ * handling and progress gauge updates. Returns 1 while the load runs and 0 once it has finished
+ * or failed.
  */
 int x1_FileObjectAllLoad(void) {
     struct HddLoadRequest hdd_request;
@@ -914,147 +942,170 @@ int x1_FileObjectAllLoad(void) {
     int index;
     int loaded_count;
     int state;
+    int slots_this_call = 0;
+    const int max_slots_per_call = 16;
     unsigned char *load_state = &x1_FileObjectDataSystem->load_state;
     unsigned char *load_index = &x1_FileObjectDataSystem->load_index;
 
-    switch (*load_state) {
-    case FILE_LOAD_START: {
-        FileWorkBlock *initial_work = x1_FileWork;
+    for (;;) {
+        switch (*load_state) {
+        case FILE_LOAD_START: {
+            FileWorkBlock *initial_work = x1_FileWork;
 
-        gauge.x = 123;
-        gauge.y = FILE_GAUGE_Y;
-        gauge.vertex_attribute = 0xffffffffU;
-        loaded_count = 0;
-        gauge.width = FILE_GAUGE_WIDTH;
-        index = 0;
-        gauge.height = FILE_GAUGE_HEIGHT;
-        gauge.current = 0;
-        gauge.maximum = 0;
-        gauge.filled_color[0] = FILE_GAUGE_FILLED_RED;
-        gauge.filled_color[1] = FILE_GAUGE_FILLED_GREEN;
-        gauge.filled_color[2] = FILE_GAUGE_FILLED_BLUE;
-        gauge.filled_color[3] = FILE_GAUGE_ALPHA;
-        gauge.unfilled_color[0] = FILE_GAUGE_UNFILLED;
-        gauge.unfilled_color[1] = FILE_GAUGE_UNFILLED;
-        gauge.unfilled_color[2] = FILE_GAUGE_UNFILLED;
-        gauge.unfilled_color[3] = FILE_GAUGE_ALPHA;
-        __builtin_memset(&initial_work->hdd_result, 0, sizeof(initial_work->hdd_result));
-        for (; index < FILE_SLOT_COUNT; index++) {
-            state = x1_FileObjectDataSystem->state[index];
+            gauge.x = 123;
+            gauge.y = FILE_GAUGE_Y;
+            gauge.vertex_attribute = 0xffffffffU;
+            loaded_count = 0;
+            gauge.width = FILE_GAUGE_WIDTH;
+            index = 0;
+            gauge.height = FILE_GAUGE_HEIGHT;
+            gauge.current = 0;
+            gauge.maximum = 0;
+            gauge.filled_color[0] = FILE_GAUGE_FILLED_RED;
+            gauge.filled_color[1] = FILE_GAUGE_FILLED_GREEN;
+            gauge.filled_color[2] = FILE_GAUGE_FILLED_BLUE;
+            gauge.filled_color[3] = FILE_GAUGE_ALPHA;
+            gauge.unfilled_color[0] = FILE_GAUGE_UNFILLED;
+            gauge.unfilled_color[1] = FILE_GAUGE_UNFILLED;
+            gauge.unfilled_color[2] = FILE_GAUGE_UNFILLED;
+            gauge.unfilled_color[3] = FILE_GAUGE_ALPHA;
+            __builtin_memset(&initial_work->hdd_result, 0, sizeof(initial_work->hdd_result));
+            for (; index < FILE_SLOT_COUNT; index++) {
+                state = x1_FileObjectDataSystem->state[index];
 
-            if (state != FILE_SLOT_EXISTING) {
-                int empty = state <= 0;
+                if (state != FILE_SLOT_EXISTING) {
+                    int empty = state <= 0;
 
-                if (empty) {
-                    continue;
+                    if (empty) {
+                        continue;
+                    }
+                    if (state < 5) {
+                        x1_FileObjectDataInput(index, state);
+                        loaded_count++;
+                    }
+                } else {
+                    gauge.maximum++;
                 }
-                if (state < 5) {
-                    x1_FileObjectDataInput(index, state);
-                    loaded_count++;
+            }
+            *load_state = FILE_LOAD_NEXT_SLOT;
+            *load_index = 0;
+            if (loaded_count == FILE_SLOT_COUNT) {
+                FileWorkBlock *work = x1_FileWork;
+
+                work->hdd_result = 0;
+                if (!work->use_hdd) {
+                    unsigned short *card_status = work->card.status;
+
+                    if (card_status[work->card_number] != MC_STATUS_READY) {
+                        work->hdd_result = -1;
+                    }
+                }
+                *load_state = FILE_LOAD_START;
+                return 0;
+            }
+            if (x1_FileWork->use_hdd) {
+                x1_FileWork->hdd_result = x1_xglHddMcLoadMount();
+            }
+        }
+        /* fall through */
+        /* Moves on to the next existing slot, or finishes when none is left. */
+        case FILE_LOAD_NEXT_SLOT:
+            gauge.current++;
+            while (*load_index < FILE_SLOT_COUNT) {
+                if (x1_FileObjectDataSystem->state[*load_index] == FILE_SLOT_EXISTING) {
+                    *load_state = FILE_LOAD_REQUEST;
+                    break;
+                }
+                (*load_index)++;
+            }
+            if (*load_index == FILE_SLOT_COUNT) {
+                *load_state = FILE_LOAD_START;
+                if (x1_FileWork->use_hdd) {
+                    x1_FileWork->hdd_result = x1_xglHddMcUmount();
+                }
+                return 0;
+            }
+        /* fall through */
+        /* Starts the read of the slot at load_index. */
+        case FILE_LOAD_REQUEST:
+            if (x1_FileWork->use_hdd) {
+                hdd_request.card = *load_index;
+                hdd_request.data = x1_FileSaveData;
+                hdd_request.size = sizeof(*x1_FileSaveData);
+                memset(x1_FileSaveData, 0, sizeof(*x1_FileSaveData));
+                x1_FileWork->hdd_result = x1_xglHddMcLoadCore(&hdd_request);
+                *load_state = FILE_LOAD_RESULT;
+            } else {
+                int pump;
+
+                card_request.slot = *load_index;
+                card_request.buffer = x1_FileSaveData;
+                card_request.size = sizeof(*x1_FileSaveData);
+                memset(x1_FileSaveData, 0, sizeof(*x1_FileSaveData));
+                x1_xglMcRequest(x1_FileWork->card_number, MC_REQUEST_LOAD, &card_request, &x1_FileWork->request_result);
+                *load_state = FILE_LOAD_RESULT;
+                /* Advance the immediate host memory-card state machine so each slot completes
+                 * without waiting multiple logic frames. */
+                for (pump = 0; pump < 8; ++pump) {
+                    x1_FileWork->card.word = x1_xglMcMain();
+                    if (x1_FileWork->card.status[x1_FileWork->card_number] != MC_STATUS_BUSY && !x1_xglMcQueued())
+                        break;
+                }
+                if (x1_FileWork->card.status[x1_FileWork->card_number] == MC_STATUS_BUSY) {
+                    FileGaugeDraw();
+                    return 1;
+                }
+            }
+        /* fall through */
+        /* Stores the read result: the slot is loaded, or marked corrupt and the load fails. */
+        case FILE_LOAD_RESULT:
+            if (x1_FileWork->use_hdd) {
+                if (x1_FileWork->hdd_result != 0) {
+                    x1_FileObjectDataSystem->state[*load_index] = FILE_SLOT_CORRUPT;
+                    x1_FileObjectDataInput(*load_index, FILE_SLOT_CORRUPT);
+                    *load_state = FILE_LOAD_FAILED;
+                } else {
+                    x1_FileObjectDataInput(*load_index, FILE_SLOT_EXISTING);
+                    *load_state = FILE_LOAD_SLOT_DONE;
                 }
             } else {
-                gauge.maximum++;
-            }
-        }
-        *load_state = FILE_LOAD_NEXT_SLOT;
-        *load_index = 0;
-        if (loaded_count == FILE_SLOT_COUNT) {
-            FileWorkBlock *work = x1_FileWork;
-
-            work->hdd_result = 0;
-            if (!work->use_hdd) {
+                FileWorkBlock *work = x1_FileWork;
                 unsigned short *card_status = work->card.status;
+                int status = card_status[work->card_number];
 
-                if (card_status[work->card_number] != MC_STATUS_READY) {
-                    work->hdd_result = -1;
+                if (status != MC_STATUS_READY) {
+                    if (status != MC_STATUS_BUSY) {
+                        x1_FileObjectDataSystem->state[*load_index] = FILE_SLOT_CORRUPT;
+                        x1_FileObjectDataInput(*load_index, FILE_SLOT_CORRUPT);
+                        x1_FileWork->hdd_result = -1;
+                        *load_state = FILE_LOAD_FAILED;
+                    }
+                } else {
+                    x1_FileObjectDataInput(*load_index, FILE_SLOT_EXISTING);
+                    *load_state = FILE_LOAD_SLOT_DONE;
                 }
             }
-            *load_state = FILE_LOAD_START;
-            return 0;
-        }
-        if (x1_FileWork->use_hdd) {
-            x1_FileWork->hdd_result = x1_xglHddMcLoadMount();
-        }
-    }
-    /* Moves on to the next existing slot, or finishes when none is left. */
-    case FILE_LOAD_NEXT_SLOT:
-        gauge.current++;
-        while (*load_index < FILE_SLOT_COUNT) {
-            if (x1_FileObjectDataSystem->state[*load_index] == FILE_SLOT_EXISTING) {
-                *load_state = FILE_LOAD_REQUEST;
-                break;
+            if (*load_state == FILE_LOAD_SLOT_DONE) {
+                *load_state = FILE_LOAD_NEXT_SLOT;
+                (*load_index)++;
+                slots_this_call++;
+                if (slots_this_call < max_slots_per_call)
+                    continue;
             }
-            (*load_index)++;
-        }
-        if (*load_index == FILE_SLOT_COUNT) {
-            *load_state = FILE_LOAD_START;
-            if (x1_FileWork->use_hdd) {
-                x1_FileWork->hdd_result = x1_xglHddMcUmount();
+            if (*load_state == FILE_LOAD_FAILED) {
+                *load_state = FILE_LOAD_START;
+                if (x1_FileWork->use_hdd) {
+                    x1_FileWork->hdd_result = x1_xglHddMcUmount();
+                }
+                return 0;
             }
-            return 0;
-        }
-    /* Starts the read of the slot at load_index. */
-    case FILE_LOAD_REQUEST:
-        if (x1_FileWork->use_hdd) {
-            hdd_request.card = *load_index;
-            hdd_request.data = x1_FileSaveData;
-            hdd_request.size = sizeof(*x1_FileSaveData);
-            memset(x1_FileSaveData, 0, sizeof(*x1_FileSaveData));
-            x1_FileWork->hdd_result = x1_xglHddMcLoadCore(&hdd_request);
-            *load_state = FILE_LOAD_RESULT;
-        } else {
-            card_request.slot = *load_index;
-            card_request.buffer = x1_FileSaveData;
-            card_request.size = sizeof(*x1_FileSaveData);
-            memset(x1_FileSaveData, 0, sizeof(*x1_FileSaveData));
-            x1_xglMcRequest(x1_FileWork->card_number, MC_REQUEST_LOAD, &card_request, &x1_FileWork->request_result);
-            *load_state = FILE_LOAD_RESULT;
+            FileGaugeDraw();
+            return 1;
+        default:
             FileGaugeDraw();
             return 1;
         }
-    /* Stores the read result: the slot is loaded, or marked corrupt and the load fails. */
-    case FILE_LOAD_RESULT:
-        if (x1_FileWork->use_hdd) {
-            if (x1_FileWork->hdd_result != 0) {
-                x1_FileObjectDataSystem->state[*load_index] = FILE_SLOT_CORRUPT;
-                x1_FileObjectDataInput(*load_index, FILE_SLOT_CORRUPT);
-                *load_state = FILE_LOAD_FAILED;
-            } else {
-                x1_FileObjectDataInput(*load_index, FILE_SLOT_EXISTING);
-                *load_state = FILE_LOAD_SLOT_DONE;
-            }
-        } else {
-            FileWorkBlock *work = x1_FileWork;
-            unsigned short *card_status = work->card.status;
-            int status = card_status[work->card_number];
-
-            if (status != MC_STATUS_READY) {
-                if (status != MC_STATUS_BUSY) {
-                    x1_FileObjectDataSystem->state[*load_index] = FILE_SLOT_CORRUPT;
-                    x1_FileObjectDataInput(*load_index, FILE_SLOT_CORRUPT);
-                    x1_FileWork->hdd_result = -1;
-                    *load_state = FILE_LOAD_FAILED;
-                }
-            } else {
-                x1_FileObjectDataInput(*load_index, FILE_SLOT_EXISTING);
-                *load_state = FILE_LOAD_SLOT_DONE;
-            }
-        }
-        if (*load_state == FILE_LOAD_SLOT_DONE) {
-            *load_state = FILE_LOAD_NEXT_SLOT;
-            (*load_index)++;
-        }
-        if (*load_state == FILE_LOAD_FAILED) {
-            *load_state = FILE_LOAD_START;
-            if (x1_FileWork->use_hdd) {
-                x1_FileWork->hdd_result = x1_xglHddMcUmount();
-            }
-            return 0;
-        }
-        break;
     }
-    FileGaugeDraw();
-    return 1;
 }
 
 /*
@@ -1364,14 +1415,6 @@ static void MenuFilePas(TskObject *task, void *data) {
 
 /* Prints the text of the info window. The bar spans the picture and its text is laid out from the bar's
  * left end, so the text keeps that edge: a text that crossed the middle would be torn apart by the span. */
-static void FileInfoText(WindowDX *window, void *argument) {
-    int outer = x1_frame_anchor();
-
-    x1_frame_anchor_set(ZR_ANCHOR_LEFT);
-    x1_MenuInfoWindow(window, argument);
-    x1_frame_anchor_set(outer);
-}
-
 /*
  * Drives the info window: copies the message of the current FileWork->state
  * into view->text and slides the window to the height and y it needs.
@@ -1421,7 +1464,7 @@ static void MenuFileInfo(TskObject *task, void *data) {
         view->window.height = 54;
         view->window.state = 0;
         contents = &view->contents;
-        view->window.close_callback = FileInfoText;
+        view->window.close_callback = x1_MenuInfoWindow;
         view->window.style = view->work;
         view->window.close_callback_arg = contents;
         contents->x = 0;
@@ -3651,8 +3694,11 @@ int x1_MenuFileMain(int menu_mode) {
     }
     fileTasksStarted = 0;
     x1_StepPassLeave(&filePass);
-    /* PORT: the sharper pictures of the slots and the one taken for this screen's save. */
+    /* PORT: the sharper pictures of the slots and the one taken for this screen's save,
+     * plus any low-res decoded thumbnail images uploaded to x1_picture. */
     zgs_save_picture_release(x1_save_picture_game());
+    for (i = 0; i < FILE_JPEG_BUFFERS; ++i)
+        x1_picture_release(fileJpegSlots[i].x1_image);
     x1_MenuBgTaskBreak();
     x1_xglTaskExecute(x1_FileTask);
     x1_MenuCfTaikiPop();

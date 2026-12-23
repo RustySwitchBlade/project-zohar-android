@@ -11,6 +11,7 @@
 #include "ov01/effect_pos.h"
 #include "x2_battle_report.h"
 #include "x2_battle_tools.h"
+#include "x2_cheats.h"
 #include "x2_detectors.h"
 
 #include "main/m_math_geom.h"
@@ -129,6 +130,32 @@ void x2_brokenEnemyBitSet(int index);
 signed char x2_actEntryFlagGet(int index);
 signed char x2_calcEtherDisableGet(int index);
 
+static int x2_cheat_is_party_unit(BattleUnit *unit) {
+    int idx;
+
+    if (unit == 0) {
+        return 0;
+    }
+    idx = x2_unitNoGet(unit);
+    if (idx >= 0) {
+        return idx < 3;
+    }
+    return unit->stats != 0 && unit->stats->key >= 1 && unit->stats->key < BATTLE_SLOT_KEY_LIMIT;
+}
+
+static int x2_cheat_is_enemy_unit(BattleUnit *unit) {
+    int idx;
+
+    if (unit == 0) {
+        return 0;
+    }
+    idx = x2_unitNoGet(unit);
+    if (idx >= 0) {
+        return idx >= 3;
+    }
+    return unit->stats != 0 && unit->stats->key >= BATTLE_SLOT_KEY_LIMIT && unit->stats->key < BATTLE_POOL_A_KEY_MIN;
+}
+
 /* Resets the battle work tables: both entry pools, the action stock, the boost gauges, the target list, the result and
  * the flag tables. */
 void x2_battleWorkTablesReset(void) {
@@ -147,6 +174,10 @@ void x2_battleWorkTablesReset(void) {
     if (maxStock <= (signed char)startStock) {
         boostGaugeParty[0].stock = maxStock;
         boostGaugeParty[0].progress = 50;
+    }
+    if (x2_cheat_max_boost()) {
+        boostGaugeParty[0].stock = boostGaugeParty[0].maxStock;
+        boostGaugeParty[0].progress = BOOST_PROGRESS_PER_STOCK;
     }
     boostGaugeParty[1].stock = 0;
     memset(tgtTbl, 0, sizeof(tgtTbl));
@@ -295,32 +326,34 @@ void x2_calcCopyParaMake(StatBlock *entry, StatBlock *out) {
         slotRecord = x2_slotRecordByIndex(entry->key);
         memset(slotRecord->codeBits, 0, 0xC);
         memset(slotRecord->flagBits, 0, 0x10);
-        entryOwner.stats = entry;
-        slotOwner.stats = x2_battleSlotGet(entry->linkedSlots[0]);
-        if (entry->key == specialSlotKey) {
-            for (statusKey = 1; statusKey <= SLOT_CODE_COUNT; statusKey++) {
-                if (x2_slotCodeTest(&slotOwner, statusKey) != 0 && (x2_etherRecordGet(statusKey)->flags & 0x4000) != 0) {
-                    x2_slotCodeSet(&entryOwner, statusKey);
+        if (entry->linkedSlots[0] >= 1 && entry->linkedSlots[0] < BATTLE_SLOT_KEY_LIMIT) {
+            entryOwner.stats = entry;
+            slotOwner.stats = x2_battleSlotGet(entry->linkedSlots[0]);
+            if (entry->key == specialSlotKey) {
+                for (statusKey = 1; statusKey <= SLOT_CODE_COUNT; statusKey++) {
+                    if (x2_slotCodeTest(&slotOwner, statusKey) != 0 && (x2_etherRecordGet(statusKey)->flags & 0x4000) != 0) {
+                        x2_slotCodeSet(&entryOwner, statusKey);
+                    }
                 }
             }
-        }
-        for (statusKey = 1; statusKey < 0x41; statusKey++) {
-            if (x2_slotFlagTest(&slotOwner, statusKey) != 0 && (x2_skillRecordGet(statusKey)->slotFlags & 0x8000) != 0 &&
-                (x2_skillRecordGet(statusKey)->slotFlags & 0x2000) != 0) {
-                x2_slotFlagSet(&entryOwner, statusKey);
+            for (statusKey = 1; statusKey < 0x41; statusKey++) {
+                if (x2_slotFlagTest(&slotOwner, statusKey) != 0 && (x2_skillRecordGet(statusKey)->slotFlags & 0x8000) != 0 &&
+                    (x2_skillRecordGet(statusKey)->slotFlags & 0x2000) != 0) {
+                    x2_slotFlagSet(&entryOwner, statusKey);
+                }
             }
-        }
-        for (markIndex = 0; markIndex < 4; markIndex++) {
-            statusKey = slotOwner.stats->effectCode[markIndex];
-            if (x2_skillRecordGet(statusKey)->slotFlags & 0x8000) {
-                out->effectCode[markIndex] = statusKey;
+            for (markIndex = 0; markIndex < 4; markIndex++) {
+                statusKey = slotOwner.stats->effectCode[markIndex];
+                if (x2_skillRecordGet(statusKey)->slotFlags & 0x8000) {
+                    out->effectCode[markIndex] = statusKey;
+                }
             }
         }
     }
 }
 
 StatBlock *x2_battleSlotGet(int index) {
-    if (index >= BATTLE_SLOT_KEY_LIMIT) {
+    if (index <= 0 || index >= BATTLE_SLOT_KEY_LIMIT) {
         return 0;
     }
     return &BATTLE_SLOT_BLOCKS[index - 1];
@@ -439,6 +472,11 @@ void x2_battleEntryActivate(BattleUnit *owner, int key) {
     entry->esEnergy = 0;
     entry->esEnergyMax = 200;
     x2_calcSkillInit(owner);
+    /* PORT: Cheats — Max Stock & E.S. energy refill on battle entry activation for party units. */
+    if (x2_cheat_max_stock() && (x2_cheat_is_party_unit(owner) || (key >= BATTLE_POOL_A_KEY_MIN && key <= 143))) {
+        entry->stockCount = UNIT_LEVEL_MAX;
+        entry->esEnergy = entry->esEnergyMax;
+    }
 }
 
 /*
@@ -552,7 +590,9 @@ int x2_calcUseItemMenu(int targetKey, int lookupKey) {
             x2_calcPara2OrgSub(unit);
         } while (remaining != 0);
     }
-    x2_dataBoxDecCategory1(lookupKey);
+    if (!x2_cheat_no_item_consume()) {
+        x2_dataBoxDecCategory1(lookupKey);
+    }
     return 1;
 }
 
@@ -776,6 +816,9 @@ int x2_unitCurrentAdd(BattleUnit *unit, int amount) {
     StatBlock *body;
     int current;
 
+    if (amount < 0 && x2_cheat_max_stock() && x2_cheat_is_party_unit(unit)) {
+        return 1;
+    }
     body = unit->stats;
     current = body->esEnergy;
     current += amount;
@@ -816,6 +859,10 @@ int x2_calcHp(BattleUnit *unit, int delta) {
     } else if (stats->maxHp < hp) {
         hp = stats->maxHp;
     }
+    /* PORT: Cheats — No damage blocks HP loss on party units while allowing heals. */
+    if (hp < before && x2_cheat_no_damage() && x2_cheat_is_party_unit(unit)) {
+        hp = before;
+    }
     /* PORT: the battle tools: the switches that hold or take hit points, and the battle report. */
     hp = x2_battle_tools_hp(unit, before, hp);
     stats->hp = hp;
@@ -827,6 +874,10 @@ int x2_calcEp(BattleUnit *unit, int delta) {
     StatBlock *block;
     int ep;
 
+    /* PORT: Cheats — Infinite EP blocks EP loss on party units. */
+    if (delta < 0 && x2_cheat_infinite_ep() && x2_cheat_is_party_unit(unit)) {
+        return 1;
+    }
     block = unit->stats;
     ep = block->ep;
     ep += delta;
@@ -1054,6 +1105,31 @@ void x2_calcHitDmg(struct AttackCommand *action, struct HitRecord *hit) {
             hit->damage = 0;
         } else {
             hit->damage = x2_calcDmg(action, hit);
+        }
+    }
+    /* PORT: Cheats — No damage / Infinite EP / One-hit kill adjustments on resolved hit record. */
+    if (hit->target != 0 && hit->target->stats != 0) {
+        const int kind = hit->hitMode.word & 0xFF;
+
+        if (x2_cheat_is_party_unit(hit->target)) {
+            if (x2_cheat_no_damage() && (kind == 1 || kind == 7 || kind == 8)) {
+                hit->damage = 0;
+            }
+            if (x2_cheat_infinite_ep() && (kind == 3 || kind == 9 || kind == 10)) {
+                hit->damage = 0;
+            }
+        } else if (x2_cheat_one_hit_kill() && action->attacker != 0 &&
+                   x2_cheat_is_party_unit(action->attacker) && x2_cheat_is_enemy_unit(hit->target) &&
+                   (kind == 1 || kind == 7 || kind == 8) && !(hit->hitMode.word & 0x2000) &&
+                   hit->damage > 0 && !(hit->target->flags & UNIT_FLAG_DOWN) &&
+                   !(hit->target->stats->flags & 0x4000)) {
+            const int inv = x2_battle_tools_invincible();
+
+            if (inv != X2_INVINCIBLE_ENEMY && inv != X2_INVINCIBLE_BOTH) {
+                if (hit->damage < hit->target->stats->hp) {
+                    hit->damage = hit->target->stats->hp;
+                }
+            }
         }
     }
     x2_tecRecordGet(action->actionIdx);
@@ -1401,7 +1477,9 @@ int x2_calcCrit(struct AttackCommand *command, struct HitRecord *hit, int damage
             if (hit->backAttack == 1) {
                 chance += 50;
             }
-            if (x2_ov01RollPercent(chance <= PERCENT_MAX ? chance : PERCENT_MAX) != 0) {
+            if ((x2_cheat_always_crit() && x2_cheat_is_party_unit(command->attacker) &&
+                 x2_cheat_is_enemy_unit(hit->target)) ||
+                x2_ov01RollPercent(chance <= PERCENT_MAX ? chance : PERCENT_MAX) != 0) {
                 if (x2_actStepCounterValue() == 0) {
                     if (x2_ov01RollPercent(10) != 0) {
                         factor = 4;
@@ -2007,10 +2085,15 @@ int x2_calcStatSet(BattleUnit *unit, int row, int statBit) {
     if (row == 0) {
         return 0;
     }
+    if (row == 2 && (statBit & 0x1) != 0 && x2_cheat_no_damage() && x2_cheat_is_party_unit(unit)) {
+        return 0;
+    }
     if (row >= 1 && row <= 2) {
         if (row == 1) {
             if ((unit->stats->activeMask[0] & statBit) && !(statBit & 0x600)) {
-                if (x2_ov01RollPercent(20) != 0) {
+                const int block_upgrade =
+                    (statBit & 0x1) != 0 && x2_cheat_no_damage() && x2_cheat_is_party_unit(unit);
+                if (!block_upgrade && x2_ov01RollPercent(20) != 0) {
                     x2_calcStatReset(unit, 1, statBit);
                     row = 2;
                 }
@@ -2211,7 +2294,7 @@ int x2_calcStatInflictRate(struct AttackCommand *command, BattleUnit **targetSlo
         base = command->attacker->stats->inflictBase;
     }
     rate = base;
-    rate += x2_calcSkill(*targetSlot, 0x800, 0x4000, base);
+    rate += x2_calcSkill(*targetSlot, 0x800, 0x4000);
     if (x2_calcStatResist(*targetSlot, row, statBit) == 0) {
         penalty = x2_calcStatInflictPenaltyGet(row, statBit);
     } else {
@@ -2731,25 +2814,39 @@ void x2_monsGainSet(BattleUnit *unit) {
     }
     result->skillPointsTotal += keyRecord->skillPoints * rate;
     result->classPointsTotal += keyRecord->classPoints;
-    if (source != 0) {
-        rate = keyRecord->firstChance;
-        rate += x2_calcSkill(source, 0x400, 0x2000);
-        if (rate >= 101) {
-            rate = PERCENT_MAX;
-        }
-    }
-    if (x2_ov01RollPercent(rate) != 0 && !(unit->flags & 0x10000)) {
-        category = keyRecord->firstCategory;
-        id = keyRecord->firstId;
-    } else if (x2_ov01RollPercent(keyRecord->secondChance) != 0 && !(unit->flags & 0x8000)) {
-        category = keyRecord->secondCategory;
-        id = keyRecord->secondId;
-    }
-    if (category != 0) {
-        if (result->count < 8) {
-            result->categories[result->count] = category;
-            result->ids[result->count] = id;
+    if (x2_cheat_guaranteed_drops()) {
+        if (keyRecord->firstCategory != 0 && keyRecord->firstId != 0 && !(unit->flags & 0x10000) && result->count < 8) {
+            result->categories[result->count] = keyRecord->firstCategory;
+            result->ids[result->count] = keyRecord->firstId;
             result->count += 1;
+        }
+        if (keyRecord->secondCategory != 0 && keyRecord->secondId != 0 && !(unit->flags & 0x8000) &&
+            result->count < 8) {
+            result->categories[result->count] = keyRecord->secondCategory;
+            result->ids[result->count] = keyRecord->secondId;
+            result->count += 1;
+        }
+    } else {
+        if (source != 0) {
+            rate = keyRecord->firstChance;
+            rate += x2_calcSkill(source, 0x400, 0x2000);
+            if (rate >= 101) {
+                rate = PERCENT_MAX;
+            }
+        }
+        if (x2_ov01RollPercent(rate) != 0 && !(unit->flags & 0x10000)) {
+            category = keyRecord->firstCategory;
+            id = keyRecord->firstId;
+        } else if (x2_ov01RollPercent(keyRecord->secondChance) != 0 && !(unit->flags & 0x8000)) {
+            category = keyRecord->secondCategory;
+            id = keyRecord->secondId;
+        }
+        if (category != 0) {
+            if (result->count < 8) {
+                result->categories[result->count] = category;
+                result->ids[result->count] = id;
+                result->count += 1;
+            }
         }
     }
 }
@@ -2843,6 +2940,28 @@ int x2_calcResult(struct BattleResultRow *rows) {
     }
     for (i = 0; i < result->count; i++) {
         x2_dataBoxInc(result->categories[i], result->ids[i]);
+    }
+    /* PORT: Cheats — EXP / SP / CP multipliers in 64-bit arithmetic with pool caps scaled by alive shares. */
+    {
+        const int expMult = x2_cheat_exp_multiplier();
+        const int spMult = x2_cheat_sp_multiplier();
+        const int cpMult = x2_cheat_cp_multiplier();
+        const int64_t shares = alive > 0 ? (int64_t)alive : 1;
+        const int64_t expPoolCap = (int64_t)SLOT_TOTAL_CAP * shares;
+        const int64_t ptPoolCap = (int64_t)SLOT_CAPPED_CAP * shares;
+
+        if (expMult > 1 && result->exp > 0) {
+            int64_t scaled = (int64_t)result->exp * (int64_t)expMult;
+            result->exp = scaled > expPoolCap ? (int)expPoolCap : (int)scaled;
+        }
+        if (spMult > 1 && result->skillPointsTotal > 0) {
+            int64_t scaled = (int64_t)result->skillPointsTotal * (int64_t)spMult;
+            result->skillPointsTotal = scaled > ptPoolCap ? (int)ptPoolCap : (int)scaled;
+        }
+        if (cpMult > 1 && result->classPointsTotal > 0) {
+            int64_t scaled = (int64_t)result->classPointsTotal * (int64_t)cpMult;
+            result->classPointsTotal = scaled > ptPoolCap ? (int)ptPoolCap : (int)scaled;
+        }
     }
     /* PORT: the battle report: what the battle paid. */
     x2_battle_report_result(result->exp, result->skillPointsTotal, result->classPointsTotal, result->count);
@@ -2963,11 +3082,12 @@ void x2_calcResultSub(BattleUnit *unit, int *gains, int divisor, struct BattleRe
     gain = gains[0] / divisor;
     bonus = x2_calcSkill(unit, 0x400, 0x8000);
     if (bonus > 0) {
-        gain += (gain * bonus) / PERCENT_MAX;
+        int64_t total = (int64_t)gain + ((int64_t)gain * (int64_t)bonus) / PERCENT_MAX;
+        gain = total > SLOT_TOTAL_CAP ? SLOT_TOTAL_CAP : (int)total;
     }
-    record->expGain += gain;
-    if (record->expGain > SLOT_TOTAL_CAP) {
-        record->expGain = SLOT_TOTAL_CAP;
+    {
+        int64_t total = (int64_t)record->expGain + (int64_t)gain;
+        record->expGain = total > SLOT_TOTAL_CAP ? SLOT_TOTAL_CAP : (int)total;
     }
     outRow->expGain = gain;
 
@@ -2977,18 +3097,19 @@ void x2_calcResultSub(BattleUnit *unit, int *gains, int divisor, struct BattleRe
         bonus += 10;
     }
     if (bonus > 0) {
-        gain += (gain * bonus) / PERCENT_MAX;
+        int64_t total = (int64_t)gain + ((int64_t)gain * (int64_t)bonus) / PERCENT_MAX;
+        gain = total > SLOT_CAPPED_CAP ? SLOT_CAPPED_CAP : (int)total;
     }
-    record->skillPointsGain += gain;
-    if (record->skillPointsGain > SLOT_CAPPED_CAP) {
-        record->skillPointsGain = SLOT_CAPPED_CAP;
+    {
+        int64_t total = (int64_t)record->skillPointsGain + (int64_t)gain;
+        record->skillPointsGain = total > SLOT_CAPPED_CAP ? SLOT_CAPPED_CAP : (int)total;
     }
     outRow->skillPointsGain = gain;
 
     gain = gains[2] / divisor;
-    record->classPointsGain += gain;
-    if (record->classPointsGain > SLOT_CAPPED_CAP) {
-        record->classPointsGain = SLOT_CAPPED_CAP;
+    {
+        int64_t total = (int64_t)record->classPointsGain + (int64_t)gain;
+        record->classPointsGain = total > SLOT_CAPPED_CAP ? SLOT_CAPPED_CAP : (int)total;
     }
     outRow->classPointsGain = gain;
 }
@@ -3008,6 +3129,9 @@ int x2_calcLvUp(int key, int gain, struct BattleResultRow *row) {
     stat = x2_battleSlotGet(key);
     table = x2_dataExpTblGet();
     if (stat->expLevel >= 99) {
+        if (slot->expCounter < 0) {
+            slot->expCounter = 0;
+        }
         return 0;
     }
     slot->expCounter -= gain;
@@ -3019,6 +3143,9 @@ int x2_calcLvUp(int key, int gain, struct BattleResultRow *row) {
         x2_battle_report_level(key, stat->expLevel);
         slot->expCounter += table[stat->expLevel].exp;
         x2_unitGrowthStep(key);
+    }
+    if (stat->expLevel >= 99 && slot->expCounter < 0) {
+        slot->expCounter = 0;
     }
     return 1;
 }
@@ -3097,9 +3224,10 @@ void x2_unitGrowthStep(int key) {
         }
         case 6: {
             int sum = stat->maxHp + step;
+            int hpCap = key >= 11 ? 99999 : 9999;
             stat->maxHp = sum;
-            if (stat->maxHp > 999999) {
-                stat->maxHp = 999999;
+            if (stat->maxHp > hpCap) {
+                stat->maxHp = hpCap;
             }
             break;
         }
@@ -3127,6 +3255,17 @@ void x2_calcTurnStart(BattleUnit *obj) {
     /* PORT: the battle report: a unit's turn began. */
     x2_battle_report_turn(obj->stats->key, obj->stats->key >= 16);
     obj->flags &= ~0x4000;
+    /* PORT: Cheats — top up Boost gauge and Stock / E.S. energy at party turn start. */
+    if (x2_cheat_is_party_unit(obj)) {
+        if (x2_cheat_max_boost()) {
+            boostGaugeParty[0].stock = boostGaugeParty[0].maxStock;
+            boostGaugeParty[0].progress = BOOST_PROGRESS_PER_STOCK;
+        }
+        if (x2_cheat_max_stock()) {
+            obj->stats->stockCount = UNIT_LEVEL_MAX;
+            obj->stats->esEnergy = obj->stats->esEnergyMax;
+        }
+    }
     if (obj->stats->breakState == 2) {
         command.command = 28;
         x2_unitCmdSet(obj, &command);
@@ -3141,6 +3280,11 @@ void x2_calcTurnEnd(BattleUnit *obj) {
     obj->flags &= ~0x208;
     x2_unitValueReset(obj);
     x2_calcStatTurn(obj);
+    /* PORT: Cheats — refill Stock / E.S. energy at party turn end (without freezing mid-combo). */
+    if (x2_cheat_max_stock() && x2_cheat_is_party_unit(obj)) {
+        obj->stats->stockCount = UNIT_LEVEL_MAX;
+        obj->stats->esEnergy = obj->stats->esEnergyMax;
+    }
 }
 
 /* Resets valueLevel to 0 and stores the calculated value as unitValue and unitValueSaved. */
@@ -3529,7 +3673,8 @@ int x2_calcEthEnableChk(BattleUnit *entity, int index) {
     if (x2_calcTgtUnitTbl(entity, tecFlags, 0) == 0) {
         return 0;
     }
-    if (entity->stats->ep < x2_calcTakeEpGet(entity, tecIndex)) {
+    if (entity->stats->ep < x2_calcTakeEpGet(entity, tecIndex) &&
+        !(x2_cheat_infinite_ep() && x2_cheat_is_party_unit(entity))) {
         return 0;
     }
     return x2_calcEtherDisableGet(index) == 0;
@@ -3762,7 +3907,9 @@ int x2_tgtSideAccepts(BattleUnit *obj, int id) {
 int x2_calcCfEventKeyTest(BattleUnit *unit) {
     int eventFlags;
 
-    if (unit->stats->key == 3 || unit->stats->key == 6 || unit->stats->key == 12) {
+    if (unit != 0 && unit->stats != 0 &&
+        (unit->stats->key == 3 || unit->stats->key == 6 || unit->stats->key == 12 ||
+         (x2_cheat_anyone_escape() && unit->stats->key >= 1 && unit->stats->key < BATTLE_SLOT_KEY_LIMIT))) {
         eventFlags = x2_cfEventGet();
         if ((eventFlags & 0x400) == 0) {
             return 1;
@@ -3921,7 +4068,7 @@ int x2_calcBoostChk(BattleUnit *obj, int id) {
         if (x2_calcStatGet(obj, 2, 0x800) != 0) {
             return 0;
         }
-        if (gauge->stock <= 0) {
+        if (gauge->stock <= 0 && !(x2_cheat_max_boost() && x2_cheat_is_party_unit(obj))) {
             return 0;
         }
         if (obj->flags & UNIT_FLAG_STOCKED) {
@@ -3940,7 +4087,7 @@ int x2_calcBoostChk(BattleUnit *obj, int id) {
 void x2_calcBoost(BattleUnit *unit, int slot) {
     struct ActStock *stock;
 
-    if (slot == 1) {
+    if (slot == 1 && !(x2_cheat_max_boost() && x2_cheat_is_party_unit(unit))) {
         x2_calcBc(unit, -1);
     }
     unit->flags |= 0x200;
@@ -4323,3 +4470,8 @@ struct CalcTables x2_calcTables = {{0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x
                                  0x14, 0x0F, 0x0F, 0x0F, 0x14, 0x0F, 0x0F, 0x19, 0x14, 0x14, 0x14},
                                 {0x00140014, 0x00008000, 0x00004000, 0x00002000, 0x00001000, 0x00000800, 0x00000400,
                                  0x00000200, 0x00000000, 0x00000000, 0x00000000}};
+
+/* The two pools of battle blocks, for the achievements (port/x2_achievements.c): the party's and the enemies'. */
+void *x2_achBattlePool(int enemies) {
+    return enemies ? (void *)battleEntryPoolB : (void *)battleEntryPoolA;
+}

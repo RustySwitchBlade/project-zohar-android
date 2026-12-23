@@ -20,6 +20,7 @@
 #include "ov01/menu_wep_sp_panel.h"
 #include "main/xgl_flags.h"
 #include "ov01/debug_entry.h"
+#include "x2_cheats.h"
 
 /*
  * Private battle state, in original BSS address order. Keeping these local
@@ -791,7 +792,9 @@ void x2_manInput(BattleUnit *unit) {
         if (pad & PAD_CIRCLE) {
             selection = SELECT_HIT_ACTION;
             x2_seVoiceStartDefault(SE_CONFIRM);
-            x2_dataBoxDecCategory1(x2_tgtSelectState.selectionIndex);
+            if (!x2_cheat_no_item_consume()) {
+                x2_dataBoxDecCategory1(x2_tgtSelectState.selectionIndex);
+            }
             x2_dataTargetHide();
             x2_tgtSelectState.menuMode = BATTLE_MENU_END;
         } else if (pad & PAD_CROSS) {

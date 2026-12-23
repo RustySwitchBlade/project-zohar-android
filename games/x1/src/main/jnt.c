@@ -2568,6 +2568,75 @@ void x1_JNT_setModelMatrix(void) {
 }
 
 /*
+ * Same as x1_JNT_setMDLMatrix, for a matrix buffer whose type 2 and type 5
+ * joints were already converted in place by x1_JNT_setModelMatrix: re-uploads
+ * the matrices to the shared model without running the destructive
+ * x1_MATRIX_convert4 a second time.
+ */
+static JntStaticChannel *jntApplyMDLMatrix(JntWork *work, JntStaticChannel *channel) {
+    JntModelMatrixResource *model = work->model;
+    JntStaticChannel *next_channel = channel + 1;
+
+    if (model == 0) {
+        return next_channel;
+    }
+    switch (channel->type) {
+    case 0:
+    case 1:
+    case 3:
+    case 4: break;
+    case 5:
+        {
+            unsigned short matrix_index = work->matrix_index;
+            int current_index = work->current_index;
+            unsigned char *matrices = (unsigned char *)model + model->matrices_offset;
+            JntMatrix *destination = jntMatrixAt(matrices, matrix_index);
+            JntMatrix *source = jntMatrixAt(work->matrix_buffer, current_index);
+
+            jntCopyMatrix(destination, source);
+        }
+        work->matrix_index++;
+        break;
+    case 2:
+        x1_xglMatrixMul(
+            (float (*)[4])((unsigned char *)model + model->combined_matrices_offset + (work->matrix_index << 6)),
+            work->matrix_buffer[work->current_index].elements,
+            (float (*)[4])((unsigned char *)model + model->model_matrices_offset + (work->matrix_index << 6)));
+        work->matrix_index++;
+        break;
+    case 6: work->matrix_index++; break;
+    }
+    work->current_index++;
+    return next_channel;
+}
+
+/* Re-applies an already-converted pose buffer to the model matrix tables. */
+void x1_JNT_applyModelMatrix(void) {
+    JntWork *work = &jntWork;
+    JntStaticChannel *channel;
+    int first_channel_count;
+    int channel_limit;
+
+    if (work->channels != 0 && work->model != 0 && work->matrix_buffer != 0 && work->hair_id_source != 0) {
+        channel = work->channels;
+        work->current_index = 0;
+        first_channel_count = work->hair_id_source->primary_id + work->hair_id_source->secondary_id;
+        work->matrix_index = 0;
+        if (first_channel_count != 0) {
+            do {
+                channel = jntApplyMDLMatrix(work, channel);
+            } while (work->current_index < first_channel_count);
+        }
+
+        channel_limit = work->hair_id_source->channel_limit;
+        work->matrix_index = 0;
+        while (work->current_index < channel_limit) {
+            channel = jntApplyMDLMatrix(work, channel);
+        }
+    }
+}
+
+/*
  * Scans the move elements from the first one and returns one less than the
  * index of the first element whose type is not 1, or 0 when none is found.
  */

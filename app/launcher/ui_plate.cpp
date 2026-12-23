@@ -379,6 +379,133 @@ class HaloInstancer : public Rml::DecoratorInstancer {
     Rml::PropertyId blur_, glow_colour_;
 };
 
+/* ---- PlayStation face button glyphs inside .key badges ----
+ *
+ * The bundled fonts lack the Unicode symbols for PlayStation face buttons (e.g. U+2715, U+25CB),
+ * and RmlUi does not fall back to system fonts. Drawing them as crisp vector meshes inside the
+ * 4x MSAA UI pass guarantees identical rendering across platforms and resolutions. */
+
+enum class KeyShape { Cross, Circle, Square, Triangle };
+
+void add_quad(Rml::Mesh &mesh, Rml::Vector2f a, Rml::Vector2f b, Rml::Vector2f c, Rml::Vector2f d,
+              Rml::ColourbPremultiplied colour) {
+    const int first = static_cast<int>(mesh.vertices.size());
+    for (const Rml::Vector2f &p : {a, b, c, d}) {
+        Rml::Vertex v;
+        v.position = p;
+        v.colour = colour;
+        v.tex_coord = {0, 0};
+        mesh.vertices.push_back(v);
+    }
+    for (const int k : {0, 1, 2, 0, 2, 3})
+        mesh.indices.push_back(first + k);
+}
+
+class KeyShapeDecorator : public Rml::Decorator {
+  public:
+    explicit KeyShapeDecorator(KeyShape shape) : shape_(shape) {}
+
+    Rml::DecoratorDataHandle GenerateElementData(Rml::Element *element, Rml::BoxArea) const override {
+        Rml::RenderManager *render = element->GetRenderManager();
+        if (!render)
+            return INVALID_DECORATORDATAHANDLE;
+        const Rml::Vector2f size = element->GetBox().GetSize(Rml::BoxArea::Border);
+        Rml::Mesh mesh;
+        if (size.x > 0.0f && size.y > 0.0f) {
+            const Rml::ComputedValues &style = element->GetComputedValues();
+            const Rml::ColourbPremultiplied colour = style.color().ToPremultiplied(style.opacity());
+            const float border = element->GetBox().GetEdge(Rml::BoxArea::Border, Rml::BoxEdge::Left);
+            const float inner_min = std::max(0.0f, std::min(size.x, size.y) - 2.0f * border);
+            const float em = style.font_size();
+            const float cx = size.x * 0.5f, cy = size.y * 0.5f;
+            const float stroke = std::clamp(em * 0.135f, 1.0f, std::max(1.0f, inner_min * 0.25f));
+            switch (shape_) {
+            case KeyShape::Cross: {
+                const float s = std::min(em * 0.37f, inner_min * 0.36f);
+                const float d = stroke * 0.70710678f;
+                const float arm = std::max(0.0f, s - d);
+                const Rml::Vector2f t(cx, cy - d), r(cx + d, cy), b(cx, cy + d), l(cx - d, cy);
+                add_quad(mesh, t, r, b, l, colour);
+                if (arm > 0.0f) {
+                    const Rml::Vector2f tl(-arm, -arm), tr(arm, -arm), br(arm, arm), bl(-arm, arm);
+                    add_quad(mesh, l + tl, t + tl, t, l, colour);
+                    add_quad(mesh, t + tr, r + tr, r, t, colour);
+                    add_quad(mesh, r + br, b + br, b, r, colour);
+                    add_quad(mesh, b + bl, l + bl, l, b, colour);
+                }
+                break;
+            }
+            case KeyShape::Circle: {
+                const float r_out = std::min(em * 0.41f, inner_min * 0.40f);
+                const float r_in = std::max(0.0f, r_out - stroke);
+                const int steps = 32;
+                const float two_pi = 6.2831853f;
+                for (int i = 0; i < steps; i++) {
+                    const float a0 = two_pi * static_cast<float>(i) / steps;
+                    const float a1 = two_pi * static_cast<float>(i + 1) / steps;
+                    const Rml::Vector2f d0(std::cos(a0), std::sin(a0)), d1(std::cos(a1), std::sin(a1));
+                    const Rml::Vector2f center(cx, cy);
+                    add_quad(mesh, center + d0 * r_out, center + d1 * r_out, center + d1 * r_in, center + d0 * r_in,
+                             colour);
+                }
+                break;
+            }
+            case KeyShape::Square: {
+                const float s = std::min(em * 0.37f, inner_min * 0.36f);
+                const float si = std::max(0.0f, s - stroke);
+                const Rml::Vector2f outer[4] = {{cx - s, cy - s}, {cx + s, cy - s}, {cx + s, cy + s}, {cx - s, cy + s}};
+                const Rml::Vector2f inner[4] = {
+                    {cx - si, cy - si}, {cx + si, cy - si}, {cx + si, cy + si}, {cx - si, cy + si}};
+                for (int k = 0; k < 4; k++) {
+                    const int next = (k + 1) % 4;
+                    add_quad(mesh, outer[k], outer[next], inner[next], inner[k], colour);
+                }
+                break;
+            }
+            case KeyShape::Triangle: {
+                const float r_out = std::min(em * 0.48f, inner_min * 0.46f);
+                const float r_in = std::max(0.0f, r_out - 2.0f * stroke);
+                const float ty = cy + 0.25f * r_out;
+                const float half_sqrt3 = 0.8660254f;
+                const Rml::Vector2f outer[3] = {
+                    {cx, ty - r_out}, {cx + r_out * half_sqrt3, ty + 0.5f * r_out}, {cx - r_out * half_sqrt3, ty + 0.5f * r_out}};
+                const Rml::Vector2f inner[3] = {
+                    {cx, ty - r_in}, {cx + r_in * half_sqrt3, ty + 0.5f * r_in}, {cx - r_in * half_sqrt3, ty + 0.5f * r_in}};
+                for (int k = 0; k < 3; k++) {
+                    const int next = (k + 1) % 3;
+                    add_quad(mesh, outer[k], outer[next], inner[next], inner[k], colour);
+                }
+                break;
+            }
+            }
+        }
+        return reinterpret_cast<Rml::DecoratorDataHandle>(new Rml::Geometry(render->MakeGeometry(std::move(mesh))));
+    }
+
+    void ReleaseElementData(Rml::DecoratorDataHandle data) const override {
+        delete reinterpret_cast<Rml::Geometry *>(data);
+    }
+
+    void RenderElement(Rml::Element *element, Rml::DecoratorDataHandle data) const override {
+        reinterpret_cast<Rml::Geometry *>(data)->Render(element->GetAbsoluteOffset(Rml::BoxArea::Border));
+    }
+
+  private:
+    KeyShape shape_;
+};
+
+class KeyShapeInstancer : public Rml::DecoratorInstancer {
+  public:
+    explicit KeyShapeInstancer(KeyShape shape) : shape_(shape) {}
+    Rml::SharedPtr<Rml::Decorator> InstanceDecorator(const Rml::String &, const Rml::PropertyDictionary &,
+                                                     const Rml::DecoratorInstancerInterface &) override {
+        return Rml::MakeShared<KeyShapeDecorator>(shape_);
+    }
+
+  private:
+    KeyShape shape_;
+};
+
 } // namespace
 
 void ui_plate_register() {
@@ -397,4 +524,8 @@ void ui_plate_register() {
     add("zohar-edge-below-flat", std::make_unique<EdgeInstancer>(false, true));
     add("zohar-halo", std::make_unique<HaloInstancer>(false));
     add("zohar-inset", std::make_unique<HaloInstancer>(true));
+    add("zohar-key-cross", std::make_unique<KeyShapeInstancer>(KeyShape::Cross));
+    add("zohar-key-circle", std::make_unique<KeyShapeInstancer>(KeyShape::Circle));
+    add("zohar-key-square", std::make_unique<KeyShapeInstancer>(KeyShape::Square));
+    add("zohar-key-triangle", std::make_unique<KeyShapeInstancer>(KeyShape::Triangle));
 }

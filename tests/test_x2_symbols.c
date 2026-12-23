@@ -4,6 +4,7 @@
 #include "x2_symbols.h"
 #include "x2_text.h"
 #include "zohar/zfs.h"
+#include "zohar/zi.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -292,6 +293,192 @@ static void test_disc_paint(void) {
     free(before);
 }
 
+static void test_swap_confirm(void) {
+    static const int discs[4][2] = {{0, 0}, {18, 0}, {0, 18}, {18, 18}};
+    static const int marks[4][3] = {{0xF0, 0x30, 0x30}, {0xF0, 0x80, 0xC0}, {0x30, 0xE0, 0x40}, {0x40, 0x60, 0xF0}};
+    const int cells[4][2] = {{0, 0}, {20, 0}, {40, 0}, {60, 0}};
+    char out[256];
+
+    /* All 4 combinations of button_symbols x swap_confirm. */
+    zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+    zi_set_swap_confirm(false);
+    check(x2_symbols_xbox() == 0, "original + normal is 0");
+    zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+    check(x2_symbols_xbox() == 1, "xbox + normal is 1");
+    zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+    zi_set_swap_confirm(true);
+    check(x2_symbols_xbox() == 2, "original + swap is 2");
+    zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+    check(x2_symbols_xbox() == 3, "xbox + swap is 3");
+
+    /* Original + swap: words keep PS2 names (L1, SELECT) while still rewriting analog controller's. */
+    zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+    zi_set_swap_confirm(true);
+    x2_symbols_words("Press L1 and SELECT on the analog controller's pad.",
+                     strlen("Press L1 and SELECT on the analog controller's pad."), out, sizeof(out));
+    check(strcmp(out, "Press L1 and SELECT on the controller's pad.") == 0,
+          "original + swap keeps L1/SELECT and strips analog controller's");
+
+    /* Original + swap: font color swaps Circle red <-> Cross blue, keeps Triangle green. */
+    {
+        unsigned char red[3] = {0x80, 0x20, 0x20}, blue[3] = {0x20, 0x20, 0x80}, green[3] = {0x20, 0x80, 0x20};
+        x2_symbols_font_color(X2_SYMBOL_CIRCLE, red);
+        check(red[0] == 0x20 && red[1] == 0x20 && red[2] == 0x80, "original + swap turns circle red into cross blue");
+        x2_symbols_font_color(X2_SYMBOL_CROSS, blue);
+        check(blue[0] == 0x80 && blue[1] == 0x20 && blue[2] == 0x20, "original + swap turns cross blue into circle red");
+        x2_symbols_font_color(X2_SYMBOL_TRIANGLE, green);
+        check(green[0] == 0x20 && green[1] == 0x80 && green[2] == 0x20, "original + swap keeps triangle green");
+    }
+
+    /* Xbox + swap: font color turns Circle red -> green A, Cross blue -> red B, Triangle green -> yellow Y. */
+    zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+    zi_set_swap_confirm(true);
+    {
+        unsigned char red[3] = {0x80, 0x20, 0x20}, blue[3] = {0x20, 0x20, 0x80}, green[3] = {0x20, 0x80, 0x20};
+        x2_symbols_font_color(X2_SYMBOL_CIRCLE, red);
+        check(red[0] == 0x20 && red[1] == 0x80 && red[2] == 0x20, "xbox + swap turns circle red into green A");
+        x2_symbols_font_color(X2_SYMBOL_CROSS, blue);
+        check(blue[0] == 0x80 && blue[1] == 0x20 && blue[2] == 0x20, "xbox + swap turns cross blue into red B");
+        x2_symbols_font_color(X2_SYMBOL_TRIANGLE, green);
+        check(green[0] == 0x80 && green[1] == 0x80 && green[2] == 0x20, "xbox + swap turns triangle green into yellow Y");
+    }
+
+    /* Font sheet paint: original + swap exchanges Circle & Cross cells; xbox + swap exchanges A & B. */
+    {
+        static unsigned char base[SHEET_W * SHEET_H], orig_swap[SHEET_W * SHEET_H], xbox_norm[SHEET_W * SHEET_H],
+            xbox_swap[SHEET_W * SHEET_H];
+        int x, y, ok_orig = 1, ok_xbox = 1;
+
+        memset(base, 0, sizeof(base));
+        for (y = 0; y < CELL_H; y++)
+            for (x = 0; x < CELL_W; x++) {
+                int dx = x - 9, dy = y - 12, d = dx * dx + dy * dy;
+                if (d >= 36 && d <= 64)
+                    base[y * SHEET_W + cells[X2_SYMBOL_CIRCLE][0] + x] = 200;
+                if (x == y)
+                    base[y * SHEET_W + cells[X2_SYMBOL_CROSS][0] + x] = 180;
+                if (x == 4 || x == 14)
+                    base[y * SHEET_W + cells[X2_SYMBOL_SQUARE][0] + x] = 160;
+                if (y == 6 || y == 16)
+                    base[y * SHEET_W + cells[X2_SYMBOL_TRIANGLE][0] + x] = 140;
+            }
+        memcpy(orig_swap, base, sizeof(base));
+        zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+        zi_set_swap_confirm(true);
+        x2_symbols_paint_font(orig_swap, SHEET_W, SHEET_H, cells, CELL_W, CELL_H);
+        for (y = 0; y < CELL_H; y++)
+            for (x = 0; x < CELL_W; x++) {
+                if (orig_swap[y * SHEET_W + cells[X2_SYMBOL_CIRCLE][0] + x] !=
+                        base[y * SHEET_W + cells[X2_SYMBOL_CROSS][0] + x] ||
+                    orig_swap[y * SHEET_W + cells[X2_SYMBOL_CROSS][0] + x] !=
+                        base[y * SHEET_W + cells[X2_SYMBOL_CIRCLE][0] + x] ||
+                    orig_swap[y * SHEET_W + cells[X2_SYMBOL_SQUARE][0] + x] !=
+                        base[y * SHEET_W + cells[X2_SYMBOL_SQUARE][0] + x] ||
+                    orig_swap[y * SHEET_W + cells[X2_SYMBOL_TRIANGLE][0] + x] !=
+                        base[y * SHEET_W + cells[X2_SYMBOL_TRIANGLE][0] + x])
+                    ok_orig = 0;
+            }
+        check(ok_orig, "original + swap font paint swaps circle and cross cells only");
+
+        memcpy(xbox_norm, base, sizeof(base));
+        zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+        zi_set_swap_confirm(false);
+        x2_symbols_paint_font(xbox_norm, SHEET_W, SHEET_H, cells, CELL_W, CELL_H);
+
+        memcpy(xbox_swap, base, sizeof(base));
+        zi_set_swap_confirm(true);
+        x2_symbols_paint_font(xbox_swap, SHEET_W, SHEET_H, cells, CELL_W, CELL_H);
+        for (y = 0; y < CELL_H; y++)
+            for (x = 0; x < CELL_W; x++) {
+                if (xbox_swap[y * SHEET_W + cells[X2_SYMBOL_CIRCLE][0] + x] !=
+                        xbox_norm[y * SHEET_W + cells[X2_SYMBOL_CROSS][0] + x] ||
+                    xbox_swap[y * SHEET_W + cells[X2_SYMBOL_CROSS][0] + x] !=
+                        xbox_norm[y * SHEET_W + cells[X2_SYMBOL_CIRCLE][0] + x] ||
+                    xbox_swap[y * SHEET_W + cells[X2_SYMBOL_SQUARE][0] + x] !=
+                        xbox_norm[y * SHEET_W + cells[X2_SYMBOL_SQUARE][0] + x] ||
+                    xbox_swap[y * SHEET_W + cells[X2_SYMBOL_TRIANGLE][0] + x] !=
+                        xbox_norm[y * SHEET_W + cells[X2_SYMBOL_TRIANGLE][0] + x])
+                    ok_xbox = 0;
+            }
+        check(ok_xbox, "xbox + swap font paint swaps A and B letters cleanly");
+    }
+
+    /* Disc sheet paint (botan.xtx): original + swap swaps Circle & Cross discs pixel-exact and leaves plate alone;
+     * xbox + swap swaps A & B discs. */
+    {
+        unsigned char *base = calloc(BOTAN_W * BOTAN_H, 4);
+        unsigned char *orig_swap = malloc(BOTAN_W * BOTAN_H * 4);
+        unsigned char *xbox_norm = malloc(BOTAN_W * BOTAN_H * 4);
+        unsigned char *xbox_swap = malloc(BOTAN_W * BOTAN_H * 4);
+        int i, x, y, painted, ok_orig = 1, ok_xbox = 1;
+
+        for (i = 0; i < 4; i++)
+            for (y = 0; y < 18; y++)
+                for (x = 0; x < 18; x++) {
+                    int dx = 2 * x - 17, dy = 2 * y - 17, d = dx * dx + dy * dy;
+                    if (d > 16 * 16)
+                        continue;
+                    if (abs(dx) <= 7 && abs(dy) <= 7 && (abs(dx) <= 2 || abs(dy) <= 2))
+                        put_rgba(base, discs[i][0] + x, discs[i][1] + y, marks[i][0], marks[i][1], marks[i][2]);
+                    else
+                        put_rgba(base, discs[i][0] + x, discs[i][1] + y, 0x70, 0x70, 0x78);
+                }
+        for (y = 2; y < 16; y++)
+            for (x = 46; x < 62; x++)
+                put_rgba(base, x, y, 0xD0, 0xD0, 0xD0);
+        for (y = 4; y < 14; y++)
+            for (x = 51; x < 56; x++)
+                if (y == 4 || y == 8 || y == 13 || x == 55)
+                    put_rgba(base, x, y, 0x20, 0x20, 0x20);
+
+        memcpy(orig_swap, base, BOTAN_W * BOTAN_H * 4);
+        zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+        zi_set_swap_confirm(true);
+        painted = x2_symbols_paint("omiya\\botan.xtx", 0, 16, 0x13, 0xFFFFFFFFu, orig_swap, BOTAN_W, BOTAN_H, 0, 0);
+        check(painted == 2, "original + swap paints only the 2 swapped discs of botan.xtx");
+        for (y = 0; y < 18; y++)
+            for (x = 0; x < 18; x++) {
+                size_t c0 = ((size_t)(discs[0][1] + y) * BOTAN_W + discs[0][0] + x) * 4;
+                size_t c1 = ((size_t)(discs[1][1] + y) * BOTAN_W + discs[1][0] + x) * 4;
+                size_t c2 = ((size_t)(discs[2][1] + y) * BOTAN_W + discs[2][0] + x) * 4;
+                size_t c3 = ((size_t)(discs[3][1] + y) * BOTAN_W + discs[3][0] + x) * 4;
+                if (memcmp(orig_swap + c0, base + c3, 4) != 0 || memcmp(orig_swap + c3, base + c0, 4) != 0 ||
+                    memcmp(orig_swap + c1, base + c1, 4) != 0 || memcmp(orig_swap + c2, base + c2, 4) != 0)
+                    ok_orig = 0;
+            }
+        for (y = 3; y < 15; y++)
+            for (x = 49; x < 59; x++)
+                if (memcmp(orig_swap + ((size_t)y * BOTAN_W + x) * 4, base + ((size_t)y * BOTAN_W + x) * 4, 4) != 0)
+                    ok_orig = 0;
+        check(ok_orig, "original + swap swaps circle/cross discs pixel-exact and preserves square/triangle/plate");
+
+        memcpy(xbox_norm, base, BOTAN_W * BOTAN_H * 4);
+        zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+        zi_set_swap_confirm(false);
+        x2_symbols_paint("omiya\\botan.xtx", 0, 16, 0x13, 0xFFFFFFFFu, xbox_norm, BOTAN_W, BOTAN_H, 0, 0);
+
+        memcpy(xbox_swap, base, BOTAN_W * BOTAN_H * 4);
+        zi_set_swap_confirm(true);
+        x2_symbols_paint("omiya\\botan.xtx", 0, 16, 0x13, 0xFFFFFFFFu, xbox_swap, BOTAN_W, BOTAN_H, 0, 0);
+        for (y = 0; y < 18; y++)
+            for (x = 0; x < 18; x++) {
+                size_t c0 = ((size_t)(discs[0][1] + y) * BOTAN_W + discs[0][0] + x) * 4;
+                size_t c3 = ((size_t)(discs[3][1] + y) * BOTAN_W + discs[3][0] + x) * 4;
+                if (memcmp(xbox_swap + c0, xbox_norm + c3, 4) != 0 || memcmp(xbox_swap + c3, xbox_norm + c0, 4) != 0)
+                    ok_xbox = 0;
+            }
+        check(ok_xbox, "xbox + swap swaps A and B discs cleanly on botan.xtx");
+
+        free(base);
+        free(orig_swap);
+        free(xbox_norm);
+        free(xbox_swap);
+    }
+
+    zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+    zi_set_swap_confirm(false);
+}
+
 int main(int argc, char **argv) {
     ZfsSystem *fs = zfs_create(1);
 
@@ -304,6 +491,7 @@ int main(int argc, char **argv) {
     test_font_glyphs();
     test_font_paint();
     test_disc_paint();
+    test_swap_confirm();
     zfs_destroy(fs);
     if (failures) {
         printf("%d failures\n", failures);

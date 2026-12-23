@@ -424,9 +424,14 @@ void x1_xglSoundSequenceStop(void) {
  * Does nothing when its bank is not loaded.
  */
 void x1_xglSoundEffectNormalDirect(int effect_id) {
-    unsigned short handle = x1_SoundWork.effect_banks[effect_id >> 16].handle;
+    int bank = effect_id >> 16;
+    unsigned short handle;
     int source_id;
 
+    if (bank < 0 || bank >= SOUND_EFFECT_BANKS) {
+        return;
+    }
+    handle = x1_SoundWork.effect_banks[bank].handle;
     if (handle == SOUND_HANDLE_NONE) {
         return;
     }
@@ -442,8 +447,12 @@ void x1_xglSoundEffectNormalDirect(int effect_id) {
 /* Queues a normal play packet for the effect. A zero pitch is randomized for ids 1-3 and 5. */
 void x1_xglSoundEffectNormalID(int soundEffectId, int pitch) {
     int bank = soundEffectId >> 16;
-    unsigned short handle = x1_SoundWork.effect_banks[bank].handle;
+    unsigned short handle;
 
+    if (bank < 0 || bank >= SOUND_EFFECT_BANKS) {
+        return;
+    }
+    handle = x1_SoundWork.effect_banks[bank].handle;
     if (handle == SOUND_HANDLE_NONE) {
         return;
     }
@@ -457,11 +466,15 @@ void x1_xglSoundEffectNormalID(int soundEffectId, int pitch) {
 
 void x1_xglSoundEffectParamDirect(int soundEffectId, int volume, int pan) {
     int bank = soundEffectId >> 16;
-    unsigned short handle = x1_SoundWork.effect_banks[bank].handle;
+    unsigned short handle;
 
+    if (bank < 0 || bank >= SOUND_EFFECT_BANKS) {
+        return;
+    }
+    handle = x1_SoundWork.effect_banks[bank].handle;
     if (handle != SOUND_HANDLE_NONE) {
         int effect_id = (int)((unsigned int)handle << 16) + (soundEffectId & 0xFFFF);
-        int clamped_volume = volume < SOUND_VOLUME_RANGE ? volume : SOUND_VOLUME_MAX;
+        int clamped_volume = volume < 0 ? 0 : (volume < SOUND_VOLUME_RANGE ? volume : SOUND_VOLUME_MAX);
 
         x1_SsdPlayEffectParam(effect_id, clamped_volume, pan, 0);
     }
@@ -469,11 +482,15 @@ void x1_xglSoundEffectParamDirect(int soundEffectId, int volume, int pan) {
 
 void x1_xglSoundEffectParamID(int soundEffectId, int volume, int pan, int pitch) {
     int bank = soundEffectId >> 16;
-    unsigned short handle = x1_SoundWork.effect_banks[bank].handle;
+    unsigned short handle;
 
+    if (bank < 0 || bank >= SOUND_EFFECT_BANKS) {
+        return;
+    }
+    handle = x1_SoundWork.effect_banks[bank].handle;
     if (handle != SOUND_HANDLE_NONE) {
         int effect_id = (int)((unsigned int)handle << 16) + (soundEffectId & 0xFFFF);
-        int clamped_volume = volume < SOUND_VOLUME_RANGE ? volume : SOUND_VOLUME_MAX;
+        int clamped_volume = volume < 0 ? 0 : (volume < SOUND_VOLUME_RANGE ? volume : SOUND_VOLUME_MAX);
 
         x1_xglMakeSePacket(SOUND_SE_PLAY_PARAM, effect_id, clamped_volume, pan, pitch);
     }
@@ -518,24 +535,41 @@ void x1_xglSoundEffectPosID(int soundEffectId, const float *position, int use_up
         x1_xglSoundEffectParamID(soundEffectId, volume, pan, source);
         return;
     }
-    x1_xglMakeSePacket(SOUND_SE_PLAY_POSITION,
-                       (x1_SoundWork.effect_banks[soundEffectId >> 16].handle << 16) + (soundEffectId & 0xFFFF), volume,
-                       pan, source);
+    {
+        int bank = soundEffectId >> 16;
+
+        if (bank >= 0 && bank < SOUND_EFFECT_BANKS) {
+            unsigned short handle = x1_SoundWork.effect_banks[bank].handle;
+
+            if (handle != SOUND_HANDLE_NONE) {
+                x1_xglMakeSePacket(SOUND_SE_PLAY_POSITION, ((int)handle << 16) + (soundEffectId & 0xFFFF), volume, pan,
+                                   source);
+            }
+        }
+    }
 }
 
 void x1_xglSoundEffectStopDirect(int soundEffectId) {
     int bank = soundEffectId >> 16;
-    unsigned short handle = x1_SoundWork.effect_banks[bank].handle;
+    unsigned short handle;
     int source = soundEffectId & 0xFFFF;
 
+    if (bank < 0 || bank >= SOUND_EFFECT_BANKS) {
+        return;
+    }
+    handle = x1_SoundWork.effect_banks[bank].handle;
     if (handle != SOUND_HANDLE_NONE) {
         x1_SsdStopEffect((handle << 16) + source, 0);
     }
 }
 
 void x1_xglSoundEffectStopBank(int bank) {
-    unsigned short handle = x1_SoundWork.effect_banks[bank].file_handle;
+    unsigned short handle;
 
+    if (bank < 0 || bank >= SOUND_EFFECT_BANKS) {
+        return;
+    }
+    handle = x1_SoundWork.effect_banks[bank].file_handle;
     if (handle != SOUND_HANDLE_NONE) {
         x1_SsdStopEffectFileID(handle);
     }
@@ -543,8 +577,12 @@ void x1_xglSoundEffectStopBank(int bank) {
 
 void x1_xglSoundEffectStopID(int soundEffectId, int source) {
     int bank = soundEffectId >> 16;
-    unsigned short handle = x1_SoundWork.effect_banks[bank].handle;
+    unsigned short handle;
 
+    if (bank < 0 || bank >= SOUND_EFFECT_BANKS) {
+        return;
+    }
+    handle = x1_SoundWork.effect_banks[bank].handle;
     if (handle != SOUND_HANDLE_NONE) {
         x1_xglMakeSePacket(SOUND_SE_STOP, ((int)handle << 16) + (soundEffectId & 0xFFFF), source);
     }
@@ -567,9 +605,11 @@ int x1_xglSoundEffectCheckID(int soundEffectId) {
         result = x1_SsdCheckPlayEffectAll();
     } else {
         bank = soundEffectId >> 16;
-        handle = x1_SoundWork.effect_banks[bank].handle;
-        if (handle != SOUND_HANDLE_NONE) {
-            x1_SsdCheckPlayEffect((handle << 16) + (soundEffectId & 0xFFFF), 0);
+        if (bank >= 0 && bank < SOUND_EFFECT_BANKS) {
+            handle = x1_SoundWork.effect_banks[bank].handle;
+            if (handle != SOUND_HANDLE_NONE) {
+                x1_SsdCheckPlayEffect((handle << 16) + (soundEffectId & 0xFFFF), 0);
+            }
         }
     }
     do {
@@ -588,7 +628,8 @@ void x1_xglSoundStreamOpenPcm(int stream, const char *source) {
         if ((source != 0) && (x1_xglCdStreamOpen(&state->cd, source) >= 0)) {
             state->cd.ring_size = SOUND_STREAM_CHUNK;
             x1_xglCdStreamReadRing(&state->cd, SOUND_STREAM_PREFILL_BYTES);
-            state->cd.ring.read_position = 0;
+            /* Keep read_position one chunk behind segment_index (0) so refills never wrap onto unread chunk 0. */
+            state->cd.ring.read_position = SOUND_STREAM_BUFFER_BYTES - SOUND_STREAM_CHUNK;
             x1_SsdInitPcmStream(SOUND_STREAM_CHUNK, SOUND_STREAM_CHUNKS);
             do {
 
@@ -613,7 +654,8 @@ void x1_xglSoundStreamOpenVagStereoParam(int stream, const char *source, int pit
         if ((source != 0) && (x1_xglCdStreamOpen(&state->cd, source) >= 0)) {
             state->cd.ring_size = SOUND_STREAM_CHUNK;
             x1_xglCdStreamReadRing(&state->cd, SOUND_STREAM_PREFILL_BYTES);
-            state->cd.ring.read_position = 0;
+            /* Keep read_position one chunk behind segment_index (0) so refills never wrap onto unread chunk 0. */
+            state->cd.ring.read_position = SOUND_STREAM_BUFFER_BYTES - SOUND_STREAM_CHUNK;
             x1_SsdInitVagStreamStereo(SOUND_STREAM_CHUNK, SOUND_STREAM_CHUNKS);
             do {
 
@@ -642,7 +684,8 @@ void x1_xglSoundStreamOpenVagMultiParam(int stream, const char *source, int pitc
         if ((source != 0) && (x1_xglCdStreamOpen(&state->cd, source) >= 0)) {
             state->cd.ring_size = SOUND_STREAM_CHUNK;
             x1_xglCdStreamReadRing(&state->cd, SOUND_STREAM_PREFILL_BYTES);
-            state->cd.ring.read_position = 0;
+            /* Keep read_position one chunk behind segment_index (0) so refills never wrap onto unread chunk 0. */
+            state->cd.ring.read_position = SOUND_STREAM_BUFFER_BYTES - SOUND_STREAM_CHUNK;
             x1_SsdInitVagStreamMono(SOUND_STREAM_CHUNK, 1, SOUND_STREAM_CHUNKS);
             do {
 
@@ -684,15 +727,15 @@ void x1_xglSoundStreamStop(int stream) {
         } while (x1_SsdGetResultValue(&result) < 0);
         if ((unsigned char)result != 0) {
             x1_SsdStopPcmStream(0);
-            x1_SsdDisposePcmStream();
         }
+        x1_SsdDisposePcmStream();
         break;
     case SOUND_STREAM_VAG_STEREO: x1_SsdGetVagStreamStatusStereo(); do {
         } while (x1_SsdGetResultValue(&result) < 0);
         if ((unsigned char)result != 0) {
             x1_SsdStopVagStream(0);
-            x1_SsdDisposeVagStream();
         }
+        x1_SsdDisposeVagStream();
         break;
     case SOUND_STREAM_VAG_MULTI: x1_SsdStopVagStream(0); do {
         } while (x1_SsdGetResultValue(&result) < 0);
@@ -755,7 +798,7 @@ static int stream_check(int stream_flags, CdStreamParam *stream) {
                     (stream->ring.write_position + SOUND_STREAM_CHUNK) % stream->ring.capacity;
                 stream->state++;
             } else if (stream->ring.read_position == stream->ring.write_position) {
-                return request == 3 ? -1 : 0;
+                return request >= 3 ? -1 : 0;
             }
         }
         result = 1;
@@ -764,65 +807,83 @@ static int stream_check(int stream_flags, CdStreamParam *stream) {
 }
 
 /*
- * Shows the stream activity indicator and feeds the driver the next chunk of the
- * active stream. Stops the stream when it ends.
+ * Shows the stream activity indicator and tops up the driver's ring (up to SOUND_STREAM_CHUNKS
+ * chunks per call) from the active stream. Stops the stream when it ends.
  */
 int x1_xglSoundStreamMain(void) {
     SoundStream *state = &x1_SoundWork.stream;
     RssdRpcResponse parameters;
     int result;
     int status;
+    int step;
+    int fed;
 
     if (state->playback.type != SOUND_STREAM_NONE) {
         count_3++;
         x1_xglFontDebugPrintf(244, 8, x1_animationCharFormat, anim_4_004DC358[(count_3 >> 3) & 3]);
     }
     status = -1;
-    switch (state->playback.type) {
-    case SOUND_STREAM_NONE: break;
-    case SOUND_STREAM_PCM: x1_SsdGetPcmStreamStatus(); do {
-
-        } while (x1_SsdGetResultValue(&result) < 0);
-        status = stream_check(result, &state->cd);
-        if (status == -1) {
-            x1_xglSoundStreamStop(0);
-        } else if (status == 1) {
+    for (fed = 0; fed < SOUND_STREAM_CHUNKS && state->playback.type != SOUND_STREAM_NONE; fed++) {
+        x1_xglCdStreamReadRingCore(&state->cd);
+        switch (state->playback.type) {
+        case SOUND_STREAM_PCM:
+            x1_SsdGetPcmStreamStatus();
+            do {
+            } while (x1_SsdGetResultValue(&result) < 0);
+            step = stream_check(result, &state->cd);
+            if (step == -1) {
+                x1_xglSoundStreamStop(0);
+                return -1;
+            }
+            if (step == 0)
+                return fed > 0 ? 1 : 0;
             x1_SsdSetPcmStreamData(state->playback.playback_buffer +
                                        (state->playback.segment_index << SOUND_STREAM_CHUNK_SHIFT),
                                    SOUND_STREAM_CHUNK);
             state->cd.ring.read_position = state->playback.segment_index << SOUND_STREAM_CHUNK_SHIFT;
             state->playback.segment_index = (state->playback.segment_index + 1) & SOUND_STREAM_CHUNK_MASK;
-        }
-        break;
-    case SOUND_STREAM_VAG_STEREO: x1_SsdGetVagStreamStatusStereo(); do {
-
-        } while (x1_SsdGetResultValue(&result) < 0);
-        status = stream_check(result, &state->cd);
-        if (status == -1) {
-            x1_xglSoundStreamStop(0);
-        } else if (status == 1) {
+            status = 1;
+            break;
+        case SOUND_STREAM_VAG_STEREO:
+            x1_SsdGetVagStreamStatusStereo();
+            do {
+            } while (x1_SsdGetResultValue(&result) < 0);
+            step = stream_check(result, &state->cd);
+            if (step == -1) {
+                x1_xglSoundStreamStop(0);
+                return -1;
+            }
+            if (step == 0)
+                return fed > 0 ? 1 : 0;
             x1_SsdSetVagStreamDataStereo(
                 0, state->playback.playback_buffer + (state->playback.segment_index << SOUND_STREAM_CHUNK_SHIFT),
                 SOUND_STREAM_CHUNK);
             state->cd.ring.read_position = state->playback.segment_index << SOUND_STREAM_CHUNK_SHIFT;
             state->playback.segment_index = (state->playback.segment_index + 1) & SOUND_STREAM_CHUNK_MASK;
-        }
-        break;
-    case SOUND_STREAM_VAG_MULTI: x1_SsdGetVagStreamStatusAll(); do {
-
-        } while (x1_SsdGetResultParam(&parameters) < 0);
-        result = parameters.arguments[0];
-        status = stream_check(result, &state->cd);
-        if (status == -1) {
-            x1_xglSoundStreamStop(0);
-        } else if (status == 1) {
+            status = 1;
+            break;
+        case SOUND_STREAM_VAG_MULTI:
+            x1_SsdGetVagStreamStatusAll();
+            do {
+            } while (x1_SsdGetResultParam(&parameters) < 0);
+            result = parameters.arguments[0];
+            step = stream_check(result, &state->cd);
+            if (step == -1) {
+                x1_xglSoundStreamStop(0);
+                return -1;
+            }
+            if (step == 0)
+                return fed > 0 ? 1 : 0;
             x1_SsdSetVagStreamDataMono(
                 0, state->playback.playback_buffer + (state->playback.segment_index << SOUND_STREAM_CHUNK_SHIFT),
                 SOUND_STREAM_CHUNK);
             state->cd.ring.read_position = state->playback.segment_index << SOUND_STREAM_CHUNK_SHIFT;
             state->playback.segment_index = (state->playback.segment_index + 1) & SOUND_STREAM_CHUNK_MASK;
+            status = 1;
+            break;
+        default:
+            return status;
         }
-        break;
     }
     return status;
 }

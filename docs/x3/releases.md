@@ -23,6 +23,7 @@ Both `zmod` data tables (`games/x3/convert/x3_tables.cpp`) and text tables (`gam
 | Where | North American program | Japanese program |
 | --- | --- | --- |
 | Default language (`src/main/xglDebugFile.c`) | Language `0` (`"us"`) | Language `1` (`"jp"`) |
+| Common effect packages (`src/main/xc_decode.c`, `src/main/srs.c`) | `ef\esp\us\cfdef.esp`, `ef\esp\us\default.esp`, `ef\esd\us\ce*_999.esd` | Tries `ef\esp\jp\*` / `ef\esd\jp\*` first and falls back to `ef\esp\cfdef.esp`, `ef\esp\default.esp`, and `ef\esd\ce000\*` when absent |
 | Font lookup (`src/main/xgl_font.c`, `port/x3_font.c`) | `mnu\us\font0.bin` / `font1.bin`, CP1252 single-byte glyphs and subset EUC-JP pairs | `mnu\jp\font0.bin` / `font1.bin`, full EUC-JP two-byte pairs (`high >= 0xA0`), `0xC0` proportional glyphs |
 | Options menu (`src/main/menuStatusWindows.c`) | Language option row offset base | Adds `+0x1B2` to the language option row index (`SLPS_256.40`) |
 | Memory card families (`src/main/xgl_mc_request.c`, `port/x3_saves.c`) | `/BASLUS-21389Xeno3`, Episode II check `/BASLUS-20892Xeno2` | `/BISLPS-25640Xeno3`, Episode II check `/BISLPS-25368Xeno2` (`x2/saves-SLPS-25368`) |

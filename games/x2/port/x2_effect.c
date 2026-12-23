@@ -43,6 +43,12 @@ typedef struct Mapper {
     uint64_t file_key;
     Images *images;
     int tried;
+    int last_valid;
+    unsigned int last_image_block;
+    unsigned int last_clut_block;
+    ZrImage *last_image;
+    int last_width;
+    int last_height;
 } Mapper;
 
 static struct {
@@ -50,6 +56,7 @@ static struct {
     float scale[4], offset[4];
     float origin[2];
     int anchor;
+    int widened;
     int scissor_enable;
     int16_t scissor[4];
     unsigned int clamp;
@@ -77,6 +84,11 @@ void x2_effect_view_set_screen(const float scale[4], const float offset[4], floa
     effect.origin[0] = origin_x;
     effect.origin[1] = origin_y;
     effect.anchor = anchor;
+    effect.widened = 0;
+}
+
+void x2_effect_view_set_widened(int widened) {
+    effect.widened = widened != 0;
 }
 
 void x2_effect_view_set_scissor(int enable, int x, int y, int width, int height) {
@@ -291,6 +303,8 @@ void x2_effect_mapper_set(int mapper, const void *file, unsigned int area_block)
     images_close(m->images);
     m->images = 0;
     m->tried = 0;
+    m->last_valid = 0;
+    m->last_image = 0;
     m->file = file;
     m->area_block = area_block;
     m->file_key = file_key;
@@ -315,6 +329,8 @@ static ZrImage *mapper_find(Mapper *m, unsigned int base_block, unsigned int pal
         images_close(m->images);
         m->images = 0;
         m->tried = 0;
+        m->last_valid = 0;
+        m->last_image = 0;
     }
     if (!m->tried) {
         m->tried = 1;
@@ -322,13 +338,26 @@ static ZrImage *mapper_find(Mapper *m, unsigned int base_block, unsigned int pal
     }
     if (!m->images)
         return 0;
+    if (m->last_valid && m->last_image_block == image_block && m->last_clut_block == clut_block) {
+        *width = m->last_width;
+        *height = m->last_height;
+        return m->last_image;
+    }
     for (i = 0; i < m->images->count; i++) {
         const Picture *picture = &m->images->pictures[i];
 
         if (picture->image_block == image_block && picture->palette_block == clut_block) {
+            ZrImage *image = zr_texture_set_image(m->images->set, (uint32_t)i);
+
+            m->last_valid = 1;
+            m->last_image_block = image_block;
+            m->last_clut_block = clut_block;
+            m->last_image = image;
+            m->last_width = picture->width;
+            m->last_height = picture->height;
             *width = picture->width;
             *height = picture->height;
-            return zr_texture_set_image(m->images->set, (uint32_t)i);
+            return image;
         }
     }
     return 0;
@@ -405,7 +434,7 @@ static const Zr2dVertex *effect_cover(ZrFrame *frame, const ZrState *state, cons
     double k;
     int i;
 
-    if (extend <= 0 || count <= 0 || count > EFFECT_COVER_VERTICES ||
+    if (effect.widened || extend <= 0 || count <= 0 || count > EFFECT_COVER_VERTICES ||
         (state->anchor != ZR_ANCHOR_CENTRE && state->anchor != ZR_ANCHOR_PICTURE))
         return vertices;
     left = state->anchor == ZR_ANCHOR_PICTURE ? (int64_t)extend * 16 : 0;
@@ -441,10 +470,15 @@ static const Zr2dVertex *effect_cover(ZrFrame *frame, const ZrState *state, cons
     middle_x = left + (ZR_GAME_WIDTH / 2) * 16;
     k = (double)(ZR_GAME_WIDTH + 2 * extend) / ZR_GAME_WIDTH;
     for (i = 0; i < count; i++) {
+        int64_t sx = middle_x + (int64_t)llround((vertices[i].x - middle_x) * k);
+
         scaled[i] = vertices[i];
-        scaled[i].x = (int32_t)(middle_x + (int64_t)llround((vertices[i].x - middle_x) * k));
-        if (full_y)
-            scaled[i].y = (int32_t)(middle_y + (int64_t)llround((vertices[i].y - middle_y) * k));
+        scaled[i].x = (int32_t)(sx < INT32_MIN ? INT32_MIN : sx > INT32_MAX ? INT32_MAX : sx);
+        if (full_y) {
+            int64_t sy = middle_y + (int64_t)llround((vertices[i].y - middle_y) * k);
+
+            scaled[i].y = (int32_t)(sy < INT32_MIN ? INT32_MIN : sy > INT32_MAX ? INT32_MAX : sy);
+        }
     }
     return scaled;
 }
@@ -475,5 +509,16 @@ void x2_effect_draw(const ZrState *state, int kind, const Zr2dVertex *vertices, 
     case X2_EFFECT_TRIANGLES: zr_2d_triangles(frame, vertices, count - count % 3); break;
     default: break;
     }
+    x2_frame_layer_end();
+}
+
+void x2_effect_draw_triangles_raw(const ZrState *state, const Zr2dVertex *vertices, int count) {
+    ZrFrame *frame = x2_frame_current();
+
+    if (!frame || count < 3)
+        return;
+    x2_frame_layer_begin(ZR_LAYER_EFFECTS);
+    zr_2d_set_state(frame, state);
+    zr_2d_triangles(frame, vertices, count - count % 3);
     x2_frame_layer_end();
 }

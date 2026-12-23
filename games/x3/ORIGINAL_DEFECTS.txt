@@ -573,6 +573,16 @@ B57 A sound number used as a channel handle
           seFade with the sound number 201.
     Port: the state read is zero, as in the original, and it is reported.
 
+B58 The player looks at a person without a model
+    Reported: at run time
+    Site: src/main/playerController.c, x3_playerFocusTargetUpdate.
+    Original: the point that the player character looks at is taken from a matrix of the nearest
+          person's model, with no test that the person has a model.
+    Observable: nothing in a game played from its start. Only hit when jumping into the E.V.S. map
+          2790 with sceneFlag < 0x85: its script then places C3mai00, which the resource list of
+          the place does not load.
+    Port: the player has no look target, and it is reported.
+
 # ==============================================================================================
 # Class c: reproduced by default, fixed by an option
 # ==============================================================================================

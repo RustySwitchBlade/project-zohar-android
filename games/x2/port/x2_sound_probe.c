@@ -17,6 +17,7 @@
 
 /* The bank slot of the first map bank: where a probe effect bank goes unless the argument says. */
 #define PROBE_SLOT 3
+#define PROBE_BANK_SLOTS 22 /* size of x2_seBankAddressTable */
 /* The sweep: frames each effect and each song is given by default. */
 #define SWEEP_EFFECT_FRAMES 45
 #define SWEEP_MUSIC_FRAMES 300
@@ -99,7 +100,7 @@ static int bank_name(const char *text, char *name, int *slot) {
         return 0;
     memcpy(name, text, length);
     name[length] = 0;
-    return !at || (number(at + 1, slot) && *slot >= 1 && *slot < X2_SND_BANK_SLOTS);
+    return !at || (number(at + 1, slot) && *slot >= 1 && *slot < PROBE_BANK_SLOTS);
 }
 
 /* Reads NAME+NAME... into the probe's name list. */
@@ -210,8 +211,13 @@ int x2_sound_probe_notes(int slot, int *notes, int count) {
 
 /* Loads the bank as the game's map bank load does: into its slot, at the slot's address. */
 static int load_bank(const char *name, int slot) {
-    const int size = x2_seBankLoad(slot, name, x2_seBankAddressTable[slot]);
+    int size;
 
+    if (slot < 0 || slot >= PROBE_BANK_SLOTS) {
+        zlog_write(log_channel(), ZLOG_WARN, "sound probe: slot %d is out of range", slot);
+        return 0;
+    }
+    size = x2_seBankLoad(slot, name, x2_seBankAddressTable[slot]);
     if (size <= 0) {
         zlog_write(log_channel(), ZLOG_WARN, "sound probe: the bank '%s' did not load into slot %d (%d)", name, slot,
                    size);

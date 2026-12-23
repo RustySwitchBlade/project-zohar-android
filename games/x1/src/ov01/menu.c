@@ -19,6 +19,7 @@
 #include "x1_picture.h"
 #include "zohar/zr.h"
 #include "x1_text.h"
+#include "main/step_loop.h"
 #include "main/xgl_thread.h"
 #include "main/xgl_pad.h"
 
@@ -556,6 +557,10 @@ void x1_menuBatObjFree(ObjectTask *task) {
     BattleUnit *unit;
     MenuBatCmdEntry *table;
 
+    if (!x1_Step.tick && menuResBat != 0) {
+        x1_StepPadTaken(0, PAD_CROSS, PAD_CROSS);
+        return;
+    }
     unit = ((MenuBatWork *)task->work)->unit;
     if (x1_calcUPGet(unit)->flags & CALC_UNIT_FLAG_IS_AGWS) {
         table = agwsTbl_00A3F088;
@@ -1446,7 +1451,7 @@ void x1_menuStatPreObjDraw(ObjectTask *task) {
 }
 
 int x1_objCmdNext(ObjectTask *task);
-int x1_objHatoVec(ObjectTask *task, int direction);
+void x1_objHatoVec(ObjectTask *task, int direction);
 int x1_objStdMove(ObjectTask *task);
 
 /*
@@ -3603,6 +3608,11 @@ void x1_dmgNumPut(GrPacket *packet, int x, int y, int num, int type) {
     int digitWidth;
 
     digitWidth = 0xF;
+    if (num > 9999) {
+        num = 9999;
+    } else if (num < 0) {
+        num = 0;
+    }
     place = 1;
     divisor = 1000;
     x1_digits = 0;
@@ -4320,3 +4330,8 @@ static const X1TextCell x1_text_cells[] = {
     X1_TEXT_POINTER_CELL(atr3Name[5], X1_TEXT_OV01_MENU_JP_TEXT),
 };
 X1_TEXT_CELLS(x1_text_cells)
+
+/* For the achievements (port/x1_achievements.c). */
+const void *x1_achEventTimer(void) {
+    return &eventTimer;
+}

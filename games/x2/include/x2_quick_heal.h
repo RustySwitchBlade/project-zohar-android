@@ -15,8 +15,17 @@ int x2_quick_heal_priority(void);
  * priority order. Writes the summary to out (when non-null) and returns ZGAME_QUICK_HEAL_*. */
 int x2_quick_heal_run(int priority, ZgsQuickHealResult *out);
 
-/* Runs x2_quick_heal_run, plays the field sound effect for the outcome and reports the result to
- * the session's notice line. */
+/* Runs x2_quick_heal_run (or opens the native in-game confirmation dialog when enabled), plays the
+ * field sound effect for the outcome and reports the result to the session's notice line. */
 void x2_quick_heal_trigger(void);
+
+/* Per-frame update of the native in-game quick-heal confirmation dialog. */
+void x2_quick_heal_dialog_update(void);
+
+/* Nonzero while the native in-game quick-heal confirmation dialog is open or closing. */
+int x2_quick_heal_dialog_active(void);
+
+/* Clears quick-heal confirmation dialog state on map or message reset. */
+void x2_quick_heal_dialog_reset(void);
 
 #endif

@@ -109,5 +109,11 @@ void x3_sdvFlareUpdateOwner(SdvFlareOwner *owner, const void *scriptBase, int el
 void x3_sdvFlareBlockDraw(SdvFlareOwner *block, int resourceType);
 void x3_sdvReleaseFlareBlock(SdvFlareOwner *block);
 void x3_sefPacketFlush(void);
+/* PORT: the flare heads between two logic frames (see sefShowBegin in seft.c). */
+void x3_sdvFlareShowKeep(unsigned long long logic);
+void x3_sdvFlareShowPut(float r);
+void x3_sdvFlareShowTake(void);
+void x3_sdvFlareShowForget(int index);
+void x3_sdvFlareShowAudit(unsigned long long logic, float reached);
 
 #endif

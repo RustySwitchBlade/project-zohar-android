@@ -7,6 +7,8 @@
 #include "main/poolBlock.h"
 #include "main/runtime.h"
 #include "main/xgl_cd.h"
+#include "zohar/zp.h"
+#include "zohar/zrt.h"
 
 #define CD_READ_QUEUE_SIZE 64  /* entries per channel in gXglCdReadQueue */
 #define CD_READ_ALL_CHANNELS 3 /* unit value meaning "search channels 0..2" */
@@ -77,10 +79,25 @@ void x3_xglCdWaitQueueDrain(s32 channel, s32 debugPrint, void (*callback)(s32)) 
             callback(remaining);
         }
         if (debugPrint != 0) {
+            if (zrt_clock_mode() != ZRT_CLOCK_STEP) {
+                uint64_t deadline = zp_time_ns() + 10000000ULL;
+
+                while (x3_xglCdReadQueuedCount(channel) != 0) {
+                    uint64_t now = zp_time_ns();
+                    if (now >= deadline) {
+                        break;
+                    }
+                    x3_xglCdDrainControlThread((unsigned int)((deadline - now) / 1000ULL));
+                }
+                remaining = x3_xglCdReadQueuedCount(channel);
+                if (remaining == 0) {
+                    break;
+                }
+            }
             x3_xglFontDebugPrintf(0xF0, 0x20, "%2d", remaining);
             x3_xglSleep();
         } else {
-            x3_xglCdControlThread();
+            x3_xglCdDrainControlThread(10000);
         }
     }
 }

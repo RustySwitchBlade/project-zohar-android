@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include "x1_frame.h"
 #include "x1_step_audit.h"
 #include "zohar/zmem.h"
 #include "main/xgl_thread.h"
@@ -75,6 +76,7 @@ extern EnemyWorkEntry x1_enepc[16];
 static void ACT_updateMotionCore(Actor *x1_actor, int pause);
 static void ACT_modelDrawSub(Actor *x1_actor);
 static void ACT_updateMotionSub(Actor *x1_actor, int pause);
+static void ACT_clearUploadedPose(const Actor *actor);
 
 /* Entry functions of the model library that main/nml_model_set.h does not declare. */
 extern void x1_nmlModelSetPointLight(unsigned int index, const Vector4 *position, const Vector4 *color);
@@ -435,11 +437,19 @@ int x1_ACT_animCheckData(Actor *x1_actor) {
  * the picture in its place.
  */
 static void ACT_updateMotionCore(Actor *x1_actor, int pause) {
+    const float since = x1_StepSince;
     int childIndex;
     Actor **children;
 
     if (x1_actor->parent != 0) {
         return;
+    }
+    /* When sub-frame posing is active (dt < 1), x1_ACT_updateMotionShown immediately follows
+     * with the actor's shown transform and interpolated pose at reached = dt. Hold look-at
+     * angle stepping during the logic-frame pose so look tracking advances once at the actual
+     * shown pose instead of chasing the future logic-frame pose. */
+    if (x1_Step.dt < 1.0f) {
+        x1_StepSince = 0.0f;
     }
     ACT_updateMotionSub(x1_actor, pause);
     if (x1_actor->childCount > 0) {
@@ -455,6 +465,7 @@ static void ACT_updateMotionCore(Actor *x1_actor, int pause) {
             }
         }
     }
+    x1_StepSince = since;
 }
 
 void x1_ACT_updateMotionLogic(Actor *x1_actor) {
@@ -483,16 +494,68 @@ static inline void ACT_runQueuedMotion(Actor *x1_actor, ActorAnimSlot *queue) {
     }
 }
 
+/* What the update of a logic frame produced an actor's pose from, so that the frames between two
+ * logic frames can produce the pose of their own moment: the same motion, further along. */
+#define ACT_POSE_SHAPE_MAX 32
+
+typedef struct ActorPoseRecord {
+    unsigned char valid;
+    unsigned char posed;         /* a pose of a later moment replaced the update's since */
+    unsigned char wokenFromClip; /* child woken from parent clip on a sub-frame; keep posing until next logic frame */
+    unsigned char fromBlended;   /* previous logic frame blended with bit 2 and this frame just ended the blend */
+    short inUseId;
+    unsigned int slotFlags;
+    unsigned int animFlags;
+    unsigned int channelMask;
+    float frame;
+    float reverseLimit, forwardLimit;
+    float from;           /* the frame of the logic frame before */
+    float blendEndFrame;
+    float blendDuration;
+    float fromBlendEndFrame;
+    float fromBlendDuration;
+    float clipR;
+    int pauseCounter;
+    unsigned char continuing;
+    unsigned char cut;    /* the actor stands elsewhere or plays something else at once */
+    unsigned int serial;  /* the logic frame that wrote the record */
+    void *motion;         /* the motion data that the update played */
+    float speed;
+    void *animData;
+    const void *jointMatrices;
+    const void *previousJointMatrices;
+    Vector4 rootTranslation;
+    /* The expression weights of the logic frame's pose: the joints that carry a shape weight in their
+     * translation (ActorShapeBinding) and the weight each held. */
+    int shapeCount;
+    int shapeJoints[ACT_POSE_SHAPE_MAX];
+    float shapeWeights[ACT_POSE_SHAPE_MAX];
+} ActorPoseRecord;
+
 /*
  * Produces an actor's joints for one moment of its motion: rebuilds the root matrix from the
  * actor's transform, sets up the joint layer (blending from the previous pose while the slot
  * blends) and runs the joint production at poseFrame. slotFlags are the slot's flags as they
  * were when the logic frame's update began, and animFlags as they were when it produced its pose.
+ * When record is non-null, reads animation parameters from the logic-frame snapshot so sub-frame
+ * posing stays consistent even if a later update queued a new motion for the next logic frame.
  */
 static void ACT_producePose(Actor *x1_actor, unsigned int slotFlags, unsigned int animFlags, float poseFrame,
-                            int swapBuffers) {
+                            int swapBuffers, const ActorPoseRecord *record, int useFromBlend) {
     ActorAnimationState *animation = &x1_actor->animation;
     ActorAnimSlot *slot = &animation->slot;
+    const float speed = record != 0 ? record->speed : slot->speed;
+    const float reverseLimit = record != 0 ? record->reverseLimit : slot->reverseLimit;
+    const float forwardLimit = record != 0 ? record->forwardLimit : slot->forwardLimit;
+    const float slotFrame = record != 0 ? record->frame : slot->frame;
+    const float blendEndFrame = record != 0 ? (useFromBlend ? record->fromBlendEndFrame : record->blendEndFrame)
+                                            : animation->blendEndFrame;
+    const float blendDuration = record != 0 ? (useFromBlend ? record->fromBlendDuration : record->blendDuration)
+                                            : animation->blendDuration;
+    const float clipR = record != 0 ? record->clipR : animation->blendWork[3];
+    const unsigned int channelMask = record != 0 ? record->channelMask : slot->channelMask;
+    const int pauseCounter = record != 0 ? (useFromBlend ? 0 : record->pauseCounter) : x1_actor->pauseCounter;
+    void *animData = record != 0 ? record->animData : animation->animData;
     unsigned int flags;
     void *model = x1_actor->modelResource;
     void *move = x1_actor->move;
@@ -528,11 +591,11 @@ static void ACT_producePose(Actor *x1_actor, unsigned int slotFlags, unsigned in
             didSwap = 1;
         }
     }
-    x1_FCV2_setStep(slot->speed);
+    x1_FCV2_setStep(speed);
     x1_JNT_animSetFlags(animFlags);
     /* Blends from the previous pose while the slot has flag 2 and the actor is not paused; otherwise uses the plain
      * flags. */
-    if ((slotFlags & 2) != 0 && x1_actor->pauseCounter == 0) {
+    if ((slotFlags & 2) != 0 && pauseCounter == 0) {
         unsigned int pausedFlags = 0x8002u;
 
         if (1 == x1_actor->kind) {
@@ -556,12 +619,12 @@ static void ACT_producePose(Actor *x1_actor, unsigned int slotFlags, unsigned in
         /* A blend of zero duration (a battle move to a target closer than one step sets
          * one) divides by zero. The console's result keeps the weight finite, and an IEEE
          * infinity would turn the weight and every joint matrix into NaN. */
-        frame = 1.0f - (animation->blendEndFrame - poseFrame) * zgs_console_div(1.0f, animation->blendDuration);
+        frame = 1.0f - (blendEndFrame - poseFrame) * zgs_console_div(1.0f, blendDuration);
         /* A pose of a moment between two logic frames keeps the blend inside its range: a
          * blend of no length is done, and one whose end the moment lies before weighs
          * nothing less than the pose before. */
-        if (poseFrame != slot->frame) {
-            if (!(animation->blendDuration > 0.0f) || frame > 1.0f) {
+        if (poseFrame != slotFrame || useFromBlend) {
+            if (!(blendDuration > 0.0f) || frame > 1.0f) {
                 frame = 1.0f;
             } else if (!(frame > 0.0f)) {
                 frame = 0.0f;
@@ -581,23 +644,26 @@ static void ACT_producePose(Actor *x1_actor, unsigned int slotFlags, unsigned in
         }
         x1_JNT_setFlags(plainFlags);
     }
-    x1_JNT_setClipR(animation->blendWork[3]);
-    if (x1_FCV2_checkData(animation->animData) != 0 && animation->animData != 0) {
-        animation->animData = 0;
+    x1_JNT_setClipR(clipR);
+    if (x1_FCV2_checkData(animData) != 0 && animData != 0) {
+        animData = 0;
+        if (record == 0) {
+            animation->animData = 0;
+        }
     }
     x1_JNT_setModel(model, move);
-    x1_JNT_setFCurve(animation->animData, slot->channelMask);
+    x1_JNT_setFCurve(animData, channelMask);
     x1_JNT_setMatrix(x1_actor->jointMatrices);
     x1_JNT_setCurve(x1_actor->staticValueRecords, x1_actor->valueRecords);
     /* Clamps the frame to the forward or reverse limit, by playback direction. */
     frame = poseFrame;
-    if (0.0f <= slot->speed) {
-        if (slot->forwardLimit < frame) {
-            frame = slot->forwardLimit;
+    if (0.0f <= speed) {
+        if (forwardLimit < frame) {
+            frame = forwardLimit;
         }
     } else {
-        if (frame < slot->reverseLimit) {
-            frame = slot->reverseLimit;
+        if (frame < reverseLimit) {
+            frame = reverseLimit;
         }
     }
     x1_JNT_startProduction(frame, &x1_actor->jointProducer, x1_actor);
@@ -609,7 +675,7 @@ static void ACT_producePose(Actor *x1_actor, unsigned int slotFlags, unsigned in
         /* A buffer swap moved stale previousJointMatrices into jointMatrices, and joint
          * production did not overwrite them (e.g. JNT_WORK_NO_PACK from an out-of-range motion
          * index such as ST1862's Durandal pod door, or 0x08000000 skip). Undo the swap so
-         * jointMatrices keeps its previous valid pose, and clear any stale dirty bit. */
+         * jointMatrices keeps its previous valid pose and its existing 0x2000 dirty state. */
         void *swapTmp = x1_actor->jointMatrices;
         void *valueTmp = x1_actor->valueRecords;
 
@@ -621,7 +687,6 @@ static void ACT_producePose(Actor *x1_actor, unsigned int slotFlags, unsigned in
         x1_actor->valueRecords = swapTmp;
         QuadwordCopyMatrix(x1_actor->jointMatrices, x1_actor->previousJointMatrices);
         x1_actor->previous_joint_matrices = x1_actor->jointMatrices;
-        x1_actor->flags &= ~0x2000u;
     }
     flags = animFlags;
     if ((pending & 0x40) != 0) {
@@ -631,6 +696,9 @@ static void ACT_producePose(Actor *x1_actor, unsigned int slotFlags, unsigned in
             /* Hidden abort (pending & 0x200) returns early with partial joints. */
             x1_actor->flags &= ~0x2000u;
         }
+    }
+    if ((pending & 0x10) != 0 || (pending & 0x40) != 0 || (didSwap && (pending & 8) != 0)) {
+        ACT_clearUploadedPose(x1_actor);
     }
 }
 
@@ -665,45 +733,75 @@ static float ACT_poseMoment(float frame, float from, float speed, float reached,
     return moment;
 }
 
-/* What the update of a logic frame produced an actor's pose from, so that the frames between two
- * logic frames can produce the pose of their own moment: the same motion, further along. */
-typedef struct ActorPoseRecord {
-    unsigned char valid;
-    unsigned char posed;         /* a pose of a later moment replaced the update's since */
-    unsigned char wokenFromClip; /* child woken from parent clip on a sub-frame; keep posing until next logic frame */
-    short inUseId;
-    unsigned int slotFlags;
-    unsigned int animFlags;
-    float frame;
-    float reverseLimit, forwardLimit;
-    float from;           /* the frame of the logic frame before */
-    unsigned char continuing;
-    unsigned char cut;    /* the actor stands elsewhere or plays something else at once */
-    unsigned int serial;  /* the logic frame that wrote the record */
-    void *motion;         /* the motion data that the update played */
-    float speed;
-    void *animData;
-    Vector4 rootTranslation;
-    /* The expression weights of the logic frame's pose: the joints that carry a shape weight in their
-     * translation (ActorShapeBinding) and the weight each held. */
-    int shapeCount;
-    int shapeJoints[8];
-    float shapeWeights[8];
-} ActorPoseRecord;
-
 /* The joints of the actor's pose that carry the weight of a shape (an expression of the face) in
  * lane z of their translation. */
-static int ACT_shapeJoints(Actor *x1_actor, int joints[8]) {
+static int ACT_shapeJoints(Actor *x1_actor, int joints[ACT_POSE_SHAPE_MAX]) {
+    const int limit =
+        (int)(sizeof(x1_actor->jointProducer.deferred_limits) / sizeof(x1_actor->jointProducer.deferred_limits[0]));
+    const int maxCount = limit < ACT_POSE_SHAPE_MAX ? limit : ACT_POSE_SHAPE_MAX;
     int count = x1_actor->jointProducer.deferred_count;
     int i;
 
-    if (count > 8) {
-        count = 8;
+    if (count > maxCount) {
+        count = maxCount;
     }
     for (i = 0; i < count; i++) {
         joints[i] = x1_actor->jointProducer.deferred_limits[i]->jointIndex;
     }
     return count < 0 ? 0 : count;
+}
+
+/*
+ * Whether two morph-target weights lie in the same continuous blend bucket of
+ * stage_shape_blend (zr_scene.cpp). Non-negative weights are continuous across
+ * a single [k, k + 1] pair (including its upper endpoint k + 1, where shift = k + 1
+ * with fraction 0 matches shift = k with fraction 1), while crossing across an
+ * interior integer (e.g. 2.0 -> 0.0 or 1.5 -> 0.2) sweeps through an unrelated
+ * intermediate morph target. Negative weights truncate toward zero and are
+ * discontinuous at every negative integer boundary.
+ */
+static int ACT_shapeWeightSameBucket(float a, float b) {
+    if (!(a == a) || !(b == b) || (a < 0.0f) != (b < 0.0f)) {
+        return 0;
+    }
+    if (a < 0.0f) {
+        if (a < -1e7f || b < -1e7f) {
+            return 0;
+        }
+        return (int)a == (int)b;
+    }
+    {
+        const float lo = a < b ? a : b;
+        const float hi = a < b ? b : a;
+        int base;
+
+        if (hi - lo > 1.0f || hi > 1e7f) {
+            return 0;
+        }
+        base = (int)lo;
+        return hi <= (float)(base + 1);
+    }
+}
+
+/*
+ * Whether a recorded logic-frame pose can still be safely reproduced on sub-frames.
+ * A child whose sequence handler queued a new motion for the next logic frame after
+ * its parent's update keeps its matrix buffers and recorded FCV2 data intact, so it
+ * can still step smoothly on this logic frame instead of freezing the whole family.
+ */
+static int ACT_poseRecordCanStep(const Actor *actor, const ActorPoseRecord *record) {
+    if (actor == 0 || !record->valid || actor->inUseId == 0 || record->inUseId != actor->inUseId) {
+        return 0;
+    }
+    if (actor->jointMatrices != record->jointMatrices ||
+        actor->previousJointMatrices != record->previousJointMatrices) {
+        return 0;
+    }
+    if (actor->animation.animData != record->animData && record->animData != 0 &&
+        x1_FCV2_checkData(record->animData) != 0) {
+        return 0;
+    }
+    return 1;
 }
 
 static ActorPoseRecord sPoseRecords[ACTOR_COUNT];
@@ -726,10 +824,72 @@ typedef struct ActorHairRecord {
 } ActorHairRecord;
 
 static ActorHairRecord sHairRecords[ACTOR_COUNT];
+/*
+ * Tracks when an actor's current jointMatrices buffer has already been converted in place by
+ * x1_JNT_setModelMatrix(). Multiple actors can share a single modelResource; when one holds its
+ * pose across >30 FPS sub-frames (0x2000 clear) while a sibling overwrites the shared model's
+ * matrix tables, ACT_modelDrawSub re-applies this buffer with x1_JNT_applyModelMatrix().
+ */
+typedef struct ActorUploadedPose {
+    unsigned char valid;
+    short inUseId;
+    const void *matrices;
+    const void *model;
+    const void *move;
+} ActorUploadedPose;
+
+static ActorUploadedPose sUploadedPose[ACTOR_COUNT];
 /* Counts the logic frames, to tell a record of the logic frame before from an older one. */
 static unsigned int sPoseSerial = 1;
+static uint32_t sPoseCameraCuts;
 /* The actor table, under a name that the functions' own actor parameter does not hide. */
 static Actor *const sActors = x1_actor;
+
+static int ACT_actorIndex(const Actor *actor) {
+    if (actor == 0 || (uintptr_t)actor < (uintptr_t)sActors ||
+        (uintptr_t)actor >= (uintptr_t)(sActors + ACTOR_COUNT)) {
+        return -1;
+    }
+    return (int)(actor - sActors);
+}
+
+static void ACT_markUploadedPose(const Actor *actor, const void *model, const void *move) {
+    int index = ACT_actorIndex(actor);
+
+    if (index < 0 || actor->inUseId == 0 || actor->jointMatrices == 0 || model == 0 || move == 0) {
+        return;
+    }
+    sUploadedPose[index].valid = 1;
+    sUploadedPose[index].inUseId = actor->inUseId;
+    sUploadedPose[index].matrices = actor->jointMatrices;
+    sUploadedPose[index].model = model;
+    sUploadedPose[index].move = move;
+}
+
+static void ACT_clearUploadedPose(const Actor *actor) {
+    int index = ACT_actorIndex(actor);
+
+    if (index < 0) {
+        return;
+    }
+    sUploadedPose[index].valid = 0;
+    sUploadedPose[index].inUseId = 0;
+    sUploadedPose[index].matrices = 0;
+    sUploadedPose[index].model = 0;
+    sUploadedPose[index].move = 0;
+}
+
+static int ACT_hasUploadedPose(const Actor *actor, const void *model, const void *move) {
+    int index = ACT_actorIndex(actor);
+    const ActorUploadedPose *uploaded;
+
+    if (index < 0 || actor->inUseId == 0 || actor->jointMatrices == 0 || model == 0 || move == 0) {
+        return 0;
+    }
+    uploaded = &sUploadedPose[index];
+    return uploaded->valid && uploaded->inUseId == actor->inUseId && uploaded->matrices == actor->jointMatrices &&
+           uploaded->model == model && uploaded->move == move;
+}
 
 /* Forgets the poses of the logic frame before, as a logic frame begins, and gives each actor
  * back the root translation that its update produced: the logic reads that one. */
@@ -737,6 +897,7 @@ void x1_ACT_stepLogicFrame(void) {
     int index;
 
     sPoseSerial++;
+    sPoseCameraCuts = x1_frame_camera_cuts();
     for (index = 0; index < ACTOR_COUNT; index++) {
         if (sPoseRecords[index].posed && sActors[index].inUseId != 0 &&
             sPoseRecords[index].inUseId == sActors[index].inUseId) {
@@ -764,6 +925,7 @@ void x1_ACT_clearPoseState(Actor *actor) {
     sHairRecords[index].serial = 0;
     sHairRecords[index].in_use_id = 0;
     sHairRecords[index].hair.chains = 0;
+    ACT_clearUploadedPose(actor);
 }
 
 void x1_ACT_clearAllPoseStates(void) {
@@ -778,6 +940,11 @@ void x1_ACT_clearAllPoseStates(void) {
         sHairRecords[index].serial = 0;
         sHairRecords[index].in_use_id = 0;
         sHairRecords[index].hair.chains = 0;
+        sUploadedPose[index].valid = 0;
+        sUploadedPose[index].inUseId = 0;
+        sUploadedPose[index].matrices = 0;
+        sUploadedPose[index].model = 0;
+        sUploadedPose[index].move = 0;
     }
 }
 
@@ -842,36 +1009,94 @@ static void ACT_mixPose(JntMatrix *matrices, const JntMatrix *before, int joints
  * pictures). Producing both poses with the same code keeps every joint in the space the game keeps
  * it in, and a face that hangs from the head follows the head of this picture.
  */
-static void ACT_poseBetween(Actor *x1_actor, ActorPoseRecord *record, float reached, int joints) {
+static int ACT_poseBetween(Actor *x1_actor, ActorPoseRecord *record, float reached, int joints) {
     Vector4 rootBefore;
+    Vector4 headPosBefore;
+    Vector4 savedLookAngles[2];
+    Vector4 fromLookAngles[2];
+    float savedEyeYaw[2];
+    float savedEyePitch[2];
+    float fromEyeYaw[2];
+    float fromEyePitch[2];
+    Actor *lookOwner = x1_actor->parent != 0 ? x1_actor->parent : x1_actor;
     const float since = x1_StepSince;
     const int tick = x1_Step.tick;
+    const unsigned int fromSlotFlags = record->fromBlended ? (record->slotFlags | 2u) : record->slotFlags;
     int clippedFrom;
     int clippedTo;
 
-    /* Advance look tracking once on the first pose, then hold it fixed for the second so
-     * ACT_mixPose blends the two skeleton poses without double-advancing look angles. */
-    ACT_producePose(x1_actor, record->slotFlags, record->animFlags, record->from, 0);
+    /* Advance look tracking independently on both endpoint poses from the same starting look
+     * state, then blend the resulting look angles, eye angles, and head position by reached.
+     * This removes the 30 Hz sawtooth where intermediate sub-frames chased the frozen `from`
+     * spine pose before snapping to `frame` on the logic-frame boundary.
+     * When a motion blend just finished on this logic frame (fromBlended), reproduce the
+     * previous logic frame's blended ending pose so sub-frame 1 does not snap to unblended. */
+    if (since > 0.0f) {
+        savedLookAngles[0] = lookOwner->cleared600[0];
+        savedLookAngles[1] = lookOwner->cleared600[1];
+        savedEyeYaw[0] = lookOwner->look_eyes[0].yaw;
+        savedEyePitch[0] = lookOwner->look_eyes[0].pitch;
+        savedEyeYaw[1] = lookOwner->look_eyes[1].yaw;
+        savedEyePitch[1] = lookOwner->look_eyes[1].pitch;
+    }
+    x1_Step.tick = 0;
+    ACT_producePose(x1_actor, fromSlotFlags, record->animFlags, record->from, 0, record, record->fromBlended);
     clippedFrom = (x1_actor->flags & 0x1000u) != 0 || (x1_actor->jointProducer.pending_output & 0x240u) == 0x240u;
     if (!clippedFrom) {
         memcpy(sPoseBefore, x1_actor->jointMatrices, (size_t)joints * sizeof(JntMatrix));
         rootBefore = x1_actor->rootTranslation;
+        headPosBefore = x1_actor->look_head_position;
+        if (since > 0.0f) {
+            fromLookAngles[0] = lookOwner->cleared600[0];
+            fromLookAngles[1] = lookOwner->cleared600[1];
+            fromEyeYaw[0] = lookOwner->look_eyes[0].yaw;
+            fromEyePitch[0] = lookOwner->look_eyes[0].pitch;
+            fromEyeYaw[1] = lookOwner->look_eyes[1].yaw;
+            fromEyePitch[1] = lookOwner->look_eyes[1].pitch;
+        }
     }
-    x1_StepSince = 0.0f;
-    x1_Step.tick = 0;
-    ACT_producePose(x1_actor, record->slotFlags, record->animFlags, record->frame, 0);
+    if (since > 0.0f) {
+        lookOwner->cleared600[0] = savedLookAngles[0];
+        lookOwner->cleared600[1] = savedLookAngles[1];
+        lookOwner->look_eyes[0].yaw = savedEyeYaw[0];
+        lookOwner->look_eyes[0].pitch = savedEyePitch[0];
+        lookOwner->look_eyes[1].yaw = savedEyeYaw[1];
+        lookOwner->look_eyes[1].pitch = savedEyePitch[1];
+    }
+    ACT_producePose(x1_actor, record->slotFlags, record->animFlags, record->frame, 0, record, 0);
     x1_StepSince = since;
     x1_Step.tick = tick;
     clippedTo = (x1_actor->flags & 0x1000u) != 0 || (x1_actor->jointProducer.pending_output & 0x240u) == 0x240u;
     if (clippedFrom || clippedTo) {
         /* If either pose aborted early on frustum/hidden clip, its joints 1..N were not produced:
          * never blend stale or partial joint matrices into the live pose. */
-        return;
+        return 0;
     }
     ACT_mixPose(x1_actor->jointMatrices, sPoseBefore, joints, reached);
     x1_actor->rootTranslation.x = rootBefore.x + (x1_actor->rootTranslation.x - rootBefore.x) * reached;
     x1_actor->rootTranslation.y = rootBefore.y + (x1_actor->rootTranslation.y - rootBefore.y) * reached;
     x1_actor->rootTranslation.z = rootBefore.z + (x1_actor->rootTranslation.z - rootBefore.z) * reached;
+    x1_actor->look_head_position.x = headPosBefore.x + (x1_actor->look_head_position.x - headPosBefore.x) * reached;
+    x1_actor->look_head_position.y = headPosBefore.y + (x1_actor->look_head_position.y - headPosBefore.y) * reached;
+    x1_actor->look_head_position.z = headPosBefore.z + (x1_actor->look_head_position.z - headPosBefore.z) * reached;
+    if (since > 0.0f) {
+        int r;
+
+        for (r = 0; r < 2; r++) {
+            lookOwner->cleared600[r].x =
+                fromLookAngles[r].x + (lookOwner->cleared600[r].x - fromLookAngles[r].x) * reached;
+            lookOwner->cleared600[r].y =
+                fromLookAngles[r].y + (lookOwner->cleared600[r].y - fromLookAngles[r].y) * reached;
+            lookOwner->cleared600[r].z =
+                fromLookAngles[r].z + (lookOwner->cleared600[r].z - fromLookAngles[r].z) * reached;
+            lookOwner->cleared600[r].w =
+                fromLookAngles[r].w + (lookOwner->cleared600[r].w - fromLookAngles[r].w) * reached;
+            lookOwner->look_eyes[r].yaw = fromEyeYaw[r] + (lookOwner->look_eyes[r].yaw - fromEyeYaw[r]) * reached;
+            lookOwner->look_eyes[r].pitch =
+                fromEyePitch[r] + (lookOwner->look_eyes[r].pitch - fromEyePitch[r]) * reached;
+        }
+    }
+    return 1;
 }
 
 static void ACT_poseMotionSub(Actor *x1_actor, float reached) {
@@ -879,10 +1104,12 @@ static void ACT_poseMotionSub(Actor *x1_actor, float reached) {
     void *matrices = x1_actor->jointMatrices;
     void *model = x1_actor->modelResource;
     void *move = x1_actor->move;
+    int joints;
+    int usedBetween = 0;
 
-    /* A motion that the logic changed after the update starts with the next logic frame. */
-    if (!record->valid || x1_actor->inUseId == 0 || record->inUseId != x1_actor->inUseId ||
-        x1_actor->animation.animData != record->animData) {
+    /* A motion that the logic changed after the update starts with the next logic frame;
+     * sub-frames continue posing the logic frame's recorded motion unless buffers swapped. */
+    if (!ACT_poseRecordCanStep(x1_actor, record)) {
         return;
     }
     if (0x408 == (x1_actor->flags & 0x408)) {
@@ -898,42 +1125,48 @@ static void ACT_poseMotionSub(Actor *x1_actor, float reached) {
     }
     {
         const JntHairIdSource *skeleton = move;
-        const int joints = skeleton != 0 ? skeleton->channel_limit : 0;
-        const unsigned int hadDirtyMatrix = x1_actor->flags & 0x2000u;
         ActorHairRecord *hairRec = &sHairRecords[x1_actor - sActors];
         const ExHairRecord *showHair =
             (hairRec->serial == sPoseSerial && hairRec->in_use_id == x1_actor->inUseId && hairRec->hair.chains > 0)
                 ? &hairRec->hair
                 : 0;
 
-        x1_EXM_hairShow(showHair, record->cut ? 1.0f : reached);
-        if (!record->cut && reached < 1.0f && record->continuing && joints > 0 && joints <= ACT_POSE_KEEP_JOINTS) {
-            ACT_poseBetween(x1_actor, record, reached, joints);
+        const int cut = record->cut || x1_frame_camera_cuts() != sPoseCameraCuts;
+
+        joints = skeleton != 0 ? skeleton->channel_limit : 0;
+        x1_EXM_hairShow(showHair, cut ? 1.0f : reached);
+        if (!cut && reached < 1.0f && record->continuing && joints > 0 && joints <= ACT_POSE_KEEP_JOINTS) {
+            usedBetween = ACT_poseBetween(x1_actor, record, reached, joints);
         } else {
-            x1_FCV2_setBetween(reached < 1.0f);
+            const float poseReached = cut ? 1.0f : reached;
+
+            x1_FCV2_setBetween(poseReached < 1.0f);
             ACT_producePose(x1_actor, record->slotFlags, record->animFlags,
-                            ACT_poseMoment(record->frame, record->from, record->speed, reached, record->continuing,
+                            ACT_poseMoment(record->frame, record->from, record->speed, poseReached, record->continuing,
                                            record->reverseLimit, record->forwardLimit),
-                            0);
+                            0, record, 0);
             x1_FCV2_setBetween(0);
-        }
-        /* On an undrawn piece of a 2-piece frame (x1_StepUndrawn), do not
-         * leak a newly-set 0x2000 matrix-dirty flag into the following logic-frame piece. */
-        if (x1_StepUndrawn && !hadDirtyMatrix) {
-            x1_actor->flags &= ~0x2000u;
         }
     }
     /* The whole part of a shape weight picks the pair of shapes that its fraction mixes
-     * (stage_shape_blend of zr_scene.cpp). A weight read between two keys of the motion that falls in
-     * another pair than the logic frame's own (a weight of -0.98 on the way to -1.001 mixes the pair
-     * of 0 with a fraction of -0.98, which pulls the face out of shape) is not a mix the original's
-     * picture ever showed: those pictures keep the logic frame's weight. A mix within the pair moves
-     * along the frame. */
+     * (stage_shape_blend of zr_scene.cpp). Compare both the starting weight (from sPoseBefore)
+     * and the interpolated weight against the logic frame's weight so stepping across a morph
+     * target boundary (e.g. 2.0 -> 0.0) never flashes an intermediate target on later sub-frames. */
     for (int i = 0; i < record->shapeCount; i++) {
-        float *weight = &((JntMatrix *)matrices + record->shapeJoints[i])->elements[3][2];
+        const int joint = record->shapeJoints[i];
+        float *weight = &((JntMatrix *)matrices + joint)->elements[3][2];
+        const float target = record->shapeWeights[i];
 
-        if ((int)*weight != (int)record->shapeWeights[i] || (*weight < 0.0f) != (record->shapeWeights[i] < 0.0f)) {
-            *weight = record->shapeWeights[i];
+        if (usedBetween && joint >= 0 && joint < joints) {
+            const float fromWeight = sPoseBefore[joint].elements[3][2];
+
+            if (!ACT_shapeWeightSameBucket(fromWeight, target)) {
+                *weight = target;
+                continue;
+            }
+        }
+        if (!ACT_shapeWeightSameBucket(*weight, target)) {
+            *weight = target;
         }
     }
     x1_EXM_hairSolve(0);
@@ -967,7 +1200,6 @@ static void ACT_poseChild(Actor *child, float reached) {
         return;
     }
     {
-        const unsigned int hadDirtyMatrix = child->flags & 0x2000u;
         const float since = x1_StepSince;
         const int tick = x1_Step.tick;
 
@@ -986,12 +1218,9 @@ static void ACT_poseChild(Actor *child, float reached) {
         x1_Step.tick = 0;
         x1_EXM_hairSolve(0);
         ACT_producePose(child, child->animation.slot.flags, child->animation.slot.flags,
-                        child->animation.slot.frame, 0);
+                        child->animation.slot.frame, 0, 0, 0);
         x1_StepSince = since;
         x1_Step.tick = tick;
-        if (x1_StepUndrawn && !hadDirtyMatrix) {
-            child->flags &= ~0x2000u;
-        }
     }
 }
 
@@ -1001,7 +1230,6 @@ static void ACT_poseChild(Actor *child, float reached) {
  * rate, where the picture shows that end.
  */
 void x1_ACT_updateMotionShown(Actor *root) {
-    const float since = x1_StepSince;
     const int tick = x1_Step.tick;
     int childIndex;
 
@@ -1009,7 +1237,6 @@ void x1_ACT_updateMotionShown(Actor *root) {
         sPoseRecords[root - sActors].inUseId != root->inUseId) {
         return;
     }
-    x1_StepSince = 0.0f;
     x1_Step.tick = 0;
     ACT_poseMotionSub(root, x1_Step.dt);
     for (childIndex = 0; childIndex < root->childCount; childIndex++) {
@@ -1019,7 +1246,6 @@ void x1_ACT_updateMotionShown(Actor *root) {
             root->children[childIndex]->flags |= 0x1000;
         }
     }
-    x1_StepSince = since;
     x1_Step.tick = tick;
 }
 
@@ -1039,7 +1265,7 @@ static void ACT_produceLogicPose(Actor *x1_actor, unsigned int slotFlags) {
         record->serial = 0;
         record->hair.chains = 0;
         x1_EXM_hairSolve(0);
-        ACT_producePose(x1_actor, slotFlags, slot->flags, slot->frame, swap);
+        ACT_producePose(x1_actor, slotFlags, slot->flags, slot->frame, swap, 0, 0);
         return;
     }
     follows = record->serial != 0 && (record->serial == sPoseSerial || record->serial + 1 == sPoseSerial) &&
@@ -1049,7 +1275,7 @@ static void ACT_produceLogicPose(Actor *x1_actor, unsigned int slotFlags) {
         memcpy(x1_actor->previous_joint_matrices, record->produced, (size_t)joints * sizeof(Matrix));
     }
     x1_EXM_hairSolve(&record->hair);
-    ACT_producePose(x1_actor, slotFlags, slot->flags, slot->frame, swap);
+    ACT_producePose(x1_actor, slotFlags, slot->flags, slot->frame, swap, 0, 0);
     x1_EXM_hairSolve(0);
     if ((x1_actor->jointProducer.pending_output & 0x10) != 0 &&
         (x1_actor->jointProducer.pending_output & 0x40) == 0) {
@@ -1080,8 +1306,7 @@ static void ACT_auditPose(Actor *x1_actor) {
     const ZstepPiece piece = x1_Step;
     unsigned int word;
 
-    if (!record->valid || x1_actor->inUseId == 0 || record->inUseId != x1_actor->inUseId ||
-        x1_actor->animation.animData != record->animData) {
+    if (!ACT_poseRecordCanStep(x1_actor, record)) {
         return;
     }
     memcpy(&before, x1_actor, sizeof(Actor));
@@ -1312,7 +1537,7 @@ static int ACT_familyHolds(Actor *root) {
             continue;
         }
         record = &sPoseRecords[child - sActors];
-        if (record->valid && record->inUseId == child->inUseId && child->animation.animData != record->animData) {
+        if (record->valid && record->inUseId == child->inUseId && !ACT_poseRecordCanStep(child, record)) {
             return 1;
         }
     }
@@ -1449,9 +1674,14 @@ static void ACT_updateMotionSub(Actor *x1_actor, int pause) {
     {
         /* The pose is produced from the clock as it stands before this update moves it. */
         ActorPoseRecord *record = &sPoseRecords[x1_actor - sActors];
+        const int prevContinuing = record->serial + 1 == sPoseSerial && record->inUseId == x1_actor->inUseId &&
+                                   record->motion == animation->animData;
+        const int prevBlended = prevContinuing && (record->slotFlags & 2u) != 0 && record->pauseCounter == 0;
+        const float prevBlendEndFrame = record->blendEndFrame;
+        const float prevBlendDuration = record->blendDuration;
+
         /* The motion goes on from the logic frame before when that one played the same data. */
-        record->continuing = record->serial + 1 == sPoseSerial && record->inUseId == x1_actor->inUseId &&
-                             record->motion == animation->animData;
+        record->continuing = prevContinuing;
         record->cut = !record->continuing && (slotFlags & 2) == 0;
         /* A clock that started over shows its way to the end only when it is the same stretch
          * of the same motion that starts again: a loop. Anything else (another entry of the
@@ -1479,11 +1709,15 @@ static void ACT_updateMotionSub(Actor *x1_actor, int pause) {
                 record->cut = 1;
             }
         }
-        if (x1_ActStepPlaced(x1_actor->parent != 0 ? x1_actor->parent : x1_actor)) {
+        if (x1_frame_camera_cuts() != sPoseCameraCuts ||
+            x1_ActStepPlaced(x1_actor->parent != 0 ? x1_actor->parent : x1_actor)) {
             record->continuing = 0;
             record->cut = 1;
         }
         record->from = record->frame;
+        record->fromBlended = record->continuing && prevBlended && (slotFlags & 2u) == 0 && (slotFlags & 0x10000u) == 0;
+        record->fromBlendEndFrame = prevBlendEndFrame;
+        record->fromBlendDuration = prevBlendDuration;
         record->serial = sPoseSerial;
         record->inUseId = x1_actor->inUseId;
         record->motion = animation->animData;
@@ -1491,14 +1725,21 @@ static void ACT_updateMotionSub(Actor *x1_actor, int pause) {
         record->frame = slot->frame;
         record->speed = slot->speed;
         record->animFlags = slot->flags;
+        record->channelMask = slot->channelMask;
         record->reverseLimit = slot->reverseLimit;
         record->forwardLimit = slot->forwardLimit;
+        record->blendEndFrame = animation->blendEndFrame;
+        record->blendDuration = animation->blendDuration;
+        record->clipR = animation->blendWork[3];
+        record->pauseCounter = x1_actor->pauseCounter;
         ACT_produceLogicPose(x1_actor, slotFlags);
         record->shapeCount = x1_actor->jointMatrices != 0 ? ACT_shapeJoints(x1_actor, record->shapeJoints) : 0;
         for (int i = 0; i < record->shapeCount; i++) {
             record->shapeWeights[i] = ((JntMatrix *)x1_actor->jointMatrices + record->shapeJoints[i])->elements[3][2];
         }
         record->animData = animation->animData;
+        record->jointMatrices = x1_actor->jointMatrices;
+        record->previousJointMatrices = x1_actor->previousJointMatrices;
         record->posed = 0;
         record->wokenFromClip = 0;
         record->valid = 1;
@@ -1556,6 +1797,20 @@ void x1_ACT_modelDraw(Actor *x1_actor) {
     }
 }
 
+static void ACT_applyDeferredShapes(const Actor *x1_actor) {
+    int i;
+
+    if ((x1_actor->drawEnv.flags & 0x400) != 0) {
+        return;
+    }
+    for (i = 0; i < x1_actor->jointProducer.deferred_count; i++) {
+        ActorShapeBinding *shapeRecord = x1_actor->jointProducer.deferred_limits[i];
+        JntMatrix *jointRow = (JntMatrix *)x1_actor->jointMatrices + shapeRecord->jointIndex;
+
+        x1_nmlModelSetShapeId(shapeRecord->shapeId, jointRow->elements[3][2]);
+    }
+}
+
 /*
  * Draws one actor's model. Pending deferred shape bindings are applied first,
  * then the light, scale and render state are set, and the model is submitted.
@@ -1592,19 +1847,17 @@ static void ACT_modelDrawSub(Actor *x1_actor) {
         x1_JNT_setModel(model, move);
         x1_JNT_setMatrix(x1_actor->jointMatrices);
         x1_JNT_setModelMatrix();
-        i = 0u;
-        if (1 <= x1_actor->jointProducer.deferred_count) {
-            while (x1_actor->jointProducer.deferred_count > i) {
-                ActorShapeBinding *shapeRecord = x1_actor->jointProducer.deferred_limits[i];
-                JntMatrix *jointRow = (JntMatrix *)x1_actor->jointMatrices + shapeRecord->jointIndex;
-
-                if ((x1_actor->drawEnv.flags & 0x400) == 0) {
-                    x1_nmlModelSetShapeId(shapeRecord->shapeId, jointRow->elements[3][2]);
-                }
-                i = i + 1;
-            }
-        }
+        ACT_applyDeferredShapes(x1_actor);
         x1_actor->flags &= 0xffffdfffu;
+        ACT_markUploadedPose(x1_actor, model, move);
+        matrices = x1_actor->jointMatrices;
+    } else if (move != 0 && ACT_hasUploadedPose(x1_actor, model, move)) {
+        x1_JNT_animSetFlags(x1_actor->animation.slot.flags);
+        x1_JNT_setFlags(0x8000);
+        x1_JNT_setModel(model, move);
+        x1_JNT_setMatrix(x1_actor->jointMatrices);
+        x1_JNT_applyModelMatrix();
+        ACT_applyDeferredShapes(x1_actor);
         matrices = x1_actor->jointMatrices;
     } else {
         matrices = x1_actor->jointMatrices;
@@ -1923,6 +2176,7 @@ void x1_ACT_setMotion(Actor *x1_actor, int motionId) {
         x1_JNT_setModel(model, move);
         x1_JNT_setMatrix(x1_actor->jointMatrices);
         x1_JNT_setModelMatrix();
+        ACT_markUploadedPose(x1_actor, model, move);
         return;
     }
     if (slot->currentDataId == motionId && (slot->flags & 0x20000000) == 0) {
@@ -1967,6 +2221,7 @@ void x1_ACT_setMotion2(Actor *x1_actor, int motionId, unsigned int flags) {
         x1_JNT_setModel(model, move);
         x1_JNT_setMatrix(x1_actor->jointMatrices);
         x1_JNT_setModelMatrix();
+        ACT_markUploadedPose(x1_actor, model, move);
     } else {
         if (slot->currentDataId != motionId || (flags & 0x20000000) != 0) {
             if (slot->currentDataId == motionId) {
@@ -1996,6 +2251,7 @@ void x1_ACT_setMotion2(Actor *x1_actor, int motionId, unsigned int flags) {
                         x1_actor->staticValueRecords = valueTmp;
                         x1_actor->valueRecords = swapTmp;
                         QuadwordCopyMatrix(x1_actor->jointMatrices, x1_actor->previousJointMatrices);
+                        ACT_clearUploadedPose(x1_actor);
                     }
                     animation->previousDataId = slot->currentDataId;
                     slot->nextDataId = ANIM_DATA_ID_NONE;

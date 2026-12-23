@@ -21,7 +21,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* True when the symbols of the Xbox set are to be drawn now. Asked at each draw. */
+/* Non-zero while button symbols differ from the unswapped console set (Xbox symbols, confirm/cancel
+ * swap, or both). Encodes (xbox ? 1 : 0) | (swap ? 2 : 0) so callers can detect any change.
+ * Asked at each draw. */
 int x2_symbols_xbox(void);
 
 /* Notes that image is the picture of set at the given window, as the drawing code looked it up
@@ -38,6 +40,12 @@ ZrImage *x2_symbols_sprite_image(const ZrImage *image, int u0, int v0, int u1, i
 /* Forgets the noted pictures and destroys the copies: the sets they came from are closed or
  * replaced. */
 void x2_symbols_forget(void);
+/* Forgets only the noted pictures belonging to set without touching font copies. */
+void x2_symbols_forget_set(const ZgsTextureSet *set);
+/* Forgets all noted pictures without touching font copies. */
+void x2_symbols_forget_pictures(void);
+/* Forgets only the painted font sheet copies without touching picture copies. */
+void x2_symbols_forget_font(void);
 
 /* The button whose symbol glyph of the font lies at the sheet and texel corner, or -1. The font
  * module asks it with the corner of each glyph it draws. */

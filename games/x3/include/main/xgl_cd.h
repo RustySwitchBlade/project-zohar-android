@@ -120,6 +120,8 @@ void x3_xglCdInitHookNoop(void);
 void x3_xglCdOpenDevice(void);
 void x3_xglCdReset(void);
 void x3_xglCdControlThread(void);
+/* Runs one tick of the CD control thread with an explicit loading drain time budget in microseconds. */
+void x3_xglCdDrainControlThread(unsigned int budget_us);
 void x3_xglCdLoadOverlay(int overlay);
 int x3_xglCdSifLoadModule(const char *path, const char *moduleArgs);
 void x3_xglCdArcReset(void);

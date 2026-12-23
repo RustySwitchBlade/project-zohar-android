@@ -85,6 +85,8 @@ uint64_t zrt_clock_frame_count(void);
  * them asked for. It stands in for the wall clock in a deterministic run and does not move in
  * the other modes. */
 uint64_t zrt_clock_step_ns(void);
+/* Cumulative unscaled logic/game time in nanoseconds across all counted logic frames. */
+uint64_t zrt_clock_logic_ns(void);
 /* The work time of the logic frames that ended since the last call, oldest first, in
  * microseconds: for each frame the time from the end of the previous frame's wait to the start
  * of its own, which is what the frame cost without the pacing. At most max are written and their
@@ -98,8 +100,9 @@ int zrt_clock_frame_fields(void);
  * The program's clock runs the game slower or faster, or holds it, without the game knowing:
  * a frame still asks for its fields, and the timer waits for fields that are shorter or longer.
  * Only the timer and display modes change. The step mode, where nothing waits, and the audio
- * mode, where a movie follows its own sound, keep their pace. Every change starts the clock
- * over, so a frame never counts as late because of it. Any thread. */
+ * mode, where a movie follows its own sound, keep their pace. Changing speed preserves the
+ * current frame's progress (and keeps the audio timeline continuous in audio mode) so toggling
+ * speed neither drops a frame wait nor counts a frame as late. Any thread. */
 #define ZRT_SPEED_NORMAL 100
 /* The speed in percent of the normal pace, 10 to 1000: 50 for half speed, 200 for double. */
 void zrt_clock_set_speed(int percent);

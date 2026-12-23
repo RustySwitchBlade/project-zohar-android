@@ -2128,13 +2128,21 @@ static struct {
 } uwamonoStep;
 
 /* The stick of the field: the d-pad pressure and the left analog stick (scaled to the same range):
- * the one with the larger magnitude wins, opposite signs cancel. */
+ * uses the unfiltered left stick with a radial dead zone matching axisDeadZone so steering near
+ * the cardinal axes does not snap; the larger magnitude wins, opposite signs cancel. */
 static void uwamonoPlayerStick(const PadRecord *pad, int *stick_x, int *stick_y) {
     int pressure;
     int analog;
+    int raw_x = pad->position[2];
+    int raw_y = pad->position[3];
+    int dead_zone = pad->axisDeadZone[2];
 
+    if (raw_x * raw_x + raw_y * raw_y < dead_zone * dead_zone) {
+        raw_x = 0;
+        raw_y = 0;
+    }
     pressure = pad->horizontalPressure;
-    analog = pad->leftX * 2;
+    analog = raw_x * 2;
     if (pressure != 0 && analog != 0 && (pressure ^ analog) < 0) {
         *stick_x = 0;
     } else if (pressure < 0 || analog < 0) {
@@ -2143,7 +2151,7 @@ static void uwamonoPlayerStick(const PadRecord *pad, int *stick_x, int *stick_y)
         *stick_x = MAX(pressure, analog);
     }
     pressure = pad->verticalPressure;
-    analog = pad->leftY * 2;
+    analog = raw_y * 2;
     if (pressure != 0 && analog != 0 && (pressure ^ analog) < 0) {
         *stick_y = 0;
     } else if (pressure < 0 || analog < 0) {
@@ -2171,8 +2179,7 @@ static float uwamonoPlayerSteer(struct XenoActor *actor, int stick_x, int stick_
     if (speed > 256.0f) {
         speed = 256.0f;
     }
-    angle = x2_Get_Decimal_Surplus_for_Radius(
-        floorf((atan2f(x, y) + EIGHTH_TURN_HALF) / EIGHTH_TURN) * EIGHTH_TURN + cameraNorthAngle);
+    angle = x2_Get_Decimal_Surplus_for_Radius(atan2f(x, y) + cameraNorthAngle);
     if (speed > 0.0f) {
         actor->direction.y = angle;
     }

@@ -37,6 +37,7 @@
 #include "main/m_math.h"
 #include "main/vibration.h"
 #include "main/messageControl.h"
+#include "main/messageRuntime.h"
 #include "main/face_point.h"
 #include "main/cameraShared.h"
 
@@ -912,10 +913,18 @@ void x3_gameMainPlayStep(GameRoutineFrame *frame) {
             }
         } else if ((pressedButtons & PAD_R3) && x3_slotTransitionFramesLeft() == 0 &&
                    x3_slotGlobalFadeFramesLeft() == 0 && x3_xglRenderGlobalFadeValueGet() >= 0 &&
+                   (x3_gMessageBlock.talkWindow.statusBits & 1) == 0 &&
+                   (x3_gMessageBlock.selectBox.boxFlags & 1) == 0 &&
+                   (x3_gMessageBlock.eventWindow[0].statusBits & 1) == 0 &&
+                   (x3_gMessageBlock.eventWindow[1].statusBits & 1) == 0 &&
                    !(x3_debug_tools_enabled() && (gPadData.held & (PAD_L1 | PAD_L2))) && x3_quick_heal_on()) {
             /* PORT: field.quick_heal: heals the party to full HP using items and healing ethers per
              * field.quick_heal_priority. */
-            x3_quick_heal_trigger();
+            if (x3_quick_heal_trigger()) {
+                gGameLoopRuntime.waitFrames = 5;
+                actorSlot->previousStateBits &= 0xfff2ffff;
+                return;
+            }
         }
         if (gGameLoopRuntime.waitFrames > 0) {
             gGameLoopRuntime.waitFrames--;

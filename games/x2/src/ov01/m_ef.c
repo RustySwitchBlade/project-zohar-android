@@ -319,17 +319,9 @@ Matrix4 *x2_MEfMakeTranslationMatrix(Matrix4 *destination) {
     return destination;
 }
 
-/* Builds the matrix of the quaternion mefWaitQuaternion 0x14050 times, a delay; the result is not used. The original
- * read the quaternion as the two doublewords after the corner words of MEfVertex2CornerTable, where it lies. */
+/* The original ran a 0x14050-iteration quaternion-to-matrix busy-wait loop here to burn CPU cycles;
+ * the result was discarded and x2_MEfWaitStep owns the MEF_WAIT_FRAMES lifetime counter. */
 void x2_MEfWaitDraw(void) {
-    Matrix4 scratch;
-    DoublewordVector4 cornerVector;
-    int count;
-
-    memcpy(&cornerVector, x2_mefWaitQuaternion, sizeof(cornerVector));
-    for (count = 0x14050; count != 0; count--) {
-        x2_MMathQuatToMatrix_00272EC8((Vector4 *)scratch, &cornerVector.vector);
-    }
 }
 
 void x2_MEfWaitStep(MEfStepObject *object) {

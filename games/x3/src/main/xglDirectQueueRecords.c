@@ -8,6 +8,7 @@
 #include "main/xgl_jpeg.h"
 #include "x3_picture.h"
 #include "x3_ui2d.h"
+#include "zohar/zfs.h"
 
 /* Texture loads, the plain picture draws and the screen lines of the direct queue. The original wrote texture,
  * test, blend and vertex registers into the queue; the port loads pictures into the render services (x3_picture.h) and
@@ -52,20 +53,54 @@ void x3_xglJpegLoadDecode(JpegDecodeRequest *jpegRequest) {
  * texture memory in two halves and drew each as a sprite of 24-bit texels (no alpha of the picture), with the depth
  * test GEQUAL at depth 1 and the normal blend of a constant alpha of 0x80, so it replaced what was there. The port
  * loads it whole and draws the same two halves. */
+static struct {
+    ZrImage *image;
+    uint64_t generation;
+    const void *source;
+    int width;
+    int height;
+    unsigned char key[16];
+    int valid;
+} halvesUploadCache;
+
 void x3_xglImageUploadHalves(ImageUploadRequest *imageRequest) {
     X3DrawVertex corners[2];
     ZrImage *image;
+    uint64_t generation;
     s32 halfHeight;
     s32 imageWidth;
     s32 uploadHalf;
+    int totalHeight;
+    unsigned char key[16];
 
     halfHeight = imageRequest->height / 2;
+    totalHeight = halfHeight * 2;
     imageWidth = imageRequest->width;
-    image = x3_picture_image(imageRequest, imageWidth, halfHeight * 2);
+    image = x3_picture_image(imageRequest, imageWidth, totalHeight);
     if (image == 0) {
         return;
     }
-    zr_image_update(image, imageRequest->imageData);
+    generation = x3_picture_image_generation(imageRequest);
+    if (imageWidth > 0 && totalHeight > 0 && imageRequest->imageData != 0) {
+        zfs_content_key(imageRequest->imageData, (size_t)imageWidth * (size_t)totalHeight * 4, key);
+        if (!halvesUploadCache.valid || halvesUploadCache.image != image || generation == 0 ||
+            halvesUploadCache.generation != generation || halvesUploadCache.source != imageRequest->imageData ||
+            halvesUploadCache.width != imageWidth || halvesUploadCache.height != totalHeight ||
+            memcmp(halvesUploadCache.key, key, sizeof(key)) != 0) {
+            zr_image_update(image, imageRequest->imageData);
+            halvesUploadCache.image = image;
+            halvesUploadCache.generation = generation;
+            halvesUploadCache.source = imageRequest->imageData;
+            halvesUploadCache.width = imageWidth;
+            halvesUploadCache.height = totalHeight;
+            memcpy(halvesUploadCache.key, key, sizeof(key));
+            halvesUploadCache.valid = 1;
+        }
+    } else {
+        zr_image_update(image, imageRequest->imageData);
+        halvesUploadCache.valid = 0;
+        halvesUploadCache.generation = 0;
+    }
     x3_ui2d_scissor(0, 0, 0x1FF, 0x1BF);
     x3_ui2d_test(0, 0, 0, 1, 1, 0, 1, 2);
     x3_ui2d_color(0x80808080u);
@@ -75,7 +110,7 @@ void x3_xglImageUploadHalves(ImageUploadRequest *imageRequest) {
         x3_ui2d_vertex(&corners[1], (imageWidth << 4) + 0x7000, ((uploadHalf * halfHeight + halfHeight) << 4) + 0x7200,
                        1, imageWidth << 4, (uploadHalf * halfHeight + halfHeight) << 4);
         /* PORT: the texels' alpha does not take part (24-bit texels), so the draw is the copy the blend gave. */
-        x3_ui2d_draw_image(image, imageWidth, halfHeight * 2, X3_DRAW_SPRITES, 0, corners, 2);
+        x3_ui2d_draw_image(image, imageWidth, totalHeight, X3_DRAW_SPRITES, 0, corners, 2);
     }
 }
 

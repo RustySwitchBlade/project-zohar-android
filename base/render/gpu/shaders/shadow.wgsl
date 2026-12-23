@@ -130,9 +130,10 @@ fn shadow_alpha_passes(mode: u32, alpha: f32, reference: f32) -> bool {
 // A caster cut by its texture's alpha: the texel's alpha byte against the test of its pass.
 @fragment
 fn fs_shadow_alpha(in: VertexOut) -> @location(0) u32 {
-    let alpha = floor(textureSample(tex, samp, in.uv).a * 255.0 + 0.5);
     let record = records[in.record];
-    if (!shadow_alpha_passes(record.alpha_test, alpha, f32(record.alpha_ref))) {
+    let scale = select(255.0, 128.0, (record.alpha_test & 256u) != 0u);
+    let alpha = floor(textureSample(tex, samp, in.uv).a * scale + 0.5);
+    if (!shadow_alpha_passes(record.alpha_test & 255u, alpha, f32(record.alpha_ref))) {
         discard;
     }
     touch(in.position, 3u);
@@ -141,11 +142,23 @@ fn fs_shadow_alpha(in: VertexOut) -> @location(0) u32 {
 
 @fragment
 fn fs_shadow_alpha_16(in: VertexOut) -> @location(0) u32 {
-    let alpha = floor(textureSample(tex, samp, in.uv).a * 255.0 + 0.5);
     let record = records[in.record];
-    if (!shadow_alpha_passes(record.alpha_test, alpha, f32(record.alpha_ref))) {
+    let scale = select(255.0, 128.0, (record.alpha_test & 256u) != 0u);
+    let alpha = floor(textureSample(tex, samp, in.uv).a * scale + 0.5);
+    if (!shadow_alpha_passes(record.alpha_test & 255u, alpha, f32(record.alpha_ref))) {
         discard;
     }
     touch(in.position, 4u);
     return in.owner;
+}
+
+// Depth-only alpha-tested fragment stage for the farthest-caster (GREATER) pass.
+@fragment
+fn fs_shadow_max_alpha(in: VertexOut) {
+    let record = records[in.record];
+    let scale = select(255.0, 128.0, (record.alpha_test & 256u) != 0u);
+    let alpha = floor(textureSample(tex, samp, in.uv).a * scale + 0.5);
+    if (!shadow_alpha_passes(record.alpha_test & 255u, alpha, f32(record.alpha_ref))) {
+        discard;
+    }
 }

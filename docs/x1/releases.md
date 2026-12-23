@@ -49,7 +49,7 @@ The battle draws its command names, technique and enemy names with a picture fon
 | Title screen's menu labels (`Title`, `src/ov02/title.c`) | Labels 180 pixels wide at x 166 (selected) and 140 at x 186 | Labels 120 pixels wide at x 196 and 80 at x 216, the widths of its label picture |
 | Title of the A.G.W.S. game (`src/ov12/rg_title.c`) | Pictures `blue_e`, `red_ecpt`, `sel_e1p`, `sel_ehlp`, `sel_evs`, `sel_eext`; two backgrounds in turn | Pictures `blue`, `red_capt`, `sel_1p`, `sel_help`, `sel_vs`, `sel_exit`; three backgrounds in turn |
 
-The movies of the North American release show subtitles from `.cap` files beside them. The Japanese disc has none, so its movies play without subtitles, as its program played them.
+The North American program supports movie subtitles from `.cap` files beside each cutscene (`data\movie\mpeg2\<name>.cap`), though neither retail disc ships `.cap` files. A mod may supply `.cap` files for any cutscene in either release (see [movies](movies.md#cutscene-captions)).
 
 ## What is not followed
 

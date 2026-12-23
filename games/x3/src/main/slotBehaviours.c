@@ -10,6 +10,7 @@
 #include "main/xenoActor.h"
 #include "main/xzSegmentBox.h"
 #include "main/walkMesh.h"
+#include "x3_cheats.h"
 
 typedef struct SectionRecordHead {
     unsigned char unk_00[0xE];
@@ -135,7 +136,7 @@ void x3_slotBuildSectionHandlers(SlotBinding *binding) {
     u32 handlerIndex;
     u8 *recordEntry;
 
-    for (handlerIndex = 0; handlerIndex < 9; handlerIndex++) {
+    for (handlerIndex = 0; handlerIndex < 8; handlerIndex++) {
         recordEntry = runtime->sectionBase + x3_accumulateTableBytes(handlerIndex + 1);
         if (handlerIndex == 6) {
             x3_slotInstallBehaviour(binding, (BehaviourKindArg *)recordEntry);
@@ -763,6 +764,9 @@ s32 x3_npcNoticeState(BehaviourWork *work) {
     SectionRecordHead *senseRecord;
 
     if ((work->bindingFlags->bindingBits & 0x02000000) != 0) {
+        if (x3_cheat_enemies_ignore()) {
+            return 1;
+        }
         if (x3_warningOffFramesGet() == 0) {
             senseRecord = (SectionRecordHead *)work->runtime->savedValues[4].record;
             work->cachedMotionRecord = senseRecord;
@@ -824,6 +828,10 @@ s32 x3_isOutsideRadius3D(void *, void *, f32);
 s32 x3_npcChaseShouldEnd(BehaviourWork *work) {
     s32 needsUpdate;
 
+    if (x3_cheat_enemies_ignore() && work != 0 && work->bindingFlags != 0 &&
+        (work->bindingFlags->bindingBits & 0x02000000) != 0) {
+        return 1;
+    }
     if ((x3_isOutsideRadius3D(&work->targetActor->position, &work->actorState->position,
                               work->behaviour->giveUpDistance) != 0) ||
         (needsUpdate = x3_warningOffFramesGet(), (needsUpdate != 0))) {
@@ -1527,14 +1535,6 @@ void x3_npcBehaviourEllipse(void) {
     }
 }
 
-/* kept apart: +0x1C is senseRecord here, steeringRecord in SlotBehaviourView */
-typedef struct FollowRuntimeView {
-    unsigned char unk_00[0x1C];
-    SectionRecordHead *senseRecord; /* +0x1C */
-    unsigned char unk_20[0x4];
-    SectionRecordHead *motionRecord; /* +0x24 */
-} FollowRuntimeView;
-
 /* kept apart: record head (VectorBlock16) at +0x10 and its record-machine fields differ from BehaviourRecord */
 /* kept apart: record head at +0x00 and record table fields differ from BehaviourWork */
 /* Behaviour program (record writer) on behaviour->state (0..8 and 12): writes the range, mode and state routePoints as
@@ -1744,7 +1744,7 @@ void x3_npcBehaviourPatrol(void) {
             work->bindingFlags->stateFlags |= 1;
             work->behaviour->state = 6;
         } else {
-            work->cachedMotionRecord = (SectionRecordHead *)work->runtime->savedValues[4].record;
+            work->cachedMotionRecord = (SectionRecordHead *)work->runtime->savedValues[0].record;
             if (work->cachedMotionRecord->doneFlag != 1) {
                 break;
             }
@@ -1855,7 +1855,7 @@ void x3_npcBehaviourPatrol(void) {
             work->bindingFlags->stateFlags |= 1;
             work->behaviour->state = 13;
         } else {
-            work->cachedMotionRecord = (SectionRecordHead *)work->runtime->savedValues[4].record;
+            work->cachedMotionRecord = (SectionRecordHead *)work->runtime->savedValues[0].record;
             if (work->cachedMotionRecord->doneFlag == 1) {
                 work->behaviour->state = 1;
             }
@@ -2100,7 +2100,7 @@ void x3_npcBehaviourFollowLeader(void) {
             view->bindingFlags->stateFlags |= 1;
             view->behaviour->state = 3;
         } else {
-            view->cachedMotionRecord = (SectionRecordHead *)view->runtime->savedValues[4].record;
+            view->cachedMotionRecord = (SectionRecordHead *)view->runtime->savedValues[0].record;
             if (view->cachedMotionRecord->doneFlag != 1) {
                 break;
             }
@@ -2207,12 +2207,6 @@ typedef struct RecordHeadBytes {
     unsigned long long word1;
 } RecordHeadBytes;
 
-typedef struct FlagRecordHead {
-    s32 flags;
-    unsigned char unk_04[0xA];
-    u16 state; /* +0xE */
-} FlagRecordHead;
-
 /* kept apart: record header at +0x00 and probe fields differ from BehaviourWork */
 typedef struct HideWork {
     RecordHeadBytes header; /* +0x00 */
@@ -2244,19 +2238,16 @@ void x3_npcBehaviourHide(void) {
     state = work->behaviour->state;
     switch (state) {
     case 0: {
-        FlagRecordHead *flags;
         work->rangeStart = 0;
         work->rangeEnd = work->behaviour->firstPause;
         work->recordFormat = 1;
         x3_behaviourWriteStandFaceStep((BehaviourWork *)work);
         work->behaviour->stepCount = 0;
-        flags = (FlagRecordHead *)work->bindingFlags;
-        flags->state |= 1;
+        work->bindingFlags->stateFlags |= 1;
         work->behaviour->state = 1;
         break;
     }
     case 1: {
-        FlagRecordHead *flags;
         if (x3_walkMeshSegmentClear(&work->targetActor->position, &work->actorState->position,
                                     work->targetActor->collision, work->actorState->collision) != 0) {
             work->behaviour->state = 2;
@@ -2264,7 +2255,6 @@ void x3_npcBehaviourHide(void) {
         break;
     }
     case 2: {
-        FlagRecordHead *flags;
         XenoActor *targetState = work->targetActor;
         XenoActor *actorState = work->actorState;
         if (x3_walkMeshFindHidingCentroid(work, &targetState->position, &actorState->position, actorState->collision,
@@ -2275,22 +2265,19 @@ void x3_npcBehaviourHide(void) {
             record = work->routePoints;
             x3_behaviourWriteFollowAgentStep((BehaviourWork *)work);
             *record = work->header;
-            flags = (FlagRecordHead *)work->bindingFlags;
-            flags->state |= 1;
+            work->bindingFlags->stateFlags |= 1;
             work->behaviour->state = 3;
         }
         break;
     }
     case 3: {
-        FlagRecordHead *flags;
         if (x3_isOutsideRadiusXZ((Vector4 *)work->routePoints, &work->actorState->position,
                                  work->actorState->radius * 1.4f) == 0) {
             work->rangeStart = 0;
             work->recordFormat = 1;
             work->rangeEnd = work->behaviour->firstPause;
             x3_behaviourWriteStandFaceStep((BehaviourWork *)work);
-            flags = (FlagRecordHead *)work->bindingFlags;
-            flags->state |= 1;
+            work->bindingFlags->stateFlags |= 1;
             work->behaviour->state = 1;
         }
         break;

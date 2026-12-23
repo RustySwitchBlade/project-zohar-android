@@ -1,7 +1,10 @@
 #include "game_menu.h"
 
+#include "achievement_account.h"
 #include "launcher_home.h"
+#include "launcher_settings.h"
 #include "path_pick.h"
+#include "saves_pick.h"
 #include "ui_strings.h"
 
 #include "zohar/zlog.h"
@@ -10,7 +13,7 @@
 
 namespace {
 
-enum { BUTTON_QUIT = 1, BUTTON_CANCEL };
+enum { BUTTON_QUIT = 1, BUTTON_DESKTOP, BUTTON_CANCEL };
 
 /* After an event the window is drawn for a few turns, which lets it settle, and otherwise not: each drawing waits
  * for the render thread, which a slower computer shows as a hitch of the game behind. What changes by itself (a
@@ -49,21 +52,27 @@ struct GameMenu {
     LauncherHome *home = nullptr; /* from an opening until it has been closed for a while */
     bool open = false, shown = false;
     int category = 0; /* where it opens */
+    SettingsMemory memory; /* remembered category, focused row, and scroll across reopenings */
     bool asks = false; /* the question before quitting */
     bool quits = false;
+    bool desktop = false; /* and to the desktop */
     bool typing = false;
     int width = 0, height = 0;
     int settle = 0;
     uint64_t built_ns = 0, closed_ns = 0;
     PathPick *pick = new PathPick;
+    GameMenuSaves save_context;
+    SavesScreen saves;
 };
 
-GameMenu *game_menu_create(ZpWindow *window, ZrContext *render, const SettingsRows &rows, int log) {
+GameMenu *game_menu_create(ZpWindow *window, ZrContext *render, const SettingsRows &rows, const GameMenuSaves &saves,
+                           int log) {
     GameMenu *m = new GameMenu;
     m->window = window;
     m->render = render;
     m->rows = rows;
     m->rows.in_game = true;
+    m->save_context = saves;
     m->log = log;
     return m;
 }
@@ -76,6 +85,7 @@ void game_menu_destroy(GameMenu *m) {
     /* A system dialog that is still open writes its answer into it. */
     if (!m->pick->option)
         delete m->pick;
+    saves_pick_destroy(&m->saves);
     delete m;
 }
 
@@ -83,7 +93,7 @@ void game_menu_open(GameMenu *m, const std::string &category) {
     if (m->open)
         return;
     m->open = true;
-    m->category = category_of(category);
+    m->category = category.empty() ? m->memory.last_category : category_of(category);
 }
 
 bool game_menu_is_open(const GameMenu *m) {
@@ -117,19 +127,39 @@ bool game_menu_quits(const GameMenu *m) {
     return m && m->quits;
 }
 
+bool game_menu_quits_to_desktop(const GameMenu *m) {
+    return m && m->desktop;
+}
+
 static void set_typing(GameMenu *m, bool typing) {
     if (typing != m->typing)
         zp_window_text_input(m->window, typing);
     m->typing = typing;
 }
 
+static SavesTarget saves_target(const GameMenu *m) {
+    SavesTarget target;
+    target.program = [m](const ZGameModule *game, std::string *program) {
+        if (!m->save_context.game || game != m->save_context.game)
+            return false;
+        *program = m->save_context.program;
+        return true;
+    };
+    target.main_pack = [m](const ZGameModule *game) {
+        return m->save_context.game && game == m->save_context.game ? m->save_context.main_pack : std::string();
+    };
+    return target;
+}
+
 static void close_menu(GameMenu *m) {
     m->open = m->shown = m->asks = false;
+    saves_pick_clear(&m->saves);
     m->closed_ns = zp_time_ns();
     set_typing(m, false);
     zp_set_cursor(ZP_CURSOR_DEFAULT);
     home_set_dialog(m->home, nullptr);
     home_show_settings(m->home, -1);
+    home_settings_memory(m->home, &m->memory);
     zr_context_set_interface(m->render, nullptr);
 }
 
@@ -144,6 +174,7 @@ static bool show_menu(GameMenu *m) {
             return false;
         }
         home_set_settings(m->home, m->rows);
+        home_set_settings_memory(m->home, &m->memory);
         zlog_write(m->log, ZLOG_INFO, "the settings window was loaded in %.1f ms",
                    static_cast<double>(zp_time_ns() - start) / 1e6);
     }
@@ -154,17 +185,29 @@ static bool show_menu(GameMenu *m) {
 }
 
 /* What was chosen in the window since the last turn. */
-static void take_choices(GameMenu *m) {
+static void take_choices(GameMenu *m, bool saves_polled) {
     const int choice = home_take_dialog(m->home);
     if (m->asks) {
-        m->quits = m->quits || choice == BUTTON_QUIT;
+        m->quits = m->quits || choice == BUTTON_QUIT || choice == BUTTON_DESKTOP;
+        m->desktop = m->desktop || choice == BUTTON_DESKTOP;
         m->asks = choice == HOME_DIALOG_NONE;
+    } else if (!saves_polled && saves_pick_active(&m->saves)) {
+        if (saves_pick_answer(&m->saves, choice, m->window, saves_target(m))) {
+            home_reload_settings(m->home);
+            m->settle = kSettleTurns;
+        }
     } else {
-        home_settings_answer(m->home, choice, home_dialog_text(m->home));
+        std::string typed = home_dialog_text(m->home);
+        home_settings_answer(m->home, choice, typed);
+        wipe_secret(typed);
     }
     SettingsRow row;
     const int link = home_take_link(m->home, &row);
-    path_pick_open(m->pick, link, m->rows.registry, m->window);
+    if (!path_pick_open(m->pick, link, m->rows.registry, m->window)) {
+        const ZGameModule *game =
+            m->save_context.game && row.game == m->save_context.game->id ? m->save_context.game : nullptr;
+        saves_pick_open(&m->saves, link, game, row.slot, m->window);
+    }
     const HomeAction action = home_take_action(m->home);
     if (action == HOME_RESUME) {
         close_menu(m);
@@ -175,9 +218,13 @@ static void take_choices(GameMenu *m) {
     HomeDialog dialog;
     if (m->asks) {
         dialog.title = ui_text("launcher.game.quit_text");
-        dialog.buttons = {{BUTTON_QUIT, ui_text("launcher.game.quit")}, {BUTTON_CANCEL, ui_text("launcher.mods.add.cancel")}};
+        dialog.buttons = {{BUTTON_QUIT, ui_text("launcher.game.quit")},
+                          {BUTTON_DESKTOP, ui_text("launcher.game.quit_desktop")},
+                          {BUTTON_CANCEL, ui_text("launcher.mods.add.cancel")}};
         dialog.focus = 1;
         dialog.small = true;
+        home_set_dialog(m->home, &dialog);
+    } else if (saves_pick_dialog(&m->saves, &dialog)) {
         home_set_dialog(m->home, &dialog);
     } else {
         home_set_dialog(m->home, home_settings_question(m->home, &dialog) ? &dialog : nullptr);
@@ -190,6 +237,13 @@ void game_menu_turn(GameMenu *m) {
         return;
     if (path_pick_take(m->pick)) {
         if (m->home)
+            home_reload_settings(m->home);
+        m->settle = kSettleTurns;
+    }
+    bool saves_reload = false;
+    const bool saves_polled = saves_pick_poll(&m->saves, saves_target(m), &saves_reload);
+    if (saves_polled) {
+        if (saves_reload && m->home)
             home_reload_settings(m->home);
         m->settle = kSettleTurns;
     }
@@ -218,7 +272,7 @@ void game_menu_turn(GameMenu *m) {
         return;
     m->settle = std::max(m->settle - 1, 0);
     m->built_ns = now;
-    take_choices(m);
+    take_choices(m, saves_polled);
     if (!m->open)
         return;
     home_update(m->home, {}, "", false);

@@ -25,6 +25,7 @@
 #include "ov02/robo_unit_natives.h"
 #include "ov02/roboFacing.h"
 #include "main/battle_shared.h"
+#include "main/hudSequence.h"
 #include "ov02/robo_battle_table.h"
 #include "ov02/robo_battle.h"
 #include "main/xgl_render.h"
@@ -47,6 +48,7 @@
 #include "ov02/formation_records.h"
 #include "main/battleMode.h"
 #include "main/runtime.h"
+#include "x3_cheats.h"
 #include "x3_frame.h"
 
 const char x3_gRoboBattleAdrTag[8] = "adr";
@@ -349,6 +351,50 @@ static void roboBattleDrawRun(void) {
     x3_StepDrawRun = 0;
 }
 
+static void roboCheatRefillAnimaAndEn(void) {
+    const int refill_anima = x3_cheat_max_anima();
+    const int refill_en = x3_cheat_infinite_ep();
+    s32 slot;
+    s32 updated = 0;
+
+    if (!refill_anima && !refill_en) {
+        return;
+    }
+    for (slot = 0; slot < ROBO_BATTLE_PLAYER_COUNT; slot++) {
+        BattleActor *a = x3_roboBattleUnitGet((u32)slot, x3_gRoboBattleSourceFile, __LINE__);
+        BattleStats *stats;
+
+        if (a == 0 || x3_battleActorHasUnitHandle(a) == 0) {
+            continue;
+        }
+        if (a->battleKey <= 0 || a->battleKey >= BATTLE_UNIT_COUNT) {
+            continue;
+        }
+        stats = ROBO_ACTOR_STATS(a);
+        if (stats == 0) {
+            continue;
+        }
+        if (refill_en && stats->hp > 0 && stats->ep < stats->maxEp) {
+            stats->ep = stats->maxEp;
+            updated = 1;
+        }
+        if (refill_anima && x3_roboParamPointsAreFixed(a) == 0 && stats->modeNumber > 0 &&
+            stats->modeNumber <= ROBO_MODE_COUNT) {
+            s32 maxPts = x3_roboParamCurrentModeCost(a);
+            if (maxPts >= 400) {
+                maxPts = 399;
+            }
+            if (stats->currentPoints < maxPts) {
+                stats->currentPoints = (s16)maxPts;
+                updated = 1;
+            }
+        }
+    }
+    if (updated != 0 && x3_gMainGlobals[0].sequenceEnable != 0 && (x3_gMainGlobals[0].sequenceFlags & 8) != 0) {
+        x3_publishEntryRecords();
+    }
+}
+
 /* Battle main loop thread: starts the round, then updates every unit each frame until a resume is requested. Once the
  * battle has ended, the pad buttons 0x4, 0x8 and 0x100 held with 0x800 pressed request the exit.
  *
@@ -401,6 +447,7 @@ void x3_roboBattleMainLoop(void) {
             for (i = 0; i < ROBO_BATTLE_UNIT_COUNT;) {
                 x3_battleActorRunCallback(x3_roboBattleUnitGet(i++, x3_gRoboBattleSourceFile, 0x207));
             }
+            roboCheatRefillAnimaAndEn();
             x3_roboBattleFlowStep(pad);
             x3_roboAttackSeqUpdate();
             for (i = 0; i < ROBO_BATTLE_UNIT_COUNT;) {
@@ -495,6 +542,7 @@ void x3_roboBattleTurnBegin(void) {
     for (actorBattleSlot = 0; actorBattleSlot < ROBO_BATTLE_UNIT_COUNT; actorBattleSlot++) {
         x3_battleActorResetForTurn(x3_roboBattleUnitGet(actorBattleSlot, x3_gRoboBattleSourceFile, 0x2B2));
     }
+    roboCheatRefillAnimaAndEn();
     actor = x3_roboBattleUnitGet(x3_roboOrderCursorKey(), x3_gRoboBattleSourceFile, 0x2B5);
     x3_battleActorBeginEntry(actor);
     x3_roboScriptEnqueueRequest("think", 4, actor, 0, 0);

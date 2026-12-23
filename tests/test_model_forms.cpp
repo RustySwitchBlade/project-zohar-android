@@ -848,6 +848,199 @@ void edited_model(const Game &g, const std::string &path, int only_block, const 
     zfs_destroy(files);
 }
 
+void check_skeleton_and_animations(const Game &g, const std::string &path) {
+    ZfsSystem *files = open_game(g);
+    std::vector<uint8_t> data;
+    ZTEST_CHECK(read_file(files, path, data));
+    std::vector<zgc::FormFile> forms;
+    char error[512] = "";
+    ZTEST_CHECK_EQ(
+        g.modding->export_forms(files, path.c_str(), data.data(), data.size(), take_form, &forms, error, sizeof(error)),
+        2);
+    const zgc::FormFile *gltf_f = nullptr, *bin_f = nullptr;
+    for (const zgc::FormFile &f : forms) {
+        if (f.name == "model.gltf")
+            gltf_f = &f;
+        if (f.name == "model.bin")
+            bin_f = &f;
+    }
+    ZTEST_CHECK(gltf_f != nullptr && bin_f != nullptr);
+    zgc::JsonValue root;
+    std::string why;
+    ZTEST_CHECK(gltf_f &&
+                zgc::json_parse(reinterpret_cast<const char *>(gltf_f->data.data()), gltf_f->data.size(), root, why));
+    const zgc::JsonValue *nodes = root.get("nodes");
+    const zgc::JsonValue *skins = root.get("skins");
+    const zgc::JsonValue *anims = root.get("animations");
+    const zgc::JsonValue *accessors = root.get("accessors");
+    const zgc::JsonValue *views = root.get("bufferViews");
+    ZTEST_CHECK(nodes && !nodes->items.empty());
+    ZTEST_CHECK(skins && !skins->items.empty());
+    ZTEST_CHECK(anims && !anims->items.empty());
+    ZTEST_CHECK(accessors && views);
+    if (!nodes || !skins || skins->items.empty() || !anims || !accessors || !views || !bin_f) {
+        zfs_destroy(files);
+        return;
+    }
+
+    const size_t n = nodes->items.size();
+    std::vector<int32_t> parent(n, -1);
+    for (size_t i = 0; i < n; i++) {
+        if (const zgc::JsonValue *ch = nodes->items[i].get("children"))
+            for (const zgc::JsonValue &c : ch->items) {
+                const int32_t ci = static_cast<int32_t>(c.number);
+                if (ci >= 0 && static_cast<size_t>(ci) < n)
+                    parent[static_cast<size_t>(ci)] = static_cast<int32_t>(i);
+            }
+    }
+
+    auto trs_to_mat = [](const zgc::JsonValue &node, double m[16]) {
+        if (const zgc::JsonValue *mat = node.get("matrix"); mat && mat->items.size() == 16) {
+            for (size_t k = 0; k < 16; k++)
+                m[k] = mat->items[k].number;
+            return;
+        }
+        double t[3] = {0, 0, 0}, q[4] = {0, 0, 0, 1}, s[3] = {1, 1, 1};
+        if (const zgc::JsonValue *tv = node.get("translation"); tv && tv->items.size() == 3)
+            for (int k = 0; k < 3; k++)
+                t[k] = tv->items[static_cast<size_t>(k)].number;
+        if (const zgc::JsonValue *qv = node.get("rotation"); qv && qv->items.size() == 4)
+            for (int k = 0; k < 4; k++)
+                q[k] = qv->items[static_cast<size_t>(k)].number;
+        if (const zgc::JsonValue *sv = node.get("scale"); sv && sv->items.size() == 3)
+            for (int k = 0; k < 3; k++)
+                s[k] = sv->items[static_cast<size_t>(k)].number;
+        const double x = q[0], y = q[1], z = q[2], w = q[3];
+        const double xx = x * x, yy = y * y, zz = z * z, xy = x * y, xz = x * z, yz = y * z, wx = w * x, wy = w * y,
+                     wz = w * z;
+        m[0] = (1 - 2 * (yy + zz)) * s[0];
+        m[1] = 2 * (xy + wz) * s[0];
+        m[2] = 2 * (xz - wy) * s[0];
+        m[3] = 0;
+        m[4] = 2 * (xy - wz) * s[1];
+        m[5] = (1 - 2 * (xx + zz)) * s[1];
+        m[6] = 2 * (yz + wx) * s[1];
+        m[7] = 0;
+        m[8] = 2 * (xz + wy) * s[2];
+        m[9] = 2 * (yz - wx) * s[2];
+        m[10] = (1 - 2 * (xx + yy)) * s[2];
+        m[11] = 0;
+        m[12] = t[0];
+        m[13] = t[1];
+        m[14] = t[2];
+        m[15] = 1;
+    };
+    auto mul4 = [](const double a[16], const double b[16], double o[16]) {
+        double r[16];
+        for (int c = 0; c < 4; c++)
+            for (int row = 0; row < 4; row++) {
+                double sum = 0;
+                for (int k = 0; k < 4; k++)
+                    sum += a[k * 4 + row] * b[c * 4 + k];
+                r[c * 4 + row] = sum;
+            }
+        std::memcpy(o, r, sizeof(r));
+    };
+
+    std::vector<double> world(n * 16, 0.0);
+    std::vector<uint8_t> done(n, 0);
+    std::function<void(size_t)> compute_world = [&](size_t i) {
+        if (done[i])
+            return;
+        double loc[16];
+        trs_to_mat(nodes->items[i], loc);
+        if (parent[i] >= 0) {
+            const size_t p = static_cast<size_t>(parent[i]);
+            compute_world(p);
+            mul4(&world[p * 16], loc, &world[i * 16]);
+        } else {
+            std::memcpy(&world[i * 16], loc, sizeof(loc));
+        }
+        done[i] = 1;
+    };
+    for (size_t i = 0; i < n; i++)
+        compute_world(i);
+
+    const zgc::JsonValue &skin = skins->items[0];
+    const zgc::JsonValue *sjoints = skin.get("joints");
+    const int ibm_acc_idx = static_cast<int>(skin.number_of("inverseBindMatrices", -1));
+    ZTEST_CHECK(sjoints && !sjoints->items.empty());
+    ZTEST_CHECK(ibm_acc_idx >= 0 && static_cast<size_t>(ibm_acc_idx) < accessors->items.size());
+    if (sjoints && ibm_acc_idx >= 0 && static_cast<size_t>(ibm_acc_idx) < accessors->items.size()) {
+        const zgc::JsonValue &ibm_acc = accessors->items[static_cast<size_t>(ibm_acc_idx)];
+        const size_t ibm_bv_idx = static_cast<size_t>(ibm_acc.number_of("bufferView", 0));
+        ZTEST_CHECK(ibm_bv_idx < views->items.size());
+        ZTEST_CHECK(views->items[ibm_bv_idx].get("target") == nullptr);
+        const size_t ibm_off = static_cast<size_t>(views->items[ibm_bv_idx].number_of("byteOffset", 0)) +
+                               static_cast<size_t>(ibm_acc.number_of("byteOffset", 0));
+        std::vector<uint8_t> in_skin(n, 0);
+        for (const zgc::JsonValue &j : sjoints->items)
+            if (j.number >= 0 && static_cast<size_t>(j.number) < n)
+                in_skin[static_cast<size_t>(j.number)] = 1;
+        size_t nonzero_pos = 0, hierarchical = 0;
+        double max_ibm_err = 0.0;
+        for (size_t ji = 0; ji < sjoints->items.size(); ji++) {
+            const size_t nid = static_cast<size_t>(sjoints->items[ji].number);
+            const double *w = &world[nid * 16];
+            if (std::sqrt(w[12] * w[12] + w[13] * w[13] + w[14] * w[14]) > 1e-3)
+                nonzero_pos++;
+            if (parent[nid] >= 0 && in_skin[static_cast<size_t>(parent[nid])])
+                hierarchical++;
+            float ibm_f[16];
+            std::memcpy(ibm_f, bin_f->data.data() + ibm_off + ji * 64, 64);
+            double ibm[16], prod[16];
+            for (int k = 0; k < 16; k++)
+                ibm[k] = ibm_f[k];
+            mul4(w, ibm, prod);
+            for (int k = 0; k < 16; k++) {
+                const double expect = (k % 5 == 0) ? 1.0 : 0.0;
+                max_ibm_err = std::max(max_ibm_err, std::fabs(prod[k] - expect));
+            }
+        }
+        std::printf("%s: %s skeleton: %zu joints, %zu non-origin, %zu parented, max FK*IBM err=%.2e, %zu animations\n",
+                    g.id, path.c_str(), sjoints->items.size(), nonzero_pos, hierarchical, max_ibm_err,
+                    anims->items.size());
+        ZTEST_CHECK(nonzero_pos >= 10);
+        ZTEST_CHECK(hierarchical >= 10);
+        ZTEST_CHECK(max_ibm_err < 1e-4);
+    }
+
+    /* glTF 2.0 animation compliance: TRS-only target nodes, min/max on time input, no target on bufferViews. */
+    for (const zgc::JsonValue &anim : anims->items) {
+        const zgc::JsonValue *channels = anim.get("channels");
+        const zgc::JsonValue *samplers = anim.get("samplers");
+        ZTEST_CHECK(channels && !channels->items.empty());
+        ZTEST_CHECK(samplers && !samplers->items.empty());
+        if (!channels || !samplers)
+            continue;
+        for (const zgc::JsonValue &ch : channels->items) {
+            const zgc::JsonValue *tgt = ch.get("target");
+            ZTEST_CHECK(tgt != nullptr);
+            if (!tgt)
+                continue;
+            const size_t nid = static_cast<size_t>(tgt->number_of("node", -1));
+            ZTEST_CHECK(nid < n && nodes->items[nid].get("matrix") == nullptr);
+        }
+        for (const zgc::JsonValue &sp : samplers->items) {
+            const size_t in_idx = static_cast<size_t>(sp.number_of("input", 0));
+            const size_t out_idx = static_cast<size_t>(sp.number_of("output", 0));
+            ZTEST_CHECK(in_idx < accessors->items.size() && out_idx < accessors->items.size());
+            if (in_idx < accessors->items.size()) {
+                const zgc::JsonValue &ia = accessors->items[in_idx];
+                ZTEST_CHECK(ia.get("min") != nullptr && ia.get("max") != nullptr);
+                const size_t bv = static_cast<size_t>(ia.number_of("bufferView", 0));
+                ZTEST_CHECK(bv < views->items.size() && views->items[bv].get("target") == nullptr);
+            }
+            if (out_idx < accessors->items.size()) {
+                const zgc::JsonValue &oa = accessors->items[out_idx];
+                const size_t bv = static_cast<size_t>(oa.number_of("bufferView", 0));
+                ZTEST_CHECK(bv < views->items.size() && views->items[bv].get("target") == nullptr);
+            }
+        }
+    }
+    zfs_destroy(files);
+}
+
 bool packs_present(const std::string &folder) {
     std::error_code ec;
     return fs::exists(folder + "/main.zpk", ec) && fs::exists(folder + "/render.zpk", ec);
@@ -869,12 +1062,14 @@ int main(int argc, char **argv) {
     const char *only = argc > 2 ? argv[2] : nullptr; /* "x1", "x2" or "x3" */
     if (x1 && (!only || std::strcmp(only, "x1") == 0)) {
         const Game g = {"x1", ZOHAR_X1_DATA_DIR, {"main.zpk", "render.zpk"}, &x1_game_modding, x1_import};
+        check_skeleton_and_animations(g, "data\\char\\pc\\kosmos.lex");
         edited_model(g, "data\\map\\MC_KUK13.lex", 3, out); /* the ground of the town of cf2130 */
         round_trips(g);
     }
     if (x2 && (!only || std::strcmp(only, "x2") == 0)) {
         const Game g = {
             "x2", ZOHAR_X2_DATA_DIR, {"main.zpk", "disc1.zpk", "disc2.zpk", "render.zpk"}, &x2_game_modding, x2_import};
+        check_skeleton_and_animations(g, "model\\char\\pc\\chaos01.pxy");
         edited_model(g, "model\\char\\pc\\chaos01.pxy", -1, out); /* the face of the first place's cut scene */
         round_trips(g);
     }
@@ -884,6 +1079,7 @@ int main(int argc, char **argv) {
                         {"main.zpk", "disc1.zpk", "disc2.zpk", "render.zpk", "render1.zpk", "render2.zpk"},
                         &x3_game_modding,
                         x3_import};
+        check_skeleton_and_animations(g, "mdl\\chr\\pc\\C3kosmos01.chr");
         edited_model(g, "mdl\\chr\\cfn\\C3brealm00.chr", -1, out);
         round_trips(g);
     }

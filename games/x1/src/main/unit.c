@@ -12,6 +12,8 @@
 #include "x1_script_mem.h"
 #include "x1_script_peers.h"
 
+extern void x1_UnitStepScriptTransform(const MapUnitRecord *unit, unsigned int mask);
+
 #define UNIT_THREAD_KIND 5
 #define UNIT_WAIT_UNIT 6
 #define UNIT_FLAG_SUSPENDED 0x10
@@ -1427,6 +1429,7 @@ void x1_Java_xeno_Unit_setRotate__(JThread *thread, VMSlot *x1_slots, VMSlot *x1
     vector->y = *(float *)(object + field->offset) / UNIT_DEGREES_HALF_TURN * UNIT_PI;
     field = x1_lookupClassField(x1_classJava_xeno_Unit, x1_loadConstString(x1_unitRotationZName, -1), 0);
     vector->z = *(float *)(object + field->offset) / UNIT_DEGREES_HALF_TURN * UNIT_PI;
+    x1_UnitStepScriptTransform(peer, 0x38u);
 }
 
 /* Native Unit.setTranslate: copies the positionX/Y/Z fields into the peer's position. */
@@ -1454,6 +1457,7 @@ void x1_Java_xeno_Unit_setTranslate__(JThread *thread, VMSlot *x1_slots, VMSlot 
     vector->y = *(float *)(object + field->offset);
     field = x1_lookupClassField(x1_classJava_xeno_Unit, x1_loadConstString(x1_unitPositionZName, -1), 0);
     vector->z = *(float *)(object + field->offset);
+    x1_UnitStepScriptTransform(peer, 0x07u);
 }
 
 /* Native Unit.setVisible(int, boolean): passes the mode and visibility flag to MDL_setVisible for the unit's model. */
@@ -1865,6 +1869,7 @@ void x1_Java_xeno_Unit_setScale__FFF(JThread *thread, VMSlot *x1_slots, VMSlot *
     peer->scale.x = arguments->x;
     peer->scale.y = arguments->y;
     peer->scale.z = arguments->z;
+    x1_UnitStepScriptTransform(peer, 0x1c0u);
 }
 
 void x1_Java_xeno_Unit_getSerial__(JThread *thread, VMSlot *x1_slots, VMSlot *x1_slotResult) {

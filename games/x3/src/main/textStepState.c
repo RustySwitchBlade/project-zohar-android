@@ -2,9 +2,15 @@
 #include "main/textStep.h"
 #include "main/textStepState.h"
 #include "main/xgl_pad.h"
+#include "x3_frame.h"
 
 extern PadRecord x3_PadData[];
 void x3_textAgeWindow(TextReveal *reveal);
+
+static int x3_fastTextOn(void) {
+    const ZGameRunArgs *session = x3_frame_session();
+    return session != 0 && session->fast_text_on != 0 && session->fast_text_on(session->service_user);
+}
 
 /* Per-frame state update of one text step: runs the steps its status word selects (countdown, frame advance, timer,
  * progress), then the wait state, pad input and completion checks. */
@@ -33,11 +39,29 @@ void x3_textStepStateUpdate(TextStep *tag) {
     if (tag->statusBits & 0x10) {
         return;
     }
-    x3_textStepPollPadInput(tag);
-    if (tag->textFlags & 0x10) {
-        x3_textStepSkipAll(tag);
+    {
+        int fastTextConsumed = x3_fastTextOn() && (tag->textFlags & 8) && (x3_PadData[0].pressed & 0x20) &&
+                               tag->reveal.stopped == 0 && (tag->cursor < tag->windowEnd || tag->reveal.budget > 0);
+        x3_textStepPollPadInput(tag);
+        if (tag->textFlags & 0x10) {
+            x3_textStepSkipAll(tag);
+        }
+        if (fastTextConsumed) {
+            if (tag->cursor == tag->windowEnd && tag->reveal.budget == 0) {
+                tag->statusBits |= 0x100;
+                if (*tag->cursor == 0) {
+                    if (tag->textFlags & 0x4) {
+                        tag->statusBits |= 0x400;
+                    }
+                    if ((tag->textFlags & 0x10) && (x3_PadData[0].pressed & 0x40)) {
+                        tag->statusBits |= 0x400;
+                    }
+                }
+            }
+        } else {
+            x3_textStepCompletionCheck(tag);
+        }
     }
-    x3_textStepCompletionCheck(tag);
     if (tag->statusBits & 0x96) {
         return;
     }
@@ -136,7 +160,7 @@ void x3_textStepUpdateWaitState(TextStep *tag) {
 void x3_textStepPollPadInput(TextStep *tag) {
     if (tag->textFlags & 8) {
         if (x3_PadData[0].pressed & 0x20) {
-            x3_stepStateAdvanceText(tag, 2);
+            x3_stepStateAdvanceText(tag, x3_fastTextOn() ? 3 : 2);
             return;
         }
         if (x3_PadData[0].held & 0x20) {

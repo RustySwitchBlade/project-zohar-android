@@ -165,8 +165,7 @@ void x3_advanceEntryEnd(BattleUnit *battleUnit) {
     battleUnit->targetingFlags &= ~0x10;
     gAdvanceBlock.x3_memoryCodeEventScreenDraw = 1;
     gAdvanceBlock.pending = 0;
-    /* Stored as an int: the plain pointer store does not match. */
-    *(s32 *)&gAdvanceBlock.target = 0;
+    gAdvanceBlock.target = 0;
     x3_cursorMemoryClearWhenDisabled(battleUnit);
 }
 

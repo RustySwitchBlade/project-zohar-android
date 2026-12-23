@@ -407,5 +407,47 @@ int main() {
         ZTEST_CHECK_EQ(w.party[0].hp, 500);
     }
 
+    /* 15. Dry-run planner (zgs_quick_heal_plan) matches run without mutating HP, EP, or inventory. */
+    {
+        FakeWorld w;
+        w.party = {{1, 100, 500, 12, 0}, {2, 350, 500, 4, 0}};
+        w.items = {{1, 1, 0, 0, 200, 0, false}};
+        w.skills = {
+            {1, 1, 4, 0, 0, 200, false},
+            {1, 2, 8, 1, 0, 250, false},
+        };
+        ZgsQuickHealPlan plan = {};
+        ZTEST_CHECK_EQ(zgs_quick_heal_plan(&kOps, &w, ZGAME_QUICK_HEAL_ITEMS_FIRST, &plan), ZGAME_QUICK_HEAL_FULL);
+        /* World must remain completely untouched after planning. */
+        ZTEST_CHECK_EQ(w.party[0].hp, 100);
+        ZTEST_CHECK_EQ(w.party[0].ep, 12);
+        ZTEST_CHECK_EQ(w.party[1].hp, 350);
+        ZTEST_CHECK_EQ(w.items[0].count, 1);
+        ZTEST_CHECK(w.used_item_log.empty());
+        ZTEST_CHECK(w.used_skill_log.empty());
+        /* Breakdown matches the actual run. */
+        ZTEST_CHECK_EQ(plan.items_used, 1);
+        ZTEST_CHECK_EQ(plan.skills_used, 2);
+        ZTEST_CHECK_EQ(plan.ep_spent, 8);
+        ZTEST_CHECK_EQ(plan.hp_restored, 550);
+        ZTEST_CHECK_EQ(plan.item_count, 1);
+        ZTEST_CHECK_EQ(plan.items[0].item_id, 1);
+        ZTEST_CHECK_EQ(plan.items[0].used, 1);
+        ZTEST_CHECK_EQ(plan.items[0].stock_before, 1);
+        ZTEST_CHECK_EQ(plan.items[0].stock_after, 0);
+        ZTEST_CHECK_EQ(plan.skill_count, 1);
+        ZTEST_CHECK_EQ(plan.skills[0].caster_id, 1);
+        ZTEST_CHECK_EQ(plan.skills[0].skill_id, 1);
+        ZTEST_CHECK_EQ(plan.skills[0].casts, 2);
+        ZTEST_CHECK_EQ(plan.skills[0].ep_cost, 8);
+        ZTEST_CHECK_EQ(plan.skills[0].caster_ep_before, 12);
+        ZTEST_CHECK_EQ(plan.skills[0].caster_ep_after, 4);
+        ZTEST_CHECK_EQ(plan.member_count, 2);
+        ZTEST_CHECK_EQ(plan.members[0].hp_before, 100);
+        ZTEST_CHECK_EQ(plan.members[0].hp_after, 500);
+        ZTEST_CHECK_EQ(plan.members[1].hp_before, 350);
+        ZTEST_CHECK_EQ(plan.members[1].hp_after, 500);
+    }
+
     ZTEST_END();
 }

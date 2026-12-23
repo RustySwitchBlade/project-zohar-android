@@ -84,6 +84,9 @@ struct InputOptions {
     ZcfgOption *keyboard_pad = nullptr;                         /* 0 pad 1, 1 pad 2, 2 none */
     ZcfgOption *pad_gamepad[ZI_PORTS] = {};                     /* "auto", "none" or a model */
     ZcfgOption *button_symbols = nullptr;                       /* INPUT_SYMBOLS_: the button symbols the games show */
+    ZcfgOption *swap_confirm = nullptr;                         /* bool: swap Cross and Circle inside the games */
+    ZcfgOption *launcher_swap_confirm = nullptr;                /* bool: swap Confirm and Cancel in the launcher and settings */
+    ZcfgOption *background_gamepad = nullptr;                   /* bool: allow gamepad input while the window is unfocused */
     ZcfgOption *active = nullptr;                               /* the scheme for all games */
     std::vector<InputGame> games;                               /* the game modules */
     std::vector<ZcfgOption *> game_scheme;                      /* by game: its scheme, "" for the one for all games */
@@ -221,6 +224,13 @@ std::string input_pad_gamepad(InputRuntime *rt, int port);
 /* The button symbols the games show: INPUT_SYMBOLS_. */
 int input_set_button_symbols(InputRuntime *rt, int choice);
 int input_button_symbols(InputRuntime *rt);
+/* Swap Cross and Circle inside the games, swap Confirm and Cancel in the launcher, and allow gamepad input while unfocused. */
+int input_set_swap_confirm(InputRuntime *rt, bool swap);
+bool input_swap_confirm(InputRuntime *rt);
+int input_set_launcher_swap_confirm(InputRuntime *rt, bool swap);
+bool input_launcher_swap_confirm(InputRuntime *rt);
+int input_set_background_gamepad(InputRuntime *rt, bool allow);
+bool input_background_gamepad(InputRuntime *rt);
 
 /* ---- The program's controls ---- */
 
@@ -229,6 +239,8 @@ std::vector<ZiBinding> input_program_sources(InputRuntime *rt, const std::string
 int input_program_bind(InputRuntime *rt, const std::string &name, const ZiBinding &source, bool replace);
 int input_program_unbind(InputRuntime *rt, const std::string &name, int which);
 int input_program_clear(InputRuntime *rt, const std::string &name);
+/* Removes only the keyboard/mouse sources (keyboard=true) or only the gamepad sources (keyboard=false). */
+int input_program_clear_device(InputRuntime *rt, const std::string &name, bool keyboard);
 int input_program_reset(InputRuntime *rt, const std::string &name);
 int input_program_reset_all(InputRuntime *rt);
 

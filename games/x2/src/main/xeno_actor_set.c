@@ -1,17 +1,10 @@
 #include "common.h"
 #include "shared.h"
+#include "main/xgl_cur_matrix.h"
 #include "main/xgl_cur_mul.h"
 #include "main/game_camera.h"
 #include "main/xenoActor.h"
 #include "main/xeno_actor_set.h"
-
-/* Same as xgl_cur_matrix.h; declared here because that header cannot be included next to the int xglCurApplyVector
- * below. */
-void x2_xglCurSetTranslate(const Vector4 *vector);
-/* Not xgl_cur_matrix.h (void): the original returns the callee result here, but an int declaration in the shared
-   header changes XenoActorUpdateTree in xenoActor.c (4 rows, v0 live across the call) and conflicts with the
-   void definition in xgl_cur_matrix.c, so the int form stays local. */
-int x2_xglCurApplyVector(Vector4 *, const Vector4 *);
 
 #define XENO_CHANNEL_BIT80 0x80 /* channel flag bit set here; its role is not recovered */
 #define CFE_DIR_COUNT 9         /* directions 0..8 index cfeDirOffsetTable */
@@ -51,7 +44,8 @@ int x2_XenoActorGetHrcPoint(struct XenoActor *actor, Vector4 *out) {
     out->y = transform->point[1];
     out->z = transform->point[2];
     out->w = 1.0f;
-    return x2_xglCurApplyVector(out, out);
+    x2_xglCurApplyVector(out, out);
+    return 1;
 }
 
 /* Sets XENO_CHANNEL_BIT80 of the channel block flag word. */

@@ -64,6 +64,7 @@ Then follow the subject at hand. Someone who wants to change the code reads [Bui
 | [From a disc to a running game](guide/getting-started.md) | The supported disc, the user folder, converting with the launcher or `zconv`, the first start, saves of the console's memory card |
 | [Building](guide/building.md) | Requirements, presets, the dependencies fetched at configure time, the movie decoding library, platform notes, the release archive |
 | [Running the program](guide/running.md) | The options by purpose, the launcher, the settings and the settings file, the user folder, display, input and remapping, function keys |
+| [Updates](guide/updates.md) | The opt-in check for a new release: turning it on, Check for updates now, the question, the one request it sends, behaviour without a network or libcurl |
 | [Reporting a problem](guide/reporting-problems.md) | The log files, the problems the program detects, the hang watchdog, the problem report folder, what to send |
 | [Debug tools](guide/debug-tools.md) | A tour of the debug panels: panels, actions, the free camera, picking, world drawing, render views, performance, tester tools |
 | [Automated runs](guide/automated-runs.md) | Step mode, input recordings and replays, the state hash, captures, the run report |

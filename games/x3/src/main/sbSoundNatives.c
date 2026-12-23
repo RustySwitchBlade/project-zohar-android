@@ -42,7 +42,9 @@ int x3_sbNativeSe(SbThread *vm, int *status) {
     }
     if (track != 0) {
         soundRecord = x3_soundCueCommand(SOUND_CUE_TRACK, soundHandle);
-        soundRecord->u.zone.soundNumber = soundNumber;
+        if (soundRecord != 0) {
+            soundRecord->u.zone.soundNumber = soundNumber;
+        }
     }
     return soundHandle;
 }
@@ -74,14 +76,16 @@ int x3_sbNativeSeFade(SbThread *vm, int *status) {
     delayArg = x3_vmArgGetOrDefault(vm, 4, 0);
     stopWhenDone = x3_vmArgGetOrDefault(vm, 5, 0);
     soundRecord = x3_soundCueCommand(SOUND_CUE_VOLUME_FADE, soundNumber);
-    startVolume = x3_soundHandleChannelState(soundNumber).bytes.volume;
-    negatedDelayArg = -delayArg;
-    durationTicks = durationArg + 1;
-    soundRecord->u.fade.durationTicks = durationTicks;
-    soundRecord->u.fade.endVolume = endVolume;
-    soundRecord->u.fade.stopWhenDone = stopWhenDone;
-    soundRecord->u.fade.fadeTick = negatedDelayArg;
-    soundRecord->u.fade.startVolume = startVolume;
+    if (soundRecord != 0) {
+        startVolume = x3_soundHandleChannelState(soundNumber).bytes.volume;
+        negatedDelayArg = -delayArg;
+        durationTicks = durationArg + 1;
+        soundRecord->u.fade.durationTicks = durationTicks;
+        soundRecord->u.fade.endVolume = endVolume;
+        soundRecord->u.fade.stopWhenDone = stopWhenDone;
+        soundRecord->u.fade.fadeTick = negatedDelayArg;
+        soundRecord->u.fade.startVolume = startVolume;
+    }
     return soundNumber;
 }
 
@@ -101,12 +105,14 @@ int x3_sbNativeSePan(SbThread *vm, int *status) {
     durationArg = x3_vmArgGet(vm, 3);
     delayArg = x3_vmArgGetOrDefault(vm, 4, 0);
     soundRecord = x3_soundCueCommand(SOUND_CUE_PAN_FADE, soundNumber);
-    startVolume = x3_soundHandleChannelState(soundNumber).bytes.pan;
-    negatedDelayArg = -delayArg;
-    soundRecord->u.fade.durationTicks = durationArg + 1;
-    soundRecord->u.fade.endVolume = endVolume;
-    soundRecord->u.fade.fadeTick = negatedDelayArg;
-    soundRecord->u.fade.startVolume = startVolume;
+    if (soundRecord != 0) {
+        startVolume = x3_soundHandleChannelState(soundNumber).bytes.pan;
+        negatedDelayArg = -delayArg;
+        soundRecord->u.fade.durationTicks = durationArg + 1;
+        soundRecord->u.fade.endVolume = endVolume;
+        soundRecord->u.fade.fadeTick = negatedDelayArg;
+        soundRecord->u.fade.startVolume = startVolume;
+    }
     return soundNumber;
 }
 
@@ -126,6 +132,9 @@ int x3_soundPointSourceCreate(SbThread *vm, int *status) {
         resultId = 0;
     }
     originRecord = x3_soundCueCommand(SOUND_CUE_POINT_SOURCE, resultId);
+    if (originRecord == 0) {
+        return resultId;
+    }
     originRecord->soundNumber = soundNumber;
     originRecord->u.positional.pos.x = x3_vmArgFloatGet(vm, 2);
     originRecord->u.positional.pos.y = x3_vmArgFloatGet(vm, 3);
@@ -177,6 +186,9 @@ int x3_soundLineSourceCreate(SbThread *vm, int *status) {
         resultId = 0;
     }
     directionRecord = x3_soundCueCommand(SOUND_CUE_LINE_SOURCE, resultId);
+    if (directionRecord == 0) {
+        return resultId;
+    }
     directionRecord->soundNumber = soundNumber;
     originX = x3_vmArgFloatGet(vm, 2);
     originY = x3_vmArgFloatGet(vm, 3);
@@ -237,6 +249,9 @@ int x3_soundAreaAmbientCreate(SbThread *vm, int *status) {
     }
     zoneFlags = x3_vmArgGetOrDefault(vm, 5, 3);
     soundParamRecord = x3_soundCueCommand(SOUND_CUE_AREA_AMBIENT, 0);
+    if (soundParamRecord == 0) {
+        return 0;
+    }
     soundParamRecord->u.zone.soundNumber = soundNumber;
     soundParamRecord->u.zone.areaId = areaId;
     soundParamRecord->u.zone.voiceLevel = voiceLevel;
@@ -264,6 +279,9 @@ int x3_soundSlotLoadTrack(SbThread *vm, int *status) {
     trackKey = x3_vmArgGet(vm, 1);
     trackName = x3_vmStringGet(vm, trackKey);
     soundSlot = x3_vmArgGetOrDefault(vm, 2, 1);
+    if (soundSlot < 0 || soundSlot >= 4) {
+        return 0;
+    }
     trackPath = &x3_gSoundSlotTrackPaths[soundSlot];
     /* B32: the original writes the path with no bound. A name too long for the 64 bytes is cut. */
     snprintf(trackPath->path, sizeof(trackPath->path), "mev/%s", trackName);
@@ -284,11 +302,17 @@ int x3_soundSlotPlayTrack(SbThread *vm, int *status) {
 
     soundSlot = x3_vmArgGetOrDefault(vm, 1, 1);
     loopMode = x3_vmArgGetOrDefault(vm, 2, 0);
+    if (soundSlot < 0 || soundSlot >= 4) {
+        return 1;
+    }
     x3_soundSlotSetPause(soundSlot, 0);
     switch (loopMode) {
     case 2:
         soundSlotRecord = x3_soundCueCommand(SOUND_CUE_SOUND_SLOT, soundSlot);
-        soundSlotRecord->u.slotTrackPath = x3_gSoundSlotTrackPaths[soundSlot].path;
+        if (soundSlotRecord != 0) {
+            soundSlotRecord->u.slotTrackPath = x3_gSoundSlotTrackPaths[soundSlot].path;
+        }
+        /* fall through */
     case 1: x3_soundSlotClearLoopFlag(soundSlot); break;
     case 0:
     default: break;
@@ -305,8 +329,7 @@ int x3_sbNativeAdxFade(SbThread *vm, int *status) {
     soundSlot = x3_vmArgGetOrDefault(vm, 3, 1);
     volumeLevel = x3_vmArgGet(vm, 1);
     rampStep = x3_vmArgGet(vm, 2);
-    x3_soundSlotSetVolume(soundSlot, volumeLevel, rampStep);
-    return 0;
+    return x3_soundSlotSetVolume(soundSlot, volumeLevel, rampStep);
 }
 
 /* Script native panMode: sets the listener mode (arg 1: 0 follows the leader; soundCueCommand op 9). */
@@ -329,16 +352,18 @@ int x3_soundListenerPlace(SbThread *vm, int *status) {
     SoundCueRecord *soundRecord;
 
     soundRecord = x3_soundCueCommand(SOUND_CUE_LISTENER, -1);
-    id = x3_vmArgGetOrDefault(vm, 1, -3);
-    soundRecord->u.listener.targetId = id;
-    scale = x3_vmArgFloatGetOrDefault(vm, 2, 10.0f);
-    soundRecord->u.listener.pos.w = scale;
-    positionX = x3_vmArgFloatGetOrDefault(vm, 3, 0.0f);
-    soundRecord->u.listener.pos.x = positionX;
-    positionY = x3_vmArgFloatGetOrDefault(vm, 4, 0.0f);
-    soundRecord->u.listener.pos.y = positionY;
-    positionZ = x3_vmArgFloatGetOrDefault(vm, 5, 0.0f);
-    soundRecord->u.listener.pos.z = positionZ;
+    if (soundRecord != 0) {
+        id = x3_vmArgGetOrDefault(vm, 1, -3);
+        soundRecord->u.listener.targetId = id;
+        scale = x3_vmArgFloatGetOrDefault(vm, 2, 10.0f);
+        soundRecord->u.listener.pos.w = scale;
+        positionX = x3_vmArgFloatGetOrDefault(vm, 3, 0.0f);
+        soundRecord->u.listener.pos.x = positionX;
+        positionY = x3_vmArgFloatGetOrDefault(vm, 4, 0.0f);
+        soundRecord->u.listener.pos.y = positionY;
+        positionZ = x3_vmArgFloatGetOrDefault(vm, 5, 0.0f);
+        soundRecord->u.listener.pos.z = positionZ;
+    }
     x3_soundCueCommand(SOUND_CUE_OP_REFRESH_LISTENER, 0);
     return 0;
 }

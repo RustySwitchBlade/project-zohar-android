@@ -12,8 +12,34 @@
 #include <stdlib.h>
 #include <string.h>
 
-int x2_symbols_xbox(void) {
+#define SYMBOL_MODES 3
+
+static const char *const mode_suffix[SYMBOL_MODES] = {"#xbox", "#swap", "#xbox-swap"};
+
+static int symbols_xbox_set(void) {
     return zi_button_symbols() == ZI_SYMBOLS_XBOX;
+}
+
+static int symbols_swap(void) {
+    return zi_swap_confirm() ? 1 : 0;
+}
+
+static int symbols_original_swap_only(void) {
+    return !symbols_xbox_set() && symbols_swap();
+}
+
+int x2_symbols_xbox(void) {
+    return (symbols_xbox_set() ? 1 : 0) | (symbols_swap() ? 2 : 0);
+}
+
+static int swap_face(int button) {
+    if (!symbols_swap())
+        return button;
+    if (button == X2_SYMBOL_CIRCLE)
+        return X2_SYMBOL_CROSS;
+    if (button == X2_SYMBOL_CROSS)
+        return X2_SYMBOL_CIRCLE;
+    return button;
 }
 
 /* ---- Letters ----
@@ -259,14 +285,26 @@ static const Sheet sheets[] = {
 };
 
 static const Sheet *sheet_find(const char *path, unsigned int base_block, unsigned int buffer_width,
-                               unsigned int pixel_format) {
+                               unsigned int pixel_format, int *path_matched) {
     int i;
+    int matched = 0;
+    if (path_matched)
+        *path_matched = 0;
     if (!path)
         return 0;
-    for (i = 0; i < COUNT(sheets); i++)
-        if (sheets[i].base_block == base_block && sheets[i].buffer_width == buffer_width &&
-            sheets[i].pixel_format == pixel_format && strcmp(sheets[i].path, path) == 0)
-            return &sheets[i];
+    for (i = 0; i < COUNT(sheets); i++) {
+        if (strcmp(sheets[i].path, path) == 0) {
+            matched = 1;
+            if (sheets[i].base_block == base_block && sheets[i].buffer_width == buffer_width &&
+                sheets[i].pixel_format == pixel_format) {
+                if (path_matched)
+                    *path_matched = 1;
+                return &sheets[i];
+            }
+        }
+    }
+    if (path_matched)
+        *path_matched = matched;
     return 0;
 }
 
@@ -695,7 +733,8 @@ static void ramp_yellow(const Ramp *red, const Ramp *green, int rows, Ramp *yell
 static int paint_cell(Image *image, const Image *original, const Sheet *sheet, const Cell *cell,
                       unsigned int palette_block, X2SymbolsSource source_pixels, void *source_context) {
     Found *found = malloc(sizeof(*found));
-    char name = cell->style == STYLE_PLATE ? cell->mark : face_letter(cell->mark);
+    const int effective = cell->style == STYLE_PLATE ? cell->mark : swap_face(cell->mark);
+    char name = cell->style == STYLE_PLATE ? cell->mark : face_letter(effective);
     const Letter *letter = letter_find(name, cell->weight);
     int rows, row, column, x0, y0;
     Ramp ramp;
@@ -715,7 +754,7 @@ static int paint_cell(Image *image, const Image *original, const Sheet *sheet, c
     } else {
         const Family *family = &sheet->families[(int)cell->family];
         Ramp red, green;
-        switch (cell->mark) {
+        switch (effective) {
         case X2_SYMBOL_CIRCLE:
             source_ramp(original, cell, &family->circle, palette_block, source_pixels, source_context, rows, &ramp);
             break;
@@ -784,10 +823,103 @@ static int paint_cell(Image *image, const Image *original, const Sheet *sheet, c
     return 1;
 }
 
+/* Swaps a Circle or Cross cell with its peer in Original PS2 mode, preserving original artwork.
+ * When both cells have matching dimensions, copies the peer cell's pixels directly (fetching the
+ * peer's palette if different); when dimensions differ (as on ctrl_pic.xtx), composites the peer's
+ * extracted symbol centered on this cell's disc. */
+static int paint_swap_original_cell(Image *image, const Image *original, const Sheet *sheet, const Cell *cell,
+                                    unsigned int palette_block, X2SymbolsSource source_pixels, void *source_context) {
+    const Cell *peer = 0;
+    const int wanted = cell->mark == X2_SYMBOL_CIRCLE ? X2_SYMBOL_CROSS : X2_SYMBOL_CIRCLE;
+    Image other = {0, 0, 0};
+    const Image *from = original;
+    int i, row, column;
+
+    if (cell->style == STYLE_PLATE || (cell->mark != X2_SYMBOL_CIRCLE && cell->mark != X2_SYMBOL_CROSS))
+        return 0;
+    for (i = 0; i < sheet->count; i++) {
+        if (sheet->cells[i].style == cell->style && sheet->cells[i].family == cell->family &&
+            sheet->cells[i].mark == wanted) {
+            peer = &sheet->cells[i];
+            break;
+        }
+    }
+    if (!peer)
+        return 0;
+    if (peer->palette != SAME && palette_block != SAME && peer->palette != palette_block) {
+        if (!source_pixels ||
+            !(other.rgba = source_pixels(source_context, peer->palette, &other.width, &other.height)))
+            return 0;
+        from = &other;
+    }
+    if (cell->w == peer->w && cell->h == peer->h) {
+        for (row = 0; row < cell->h; row++)
+            for (column = 0; column < cell->w; column++)
+                put(image, cell->x + column, cell->y + row, pixel(from, peer->x + column, peer->y + row));
+        free(other.rgba);
+        return 1;
+    }
+    {
+        Found *dst_found = malloc(sizeof(*dst_found));
+        Found *src_found = malloc(sizeof(*src_found));
+        int dleft, dright, dtop, dbottom, dx, dy;
+
+        if (!dst_found || !src_found) {
+            free(dst_found);
+            free(src_found);
+            free(other.rgba);
+            return 0;
+        }
+        find_symbol(original, cell, dst_found);
+        find_symbol(from, peer, src_found);
+        if (dst_found->count == 0 || src_found->count == 0) {
+            free(dst_found);
+            free(src_found);
+            free(other.rgba);
+            return 0;
+        }
+        dleft = dst_found->w;
+        dright = -1;
+        dtop = dst_found->h;
+        dbottom = -1;
+        for (row = 0; row < dst_found->h; row++)
+            for (column = 0; column < dst_found->w; column++) {
+                if (dst_found->mark[row][column])
+                    put(image, cell->x + column, cell->y + row, dst_found->background[row][column]);
+                if (dst_found->background[row][column].a != 0) {
+                    if (column < dleft)
+                        dleft = column;
+                    if (column > dright)
+                        dright = column;
+                    if (row < dtop)
+                        dtop = row;
+                    if (row > dbottom)
+                        dbottom = row;
+                }
+            }
+        dx = (dleft + dright - src_found->left - src_found->right) / 2;
+        dy = (dtop + dbottom - src_found->top - src_found->bottom) / 2;
+        for (row = 0; row < src_found->h; row++)
+            for (column = 0; column < src_found->w; column++) {
+                if (src_found->mark[row][column] == 1) {
+                    const int dr = row + dy, dc = column + dx;
+                    if (dr >= 0 && dc >= 0 && dr < dst_found->h && dc < dst_found->w &&
+                        dst_found->background[dr][dc].a != 0)
+                        put(image, cell->x + dc, cell->y + dr, pixel(from, peer->x + column, peer->y + row));
+                }
+            }
+        free(dst_found);
+        free(src_found);
+        free(other.rgba);
+        return 1;
+    }
+}
+
 int x2_symbols_paint(const char *path, unsigned int base_block, unsigned int buffer_width, unsigned int pixel_format,
                      unsigned int palette_block, unsigned char *rgba, int width, int height,
                      X2SymbolsSource source_pixels, void *source_context) {
-    const Sheet *sheet = sheet_find(path, base_block, buffer_width, pixel_format);
+    const Sheet *sheet = sheet_find(path, base_block, buffer_width, pixel_format, 0);
+    const int swap_only = symbols_original_swap_only();
     size_t bytes = (size_t)width * (size_t)height * 4;
     Image image, original;
     int i, painted = 0;
@@ -803,9 +935,12 @@ int x2_symbols_paint(const char *path, unsigned int base_block, unsigned int buf
     memcpy(original.rgba, rgba, bytes);
     for (i = 0; i < sheet->count; i++)
         if (palette_block == SAME || cell_drawn_with(&sheet->cells[i], palette_block))
-            painted += paint_cell(&image, &original, sheet, &sheet->cells[i], palette_block, source_pixels,
-                                  source_context);
-    if (!x2_release_is_japanese()) {
+            painted += swap_only
+                           ? paint_swap_original_cell(&image, &original, sheet, &sheet->cells[i], palette_block,
+                                                      source_pixels, source_context)
+                           : paint_cell(&image, &original, sheet, &sheet->cells[i], palette_block, source_pixels,
+                                        source_context);
+    if (!swap_only && !x2_release_is_japanese()) {
         for (i = 0; i < sheet->patch_count; i++) {
             const Patch *patch = &sheet->patches[i];
             Color clear = {0, 0, 0, 0};
@@ -846,6 +981,18 @@ void x2_symbols_paint_font(unsigned char *coverage, int width, int height, const
         if (cells[button][0] < 0 || cells[button][1] < 0 || cells[button][0] + cell_width > width ||
             cells[button][1] + cell_height > height)
             return;
+    if (symbols_original_swap_only()) {
+        unsigned char *circle = coverage + (size_t)cy * width + cx;
+        unsigned char *cross = coverage + (size_t)cells[X2_SYMBOL_CROSS][1] * width + cells[X2_SYMBOL_CROSS][0];
+
+        for (row = 0; row < cell_height; row++) {
+            unsigned char tmp[CELL_MAX];
+            memcpy(tmp, circle + (size_t)row * width, (size_t)cell_width);
+            memcpy(circle + (size_t)row * width, cross + (size_t)row * width, (size_t)cell_width);
+            memcpy(cross + (size_t)row * width, tmp, (size_t)cell_width);
+        }
+        return;
+    }
     for (row = 0; row < cell_height; row++)
         for (column = 0; column < cell_width; column++) {
             unsigned char level = coverage[(size_t)(cy + row) * width + cx + column];
@@ -868,7 +1015,7 @@ void x2_symbols_paint_font(unsigned char *coverage, int width, int height, const
         const int use_even = (ring_width % 2) == 0 && ring_width >= 10;
 
         for (button = 0; button < 4; button++) {
-            const char name = face_letter(button);
+            const char name = face_letter(swap_face(button));
             const Letter *letter = use_even ? even_letter_find(name) : letter_find(name, 0);
             int rows, x0, y0;
             unsigned char *cell = coverage + (size_t)cells[button][1] * width + cells[button][0];
@@ -923,6 +1070,28 @@ int x2_symbols_font_glyph(int sheet, int u, int v) {
 
 void x2_symbols_font_color(int button, unsigned char rgb[3]) {
     /* The colors the texts give the symbols: the circle red, the cross blue, the triangle green. */
+    if (symbols_original_swap_only()) {
+        if (button == X2_SYMBOL_CIRCLE && rgb[0] == 0x80 && rgb[1] == 0x20 && rgb[2] == 0x20) {
+            rgb[0] = 0x20;
+            rgb[2] = 0x80;
+        } else if (button == X2_SYMBOL_CROSS && rgb[0] == 0x20 && rgb[1] == 0x20 && rgb[2] == 0x80) {
+            rgb[0] = 0x80;
+            rgb[2] = 0x20;
+        }
+        return;
+    }
+    if (symbols_swap()) {
+        if (button == X2_SYMBOL_CIRCLE && rgb[0] == 0x80 && rgb[1] == 0x20 && rgb[2] == 0x20) {
+            rgb[0] = 0x20;
+            rgb[1] = 0x80;
+        } else if (button == X2_SYMBOL_CROSS && rgb[0] == 0x20 && rgb[1] == 0x20 && rgb[2] == 0x80) {
+            rgb[0] = 0x80;
+            rgb[2] = 0x20;
+        } else if (button == X2_SYMBOL_TRIANGLE && rgb[0] == 0x20 && rgb[1] == 0x80 && rgb[2] == 0x20) {
+            rgb[0] = 0x80;
+        }
+        return;
+    }
     if (button == X2_SYMBOL_CROSS && rgb[0] == 0x20 && rgb[1] == 0x20 && rgb[2] == 0x80) {
         rgb[1] = 0x80;
         rgb[2] = 0x20;
@@ -940,7 +1109,7 @@ int x2_symbols_font_names_button(const unsigned char rgb[3]) {
 static struct {
     const unsigned char *coverage[FONT_SHEETS]; /* the sheet the image was made from */
     ZrContext *context;
-    ZrImage *image[FONT_SHEETS];
+    ZrImage *image[SYMBOL_MODES][FONT_SHEETS];
 } fontCopy;
 
 static ZrContext *render_context(void) {
@@ -949,13 +1118,15 @@ static ZrContext *render_context(void) {
 }
 
 static void font_forget(void) {
-    int i;
-    for (i = 0; i < FONT_SHEETS; i++) {
-        if (fontCopy.image[i] && fontCopy.context == render_context())
-            zr_image_destroy(fontCopy.image[i]);
-        fontCopy.image[i] = 0;
+    int s, i;
+    for (s = 0; s < SYMBOL_MODES; s++)
+        for (i = 0; i < FONT_SHEETS; i++) {
+            if (fontCopy.image[s][i] && fontCopy.context == render_context())
+                zr_image_destroy(fontCopy.image[s][i]);
+            fontCopy.image[s][i] = 0;
+        }
+    for (i = 0; i < FONT_SHEETS; i++)
         fontCopy.coverage[i] = 0;
-    }
     fontCopy.context = 0;
 }
 
@@ -996,7 +1167,10 @@ static void font_cell_shift(unsigned char *coverage, int width, int height, int 
 ZrImage *x2_symbols_font_image(int sheet) {
     ZrContext *context = render_context();
     const unsigned char *coverage = x2_font_twin_coverage(sheet);
-    int width, height, cells[4][2], button;
+    const int mode = x2_symbols_xbox();
+    const int slot = mode > 0 ? mode - 1 : 0;
+    const int swap_only = symbols_original_swap_only();
+    int width, height, cells[4][2], button, s;
     unsigned char *copy, *rgba;
     size_t count, i;
 
@@ -1004,8 +1178,16 @@ ZrImage *x2_symbols_font_image(int sheet) {
         return 0;
     if (fontCopy.context != context)
         font_forget();
-    if (fontCopy.image[sheet] && fontCopy.coverage[sheet] == coverage)
-        return fontCopy.image[sheet];
+    if (fontCopy.coverage[sheet] != coverage) {
+        for (s = 0; s < SYMBOL_MODES; s++) {
+            if (fontCopy.image[s][sheet] && fontCopy.context == context)
+                zr_image_destroy(fontCopy.image[s][sheet]);
+            fontCopy.image[s][sheet] = 0;
+        }
+        fontCopy.coverage[sheet] = coverage;
+    }
+    if (fontCopy.image[slot][sheet])
+        return fontCopy.image[slot][sheet];
     x2_font_twin_sheets(&width, &height);
     count = (size_t)width * (size_t)height;
     copy = malloc(count);
@@ -1017,9 +1199,9 @@ ZrImage *x2_symbols_font_image(int sheet) {
     }
     memcpy(copy, coverage, count);
     for (button = 0; button < 4; button++) {
-        int s;
-        font_cell(button, &s, &cells[button][0], &cells[button][1]);
-        if (s != sheet)
+        int glyph_sheet;
+        font_cell(button, &glyph_sheet, &cells[button][0], &cells[button][1]);
+        if (glyph_sheet != sheet)
             cells[button][0] = -1;
     }
     if (cells[0][0] >= 0 && cells[1][0] >= 0 && cells[2][0] >= 0 && cells[3][0] >= 0) {
@@ -1031,9 +1213,20 @@ ZrImage *x2_symbols_font_image(int sheet) {
                               FONT_CELL_HEIGHT, &prop_left[button], &prop_right[button]);
         }
         x2_symbols_paint_font(copy, width, height, (const int(*)[2])cells, FONT_CELL_WIDTH - 1, FONT_CELL_HEIGHT);
-        /* In the proportional copy, the ring stands where the circle does; a symbol that sits
-         * further left or right in its cell has its ring moved under its own middle. */
-        if (prop_right[X2_SYMBOL_CIRCLE] >= 0) {
+        if (swap_only) {
+            /* Keep swapped Circle and Cross centered within each cell's original proportional span. */
+            if (prop_right[X2_SYMBOL_CIRCLE] >= 0 && prop_right[X2_SYMBOL_CROSS] >= 0) {
+                const int shift = (prop_left[X2_SYMBOL_CIRCLE] + prop_right[X2_SYMBOL_CIRCLE] -
+                                   prop_left[X2_SYMBOL_CROSS] - prop_right[X2_SYMBOL_CROSS]) /
+                                  2;
+                font_cell_shift(copy, width, height, cells[X2_SYMBOL_CIRCLE][0], cells[X2_SYMBOL_CIRCLE][1],
+                                FONT_CELL_WIDTH - 1, FONT_CELL_HEIGHT, shift);
+                font_cell_shift(copy, width, height, cells[X2_SYMBOL_CROSS][0], cells[X2_SYMBOL_CROSS][1],
+                                FONT_CELL_WIDTH - 1, FONT_CELL_HEIGHT, -shift);
+            }
+        } else if (prop_right[X2_SYMBOL_CIRCLE] >= 0) {
+            /* In the proportional copy, the ring stands where the circle does; a symbol that sits
+             * further left or right in its cell has its ring moved under its own middle. */
             for (button = 0; button < 4; button++) {
                 const int shift = prop_right[button] < 0
                                       ? 0
@@ -1050,28 +1243,28 @@ ZrImage *x2_symbols_font_image(int sheet) {
         rgba[i * 4 + 0] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = copy[i];
         rgba[i * 4 + 3] = copy[i] ? X2_FONT_OPAQUE_ALPHA : 0;
     }
-    if (fontCopy.image[sheet] && fontCopy.context == context)
-        zr_image_destroy(fontCopy.image[sheet]);
-    fontCopy.image[sheet] = zr_image_create(context, width, height);
+    fontCopy.image[slot][sheet] = zr_image_create(context, width, height);
     fontCopy.context = context;
-    fontCopy.coverage[sheet] = coverage;
-    if (fontCopy.image[sheet]) {
+    if (fontCopy.image[slot][sheet]) {
         char path[96];
         ZrTwinImage twin;
-        snprintf(path, sizeof(path), "%s#xbox", x2_font_twin_path() ? x2_font_twin_path() : "");
+        snprintf(path, sizeof(path), "%s%s", x2_font_twin_path() ? x2_font_twin_path() : "", mode_suffix[slot]);
         twin.path = path;
         twin.index = sheet;
         twin.window = "font sheet";
-        zr_image_update_twin(fontCopy.image[sheet], rgba, &twin);
+        zr_image_update_twin(fontCopy.image[slot][sheet], rgba, &twin);
     }
     free(copy);
     free(rgba);
-    return fontCopy.image[sheet];
+    return fontCopy.image[slot][sheet];
 }
 
 /* ---- The pictures of the texture sets ---- */
 
 #define NOTED_MAX 48
+#define IMAGE_CACHE_SLOTS 256
+#define IMAGE_CACHE_MASK (IMAGE_CACHE_SLOTS - 1)
+#define IMAGE_CACHE_MAX_LOAD 192
 
 typedef struct Noted {
     const ZrImage *image; /* the original picture */
@@ -1080,33 +1273,109 @@ typedef struct Noted {
     int match_palette;
     unsigned int palette_block;
     ZrContext *context;
-    ZrImage *copy; /* made at the first sprite that needs it */
-    int failed;
+    ZrImage *copy[SYMBOL_MODES]; /* made at the first sprite that needs each mode */
+    int failed[SYMBOL_MODES];
 } Noted;
+
+typedef struct ImageCacheSlot {
+    const ZrImage *image; /* null: empty */
+    int noted_index;      /* >= 0: index into noted[]; -1: known non-symbol image */
+} ImageCacheSlot;
 
 static Noted noted[NOTED_MAX];
 static int notedCount;
+static ImageCacheSlot imageCache[IMAGE_CACHE_SLOTS];
+static int imageCacheCount;
+static const ZgsTextureSet *lastNonSymbolSet;
+
+static size_t image_hash(const ZrImage *image) {
+    uint64_t x = (uint64_t)(uintptr_t)image;
+    x >>= 4;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (size_t)x & IMAGE_CACHE_MASK;
+}
+
+static void image_cache_insert_raw(const ZrImage *image, int noted_index) {
+    size_t pos = image_hash(image);
+    for (;;) {
+        if (!imageCache[pos].image) {
+            imageCache[pos].image = image;
+            imageCache[pos].noted_index = noted_index;
+            imageCacheCount++;
+            return;
+        }
+        if (imageCache[pos].image == image) {
+            imageCache[pos].noted_index = noted_index;
+            return;
+        }
+        pos = (pos + 1) & IMAGE_CACHE_MASK;
+    }
+}
+
+static void image_cache_rebuild(void) {
+    int i;
+    memset(imageCache, 0, sizeof(imageCache));
+    imageCacheCount = 0;
+    lastNonSymbolSet = 0;
+    for (i = 0; i < notedCount; i++)
+        image_cache_insert_raw(noted[i].image, i);
+}
+
+static void image_cache_insert(const ZrImage *image, int noted_index) {
+    if (imageCacheCount >= IMAGE_CACHE_MAX_LOAD)
+        image_cache_rebuild();
+    image_cache_insert_raw(image, noted_index);
+}
+
+static ZrContext *picturesContext;
+
+static const ImageCacheSlot *image_cache_find(const ZrImage *image) {
+    size_t pos = image_hash(image);
+    for (;;) {
+        if (!imageCache[pos].image)
+            return 0;
+        if (imageCache[pos].image == image)
+            return &imageCache[pos];
+        pos = (pos + 1) & IMAGE_CACHE_MASK;
+    }
+}
 
 void x2_symbols_note(const ZrImage *image, ZgsTextureSet *set, unsigned int base_block, unsigned int buffer_width,
                      unsigned int pixel_format, int match_palette, unsigned int palette_block) {
     const Sheet *sheet;
+    int path_matched = 0;
     int i;
 
-    if (!image || !set || !x2_symbols_xbox())
+    if (!image || !set)
         return;
-    for (i = 0; i < notedCount; i++)
-        if (noted[i].image == image)
-            return;
-    sheet = sheet_find(zgs_texture_set_path(set), base_block, buffer_width, pixel_format);
-    if (!sheet || notedCount == NOTED_MAX)
+    if (render_context() != picturesContext)
+        x2_symbols_forget_pictures();
+    if (image_cache_find(image))
+        return;
+    if (set == lastNonSymbolSet) {
+        image_cache_insert(image, -1);
+        return;
+    }
+    sheet = sheet_find(zgs_texture_set_path(set), base_block, buffer_width, pixel_format, &path_matched);
+    if (!sheet) {
+        if (!path_matched)
+            lastNonSymbolSet = set;
+        image_cache_insert(image, -1);
+        return;
+    }
+    if (notedCount == NOTED_MAX)
         return;
     if (!match_palette)
         palette_block = SAME;
     for (i = 0; i < sheet->count; i++)
         if (palette_block == SAME || cell_drawn_with(&sheet->cells[i], palette_block))
             break;
-    if (i == sheet->count && (sheet->patch_count == 0 || x2_release_is_japanese()))
+    if (i == sheet->count && (sheet->patch_count == 0 || x2_release_is_japanese())) {
+        image_cache_insert(image, -1);
         return;
+    }
     memset(&noted[notedCount], 0, sizeof(noted[0]));
     noted[notedCount].image = image;
     noted[notedCount].set = set;
@@ -1114,15 +1383,50 @@ void x2_symbols_note(const ZrImage *image, ZgsTextureSet *set, unsigned int base
     noted[notedCount].match_palette = match_palette;
     noted[notedCount].palette_block = palette_block;
     noted[notedCount].context = render_context();
+    image_cache_insert(image, notedCount);
     notedCount++;
 }
 
-void x2_symbols_forget(void) {
-    int i;
+void x2_symbols_forget_set(const ZgsTextureSet *set) {
+    ZrContext *current = render_context();
+    int i, s, out = 0;
+
+    if (!set)
+        return;
+    for (i = 0; i < notedCount; i++) {
+        if (noted[i].set == set) {
+            for (s = 0; s < SYMBOL_MODES; s++)
+                if (noted[i].copy[s] && noted[i].context == current)
+                    zr_image_destroy(noted[i].copy[s]);
+        } else {
+            if (out != i)
+                noted[out] = noted[i];
+            out++;
+        }
+    }
+    notedCount = out;
+    /* Rebuild the pointer cache so freed ZrImage addresses from set can never hit stale negatives. */
+    image_cache_rebuild();
+}
+
+void x2_symbols_forget_pictures(void) {
+    ZrContext *current = render_context();
+    int i, s;
     for (i = 0; i < notedCount; i++)
-        if (noted[i].copy && noted[i].context == render_context())
-            zr_image_destroy(noted[i].copy);
+        for (s = 0; s < SYMBOL_MODES; s++)
+            if (noted[i].copy[s] && noted[i].context == current)
+                zr_image_destroy(noted[i].copy[s]);
     notedCount = 0;
+    picturesContext = current;
+    image_cache_rebuild();
+}
+
+void x2_symbols_forget_font(void) {
+    font_forget();
+}
+
+void x2_symbols_forget(void) {
+    x2_symbols_forget_pictures();
     font_forget();
 }
 
@@ -1133,7 +1437,7 @@ static unsigned char *other_palette(void *context, unsigned int palette_block, i
                                   palette_block, 0, width, height);
 }
 
-static ZrImage *make_copy(Noted *entry) {
+static ZrImage *make_copy(Noted *entry, int slot) {
     const Sheet *sheet = entry->sheet;
     int index = 0, width = 0, height = 0;
     unsigned char *rgba =
@@ -1146,18 +1450,18 @@ static ZrImage *make_copy(Noted *entry) {
         return 0;
     x2_symbols_paint(sheet->path, sheet->base_block, sheet->buffer_width, sheet->pixel_format, entry->palette_block,
                      rgba, width, height, other_palette, entry);
-    entry->copy = zr_image_create(entry->context, width, height);
-    if (entry->copy) {
-        snprintf(path, sizeof(path), "%s#xbox", sheet->path);
+    entry->copy[slot] = zr_image_create(entry->context, width, height);
+    if (entry->copy[slot]) {
+        snprintf(path, sizeof(path), "%s%s", sheet->path, mode_suffix[slot]);
         snprintf(window, sizeof(window), "base 0x%X width %u format 0x%02X palette 0x%X", sheet->base_block,
                  sheet->buffer_width, sheet->pixel_format, entry->palette_block);
         twin.path = path;
         twin.index = index;
         twin.window = window;
-        zr_image_update_twin(entry->copy, rgba, &twin);
+        zr_image_update_twin(entry->copy[slot], rgba, &twin);
     }
     free(rgba);
-    return entry->copy;
+    return entry->copy[slot];
 }
 
 /* The hue of a color moved to that of an Xbox button, with its saturation and value kept: the
@@ -1197,10 +1501,26 @@ static int face_hue(int button) {
 }
 
 ZrImage *x2_symbols_sprite_image(const ZrImage *image, int u0, int v0, int u1, int v1, uint32_t *rgba) {
-    int i, c;
+    const int mode = x2_symbols_xbox();
+    const ImageCacheSlot *cached;
+    Noted *entry;
+    int swap_only;
+    int slot, c;
 
-    if (!image || !x2_symbols_xbox())
+    if (!image || !mode || notedCount == 0)
         return 0;
+    if (render_context() != picturesContext) {
+        x2_symbols_forget_pictures();
+        return 0;
+    }
+    cached = image_cache_find(image);
+    if (!cached || cached->noted_index < 0)
+        return 0;
+    entry = &noted[cached->noted_index];
+    if (entry->context != render_context())
+        return 0;
+    swap_only = symbols_original_swap_only();
+    slot = mode - 1;
     if (u1 < u0) {
         int t = u0;
         u0 = u1;
@@ -1211,36 +1531,34 @@ ZrImage *x2_symbols_sprite_image(const ZrImage *image, int u0, int v0, int u1, i
         v0 = v1;
         v1 = t;
     }
-    for (i = 0; i < notedCount; i++) {
-        Noted *entry = &noted[i];
-        if (entry->image != image)
+    for (c = 0; c < entry->sheet->count; c++) {
+        const Cell *cell = &entry->sheet->cells[c];
+        /* The sprite shows the cell when the two overlap by more than the texel at the edge
+         * that a sprite's last coordinate reaches. */
+        if (swap_only &&
+            (cell->style == STYLE_PLATE || (cell->mark != X2_SYMBOL_CIRCLE && cell->mark != X2_SYMBOL_CROSS)))
             continue;
-        if (entry->context != render_context())
-            return 0;
-        for (c = 0; c < entry->sheet->count; c++) {
-            const Cell *cell = &entry->sheet->cells[c];
-            /* The sprite shows the cell when the two overlap by more than the texel at the edge
-             * that a sprite's last coordinate reaches. */
-            if ((entry->palette_block != SAME && !cell_drawn_with(cell, entry->palette_block)) || u1 <= cell->x ||
-                u0 >= cell->x + cell->w || v1 <= cell->y || v0 >= cell->y + cell->h)
+        if ((entry->palette_block != SAME && !cell_drawn_with(cell, entry->palette_block)) || u1 <= cell->x ||
+            u0 >= cell->x + cell->w || v1 <= cell->y || v0 >= cell->y + cell->h)
+            continue;
+        if (!entry->copy[slot] && !entry->failed[slot] && !make_copy(entry, slot))
+            entry->failed[slot] = 1;
+        if (entry->copy[slot] && rgba && cell->style == STYLE_CUT) {
+            const int hue = swap_only ? (cell->mark == X2_SYMBOL_CIRCLE ? 220 : 0)
+                                      : face_hue(swap_face(cell->mark));
+            *rgba = tint_to_hue(*rgba, hue);
+        }
+        return entry->copy[slot];
+    }
+    if (!swap_only && !x2_release_is_japanese()) {
+        for (c = 0; c < entry->sheet->patch_count; c++) {
+            const Patch *patch = &entry->sheet->patches[c];
+            if (u1 <= patch->x || u0 >= patch->x + patch->w || v1 <= patch->y || v0 >= patch->y + patch->h)
                 continue;
-            if (!entry->copy && !entry->failed && !make_copy(entry))
-                entry->failed = 1;
-            if (entry->copy && rgba && cell->style == STYLE_CUT)
-                *rgba = tint_to_hue(*rgba, face_hue(cell->mark));
-            return entry->copy;
+            if (!entry->copy[slot] && !entry->failed[slot] && !make_copy(entry, slot))
+                entry->failed[slot] = 1;
+            return entry->copy[slot];
         }
-        if (!x2_release_is_japanese()) {
-            for (c = 0; c < entry->sheet->patch_count; c++) {
-                const Patch *patch = &entry->sheet->patches[c];
-                if (u1 <= patch->x || u0 >= patch->x + patch->w || v1 <= patch->y || v0 >= patch->y + patch->h)
-                    continue;
-                if (!entry->copy && !entry->failed && !make_copy(entry))
-                    entry->failed = 1;
-                return entry->copy;
-            }
-        }
-        return 0;
     }
     return 0;
 }
@@ -1453,14 +1771,16 @@ size_t x2_symbols_words(const char *text, size_t length, char *out, size_t size)
     size_t shown;
     if (!text || !out || size == 0)
         return 0;
-    return words_apply((const unsigned char *)text, length, length, (unsigned char *)out, size, &shown, 0);
+    return words_apply((const unsigned char *)text, length, length, (unsigned char *)out, size, &shown,
+                       symbols_original_swap_only());
 }
 
 size_t x2_symbols_words_shown(const char *text, size_t length, size_t shown, char *out, size_t size,
                               size_t *out_shown) {
     if (!text || !out || size == 0 || !out_shown)
         return 0;
-    return words_apply((const unsigned char *)text, length, shown, (unsigned char *)out, size, out_shown, 0);
+    return words_apply((const unsigned char *)text, length, shown, (unsigned char *)out, size, out_shown,
+                       symbols_original_swap_only());
 }
 
 size_t x2_symbols_controller_words_shown(const char *text, size_t length, size_t shown, char *out, size_t size,

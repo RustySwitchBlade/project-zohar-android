@@ -25,6 +25,7 @@
 #include "main/xgl_font.h"
 #include "main/step_loop.h"
 #include "main/xgl_thread.h"
+#include "x3_cheats.h"
 #include "x3_frame.h"
 
 
@@ -1271,6 +1272,57 @@ void x3_menuTransitionBegin(s32 frames);
 
 void x3_menuTransitionEnd(void);
 
+static s32 cheatScaleClamped(s32 value, int mult, s64 limit) {
+    s64 scaled;
+
+    if (value <= 0 || mult <= 1) {
+        return value;
+    }
+    scaled = (s64)value * (s64)mult;
+    if (scaled > limit) {
+        scaled = limit;
+    }
+    return (s32)scaled;
+}
+
+void x3_battleResultScaleSpoils(void *spoilsPtr) {
+    BattleSceneState *scene = (BattleSceneState *)spoilsPtr;
+    int expMult = x3_cheat_exp_mult();
+    int spMult = x3_cheat_sp_mult();
+    int goldMult = x3_cheat_gold_mult();
+
+    if (scene == 0) {
+        return;
+    }
+    if (expMult > 1) {
+        scene->exp = cheatScaleClamped(scene->exp, expMult, 26000000);
+        scene->bonusExp = cheatScaleClamped(scene->bonusExp, expMult, 26000000);
+        if (scene->bonusExp > scene->exp) {
+            scene->bonusExp = scene->exp;
+        }
+    }
+    if (spMult > 1) {
+        scene->skillPoints = cheatScaleClamped(scene->skillPoints, spMult, 99999);
+        scene->bonusSkillPoints = cheatScaleClamped(scene->bonusSkillPoints, spMult, 99999);
+        if (scene->bonusSkillPoints > scene->skillPoints) {
+            scene->bonusSkillPoints = scene->skillPoints;
+        }
+    }
+    if (goldMult > 1) {
+        scene->money = (u32)cheatScaleClamped((s32)scene->money, goldMult, 99999999);
+        scene->bonusMoney = cheatScaleClamped(scene->bonusMoney, goldMult, 99999999);
+        if (scene->bonusMoney > (s32)scene->money) {
+            scene->bonusMoney = (s32)scene->money;
+        }
+    }
+}
+
+int x3_battleResultIsActive(void) {
+    extern BattleResultBlock *x3_gBattleResultBlock;
+
+    return x3_gBattleResultBlock != 0;
+}
+
 /* True once the result block is marked finished (battleResultRun ends its frame loop on it). */
 static inline s32 isFinished(void) {
     extern BattleResultBlock *x3_gBattleResultBlock;
@@ -1330,6 +1382,7 @@ s32 x3_battleResultRun(s32 flags) {
     sceneCmd[4] = 128;
     x3_filterGlobalFadeAwayStart(sceneCmd);
     scene = x3_gBattleResultBlock->scene;
+    x3_battleResultScaleSpoils(scene);
     x3_gBattleResultBlock->reserveExp = scene->exp * 80 / 100;
     x3_gBattleResultBlock->reserveSkillPoints = scene->skillPoints * 80 / 100;
     x3_gBattleResultBlock->reserveBonusExp = scene->bonusExp * 80 / 100;

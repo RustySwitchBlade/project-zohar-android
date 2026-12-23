@@ -119,8 +119,8 @@ int x3_sndf_centre(int channel);
 /* 0 once the channel's cue has ended: its program is over and no voice of it sounds. A channel
  * whose start is still queued plays. */
 int x3_sndf_playing(int channel);
-/* The state the game gives every sound number at setup. Stored, without an effect that is known.
- * -10 for number 0. */
+/* Enables (1) or disables (2) reverb routing on a channel (0 leaves the bank's T0/T1/T4 mix
+ * unchanged), updating active voices on that channel immediately. -10 for number 0. */
 int x3_sndf_enable(int number, int state);
 /* A command word of the 0xA0 family: 0xA0000100 stops every voice, 0xA0001100 the voices of bank
  * slot target, 0xA0000500 and 0xA0000600 pause and resume the channels that play, 0xA0000800 and
@@ -128,7 +128,7 @@ int x3_sndf_enable(int number, int state);
 void x3_sndf_command(int target, uint32_t word, int argument);
 /* The block the game sends after the master bank. Accepted, without an effect that is known. */
 void x3_sndf_upload_block(uint32_t word, int argument);
-/* Applies up to X3_SND_DRAIN_COMMANDS queued calls in order. The game calls it once per frame. */
+/* Applies every queued call in order. The game calls it once per frame. */
 void x3_sndf_drain(void);
 
 /* ---- Output of the cores ---- */
@@ -200,6 +200,11 @@ void x3_snd_stream_pause(X3SndStream *stream, int pause);
 int x3_snd_stream_status(X3SndStream *stream);
 /* Times the stream has jumped back to its loop start since it was started. */
 int x3_snd_stream_loop_count(X3SndStream *stream);
+
+/* For the achievements: the 2048-byte sectors the last file started is read up to, as the original's stream handle
+ * held them, unknown until its header is read. starts counts the files the player has started. */
+#define X3_SND_STREAM_SECTORS_UNKNOWN 0x7FFFFFFFu
+uint32_t x3_snd_stream_file_sectors(X3SndStream *stream, uint32_t *starts);
 /* Output volume as an attenuation in tenths of a decibel: 0 is full volume, -999 the quietest,
  * as the game's volume curve gives it. */
 void x3_snd_stream_set_volume(X3SndStream *stream, int attenuation);

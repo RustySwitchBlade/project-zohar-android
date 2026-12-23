@@ -197,10 +197,62 @@ static int sbNativeMethodCount;
 
 static int sbNativeOwnerCount;
 
+#define SB_NATIVE_HASH_SIZE 2048
+static int sbNativeHashIds[SB_NATIVE_HASH_SIZE];
+static int sbNativeHashBuilt;
+
+static u32 sbNativeNameHash(const char *ownerName, const char *methodName) {
+    u32 h = 2166136261u;
+    const unsigned char *p;
+
+    for (p = (const unsigned char *)ownerName; *p != 0; p++) {
+        h = (h ^ *p) * 16777619u;
+    }
+    h = (h ^ 0xFFu) * 16777619u;
+    for (p = (const unsigned char *)methodName; *p != 0; p++) {
+        h = (h ^ *p) * 16777619u;
+    }
+    return h;
+}
+
+static void sbNativeHashRebuild(void) {
+    int i;
+    int owner;
+    int method;
+    u32 mask = SB_NATIVE_HASH_SIZE - 1;
+
+    for (i = 0; i < SB_NATIVE_HASH_SIZE; i++) {
+        sbNativeHashIds[i] = -1;
+    }
+    for (owner = 0; owner < sbNativeOwnerCount; owner++) {
+        const char *oName = x3_sbNativeOwners[owner].name;
+        for (method = 0; method < x3_sbNativeOwners[owner].count; method++) {
+            const char *mName = x3_sbNativeOwners[owner].methods[method].name;
+            u32 h = sbNativeNameHash(oName, mName) & mask;
+            int id = (owner << 16) + method;
+
+            while (sbNativeHashIds[h] >= 0) {
+                int existing = sbNativeHashIds[h];
+                int eo = existing >> 16;
+                int em = existing & 0xFFFF;
+                if (strcmp(oName, x3_sbNativeOwners[eo].name) == 0 &&
+                    strcmp(mName, x3_sbNativeOwners[eo].methods[em].name) == 0) {
+                    goto skip_dup;
+                }
+                h = (h + 1) & mask;
+            }
+            sbNativeHashIds[h] = id;
+        skip_dup:;
+        }
+    }
+    sbNativeHashBuilt = 1;
+}
+
 /* Empties the native method table and the owner table (sbNativeOwnerAdd appends to both). */
 void x3_sbNativeTablesReset(void) {
     sbNativeMethodCount = 0;
     sbNativeOwnerCount = 0;
+    sbNativeHashBuilt = 0;
 }
 
 /* Address of the image's code table (the header's +0x08 offset), or 0 when the image has none. */
@@ -501,6 +553,7 @@ int x3_sbNativeOwnerAdd(const char *name, SbNativeMethod *methods) {
     }
     x3_sbNativeOwners[sbNativeOwnerCount].count = methodCount;
     sbNativeOwnerCount = sbNativeOwnerCount + 1;
+    sbNativeHashBuilt = 0;
     return 1;
 }
 
@@ -604,17 +657,26 @@ int x3_sbImageLinkImports(struct SbImageHeader *image, struct SbImageHeader *lib
 /* Native id of a method: owner index in the high half, method index in the low half; -1 when the owner or the method is
  * not registered. */
 int x3_sbFindNative(const char *ownerName, const char *methodName) {
-    int owner;
-    int method;
+    u32 mask = SB_NATIVE_HASH_SIZE - 1;
+    u32 h;
 
-    for (owner = 0; owner < sbNativeOwnerCount; owner++) {
-        if (strcmp(ownerName, x3_sbNativeOwners[owner].name) == 0) {
-            for (method = 0; method < x3_sbNativeOwners[owner].count; method++) {
-                if (strcmp(methodName, x3_sbNativeOwners[owner].methods[method].name) == 0) {
-                    return (owner << 16) + method;
-                }
-            }
+    if (sbNativeOwnerCount <= 0) {
+        return -1;
+    }
+    if (!sbNativeHashBuilt) {
+        sbNativeHashRebuild();
+    }
+    h = sbNativeNameHash(ownerName, methodName) & mask;
+    while (sbNativeHashIds[h] >= 0) {
+        int id = sbNativeHashIds[h];
+        int owner = id >> 16;
+        int method = id & 0xFFFF;
+
+        if (strcmp(ownerName, x3_sbNativeOwners[owner].name) == 0 &&
+            strcmp(methodName, x3_sbNativeOwners[owner].methods[method].name) == 0) {
+            return id;
         }
+        h = (h + 1) & mask;
     }
     return -1;
 }

@@ -121,10 +121,9 @@ const char x3_gRoboMethodNameTerminateCmd[16] = "terminateCmd";
 
 const char x3_gRoboMethodNameAddCmd[8] = "addCmd";
 
-/* The script native damageKind (an empty stub that only calls roboAttackSeqKindGet). */
+/* The script native damageKind: returns the kind of the current E.S. attack (roboAttackSeqKindGet). */
 int x3_roboScriptNativeDamageKind(SbThread *thread, int *status) {
-    x3_roboAttackSeqKindGet();
-    return 0;
+    return x3_roboAttackSeqKindGet();
 }
 
 /* Registers the robo native owner. */

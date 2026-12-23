@@ -56,12 +56,15 @@ endif()
 # the movie decoding libraries by the list the build has of them (cmake/FFmpeg.cmake) and the
 # shader compiler from cmake/Dependencies.cmake instead.
 if(WIN32)
+    install(TARGETS zohar_achievements zohar_dxc_cache RUNTIME DESTINATION . COMPONENT ${ZOHAR_PACKAGE_COMPONENT})
     install(TARGETS zohar zconv zmod RUNTIME DESTINATION . COMPONENT ${ZOHAR_PACKAGE_COMPONENT})
     if(ZOHAR_FFMPEG_DLLS)
         install(FILES ${ZOHAR_FFMPEG_DLLS} DESTINATION ${_package_lib_dir} COMPONENT ${ZOHAR_PACKAGE_COMPONENT})
     endif()
     install(FILES "${ZOHAR_DXC_DLL}" DESTINATION . COMPONENT ${ZOHAR_PACKAGE_COMPONENT})
 else()
+    # The achievements module beside the program, where the program looks for it (achievements_module.cpp).
+    install(TARGETS zohar_achievements LIBRARY DESTINATION . COMPONENT ${ZOHAR_PACKAGE_COMPONENT})
     install(TARGETS zohar zconv zmod
         RUNTIME_DEPENDENCY_SET zohar_release_libraries
         RUNTIME DESTINATION . COMPONENT ${ZOHAR_PACKAGE_COMPONENT})
@@ -100,7 +103,7 @@ if(APPLE)
     # local signature again. It names no one and needs no certificate.
     install(CODE [[
         file(GLOB _signed "${CMAKE_INSTALL_PREFIX}/zohar" "${CMAKE_INSTALL_PREFIX}/zconv" "${CMAKE_INSTALL_PREFIX}/zmod"
-             "${CMAKE_INSTALL_PREFIX}/lib/*.dylib")
+             "${CMAKE_INSTALL_PREFIX}/lib/*.dylib" "${CMAKE_INSTALL_PREFIX}/zohar-achievements.dylib")
         foreach(_file IN LISTS _signed)
             execute_process(COMMAND codesign --force --sign - "${_file}" RESULT_VARIABLE _result)
             if(NOT _result EQUAL 0)
@@ -122,7 +125,7 @@ endforeach()
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/app/lang/" DESTINATION lang COMPONENT ${ZOHAR_PACKAGE_COMPONENT}
     FILES_MATCHING PATTERN "*.toml")
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/app/ui/" DESTINATION ui COMPONENT ${ZOHAR_PACKAGE_COMPONENT}
-    FILES_MATCHING PATTERN "*.rml" PATTERN "*.rcss" PATTERN "*.ttf")
+    FILES_MATCHING PATTERN "*.rml" PATTERN "*.rcss" PATTERN "*.ttf" PATTERN "*.wav")
 
 install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" DESTINATION . RENAME LICENSE.txt COMPONENT ${ZOHAR_PACKAGE_COMPONENT})
 configure_file("${PROJECT_SOURCE_DIR}/app/package/README.txt.in" "${CMAKE_BINARY_DIR}/package-files/README.txt" @ONLY)

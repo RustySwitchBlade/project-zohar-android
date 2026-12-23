@@ -35,6 +35,9 @@ struct Inputs {
     float strength = 0.3f;
     bool dither = false;
     bool hdr = false;
+    /* Optional zero-copy target swap for full-screen RGBA16F compositing. */
+    ZrGpuTexture **target_swap = nullptr;
+    ZrGpuTexture **swap_scratch = nullptr;
 };
 
 /* Dimensions of the dynamic equirectangular ambient fallback probe (cs_reflect_env). */
@@ -54,6 +57,15 @@ void destroy(ZrGpuDevice *gpu, State *state);
 /* Frees what the passes keep (the half-size reflections and the copy of the picture) once the
  * option is off. */
 void release(ZrGpuDevice *gpu, State *state);
+/* Builds the programs that the passes need on a target of the format (ZR_GPU_FORMAT_), with or
+ * without the occlusion's 2x2 bilateral factor (Inputs.occlusion and occlusion_distance both
+ * given), and with shadowed also the copy of the last pass that reads the shadow map
+ * (Inputs.shadow given), unless they were built or tried before; it writes one line with their
+ * number and time when it built any. The passes call it themselves; a caller that knows the
+ * reflections are coming calls it ahead, so that the first picture with a reflective surface does
+ * not wait while these programs are built. A program the device could not build is not tried
+ * again. False when one the passes need cannot be built. Outside any pass. */
+bool prepare(ZrGpuDevice *gpu, State *state, int target_format, bool occlusion_bilateral, bool shadowed);
 /* Records the passes into the device's work, outside any pass. False when they could not run (a
  * program the device cannot build, or a view without a depth that is known). */
 bool reflect(ZrGpuDevice *gpu, State *state, const Inputs &in);

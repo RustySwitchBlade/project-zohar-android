@@ -93,6 +93,8 @@ void x3_skillBoardCellQuadDraw(const Vector4 *position, s32 texelU, s32 texelV, 
     ScreenVector4 grid[SKILL_CELL_ROWS + 1][SKILL_CELL_COLUMNS + 1];
     Vector4 point;
     X3DrawVertex vertices[4];
+    X3DrawVertex triangles[SKILL_CELL_ROWS * SKILL_CELL_COLUMNS * 6];
+    s32 triangleVerts = 0;
     s32 column;
     s32 row;
     u32 rgba;
@@ -169,9 +171,17 @@ void x3_skillBoardCellQuadDraw(const Vector4 *position, s32 texelU, s32 texelV, 
                 vertices[cornerIndex].v = v;
             }
             if (valid) {
-                x3_ui2d_draw(X3_DRAW_TRIANGLE_FAN, X3_UI2D_GOURAUD | X3_UI2D_TEXTURED | X3_UI2D_BLEND, vertices, 4);
+                triangles[triangleVerts++] = vertices[0];
+                triangles[triangleVerts++] = vertices[1];
+                triangles[triangleVerts++] = vertices[2];
+                triangles[triangleVerts++] = vertices[0];
+                triangles[triangleVerts++] = vertices[2];
+                triangles[triangleVerts++] = vertices[3];
             }
         }
+    }
+    if (triangleVerts > 0) {
+        x3_ui2d_draw(X3_DRAW_TRIANGLES, X3_UI2D_GOURAUD | X3_UI2D_TEXTURED | X3_UI2D_BLEND, triangles, triangleVerts);
     }
 }
 

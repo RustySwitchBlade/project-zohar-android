@@ -98,6 +98,12 @@ Some texts are no rows because the game does not show them or reads them as data
 
 A stage hint of the puzzle game (message 299 plus the number of the stage) that starts with the letter N means that the stage has no hint: the stage menu then leaves out its hint entry (`games/x3/src/ov04/menus.c`). A translated hint keeps an N at its start exactly when the original has one.
 
+### The puzzle game's sprites
+
+The puzzle game draws some of its texts with sprites of its own (`x3_recordTextShow`, `games/x3/src/ov04/hud.c`), not with the font: the messages 890 to 932 of `Message.Dat` (PRESS START BUTTON!, GAME OVER, the combo words and the rest), and in `puzzle.csv` the entries `actor_*`, `board_play_world_0_00`, `board_play_edit_stage_00`, `screen_modes_*` and the modes and cheats of `minigame_main_*`. These sprites are A to Z, 0 to 9 and `/ : . ! ? ( ) > - + *`; a glyph that a mod adds to the font does not add to them. A small ASCII letter shows as its capital. The import refuses any other character in these texts. One that reaches the game another way leaves an empty place and a warning in the log (channel `x3.puzzle`).
+
+Messages 908 to 910 (`ABCDEFGHIJKLMN`, `OPQRSTUVWXYZ()`, `0123456789.-!?`) are the rows of the keyboard on which the stage editor takes a title (`games/x3/src/ov04/menus.c`): each letter stands for the key at its place, so leave them as they are.
+
 ## The program's tables
 
 The program's own text for the game's screens lies in `games/x3/text/main.en.txt` and `ov04.en.txt`, read by `x3_text` ([text of Episode II](../x2/text.md#the-tables) describes the form, which Episode III shares). A mod changes them through `menus.csv` and `puzzle.csv`, whose rows the import writes as a table of the entries they change. An entry that the program copies into an array of a fixed size keeps that size (`movie_dolby_on_text` 3 bytes, `movie_dolby_off_text` and `g_panel_no_label` 4, `g_result_times_text` and `g_result_scores_text` 168), and an entry the program formats keeps its conversions.
@@ -109,4 +115,4 @@ The program's own text for the game's screens lies in `games/x3/text/main.en.txt
 
 ## How it is checked
 
-`tests/test_x3_text_forms.cpp` checks the readable form on texts made for it, each decoded and encoded back byte for byte, and the characters the font cannot draw. On the converted packs it exports every table, imports every row back unedited without a file or a refusal, edits a row of each kind of table, reads the edited rows back from a new export with every other row as before, writes the game's files again byte for byte when the edited rows get their text back, and refuses an id the game does not have, a character the font cannot draw and a brace not closed.
+`tests/test_x3_text_forms.cpp` checks the readable form on texts made for it, each decoded and encoded back byte for byte, and the characters the font cannot draw. On the converted packs it exports every table, imports every row back unedited without a file or a refusal, edits a row of each kind of table, reads the edited rows back from a new export with every other row as before, writes the game's files again byte for byte when the edited rows get their text back, and refuses an id the game does not have, a character the font cannot draw, a brace not closed, and a character the sprites of the puzzle game lack. `tests/test_x3_puzzle_text.c` shows texts with the game's own code: small letters, characters without a sprite and a text longer than the records left.

@@ -95,10 +95,11 @@ void x2_snd_bank_free(int slot);
  *
  * The driver understands note off (0x8n), note on (0x9n, velocity 0 is a note off), control
  * change (0xBn), program change (0xCn) and pitch bend (0xEn). The controllers are bank select (0,
- * the bank slot), modulation (1), data entry (6), channel volume (7), pan (10), expression (11),
- * reverb send (91), and the parameter numbers 98 to 101 that select what data entry sets: the
- * pitch bend range (registered parameter 0) and the effect unit's mode, depth, pan, delay and
- * feedback (non-registered parameters 2/16 and 3/16 to 3/19, as the songs send them). */
+ * the bank slot), modulation (1), portamento time (5), data entry (6), channel volume (7), pan
+ * (10), expression (11), fine tune (19), vibrato LFO speed (27), reverb send (91), and the
+ * parameter numbers 98 to 101 that select what data entry sets: pitch bend range (RPN 0/0), fine
+ * tune (RPN 0/1), and the effect units' mode, depth, pan, delay and feedback (NRPN 2/0, 3/0..3/3
+ * for Core 0 / FX 0 and 2/16, 3/16..3/19 for Core 1 / FX 1). */
 
 #define X2_SND_MIDI_STATUS(message) (((uint32_t)(message) >> 8) & 0xFF)
 #define X2_SND_MIDI_DATA1(message) (((uint32_t)(message) >> 16) & 0x7F)
@@ -115,16 +116,16 @@ void x2_snd_midi_flush(void);
  * and expression 127, pan 64, no modulation and no reverb send, the pitch bend at its centre with a
  * range of 2 semitones, no parameter selected. */
 void x2_snd_channel_reset(int unit, int channel);
-/* The priority of a unit's channel, 0 to 127 (64 at the start). When every voice plays, a new note
- * takes the voice of the lowest priority that is not above its own. */
+/* The priority of a unit's channel, 0 (highest) to 127 (lowest), starting at 0. When every voice
+ * in the target core plays, a new note always steals the lowest-priority voice (released before
+ * held, oldest among ties). */
 void x2_snd_set_channel_priority(int unit, int channel, int priority);
 
 /* ---- Units and output ---- */
 
 /* Volume of a unit, 0 to 127 (127 at the start). It scales every voice of the unit at once. */
 void x2_snd_set_unit_volume(int unit, int level);
-/* Return level of an effect unit, 0 to 127. The game uses effect unit 1, the reverb of the
- * bank. */
+/* Return level of an effect unit (0 = Core 0 / SE, 1 = Core 1 / BGM), 0 to 127. */
 void x2_snd_set_effect_volume(int effect, int level);
 /* Room type of an effect unit, 0 (off) to 9 (ZaReverbType). */
 void x2_snd_set_effect_type(int effect, int type);

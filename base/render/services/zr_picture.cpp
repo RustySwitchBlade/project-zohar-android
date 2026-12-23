@@ -304,7 +304,7 @@ bool view_projection(const ZrViewParams &view, int width, int height, int space_
         return false;
     const float to_x = static_cast<float>(width) / static_cast<float>(space_width);
     const float to_y = static_cast<float>(height) / static_cast<float>(ZR_GAME_HEIGHT);
-    out->half[0] = std::fabs(view.screen_scale[0]) / camera.guard * to_x;
+    out->half[0] = std::fabs(view.screen_scale[0]) / zr_view_guard(&camera, 0) * to_x;
     out->half[1] = std::fabs(view.screen_scale[1]) / camera.guard * to_y;
     out->centre[0] = (view.screen_offset[0] - view.draw_origin[0]) * to_x;
     out->centre[1] = (view.screen_offset[1] - view.draw_origin[1]) * to_y;
@@ -352,18 +352,7 @@ bool camera_rows(const ZrViewCamera &now, const ZrViewCamera &before, float to_w
     return valid;
 }
 
-} // namespace
-
-bool occlusion(ZrGpuDevice *gpu, State *s, const OcclusionInputs &in) {
-    if (!gpu || !s || !in.target || !in.depth || !in.base || in.width <= 0 || in.height <= 0)
-        return false;
-    const ZrViewParams &view = in.view;
-    const ZrViewCamera &camera = view.camera;
-    ZrViewDepthMapping mapping;
-    if (!(camera.flags & ZR_VIEW_CAMERA_VALID) || !(camera.guard > 0.0f) || !(camera.tan_half_fov > 0.0f) ||
-        !zr_views_depth_mapping(view.clip_matrix, view.screen_scale[2], view.screen_offset[2], &mapping) ||
-        !mapping.linear)
-        return false;
+void ensure_occlusion_programs(ZrGpuDevice *gpu, State *s, int target_fmt) {
     if (!s->occlusion_tried) {
         s->occlusion_tried = true;
         const int T = ZR_GPU_TIMED_OCCLUSION;
@@ -384,7 +373,6 @@ bool occlusion(ZrGpuDevice *gpu, State *s, const OcclusionInputs &in) {
                 make_program(gpu, "occlusion_factor", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE, {U, F}, T);
         }
     }
-    const int target_fmt = zr_gpu_texture_format(in.target);
     const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
     if (!s->occ_apply_tried[fmt_idx]) {
         s->occ_apply_tried[fmt_idx] = true;
@@ -393,6 +381,203 @@ bool occlusion(ZrGpuDevice *gpu, State *s, const OcclusionInputs &in) {
         s->occ_apply[fmt_idx] =
             make_program(gpu, "occlusion_apply", target_fmt, ZR_GPU_IMAGE_MULTIPLY, {U, U, D, U}, T);
     }
+}
+
+void ensure_glow_programs(ZrGpuDevice *gpu, State *s, int target_fmt) {
+    if (!s->glow_tried) {
+        s->glow_tried = true;
+        const int T = ZR_GPU_TIMED_GLOW;
+        const int F = ZR_GPU_IMAGE_FLOAT, U = ZR_GPU_IMAGE_UNFILTERED, S = ZR_GPU_IMAGE_STORAGE_RGBA16F;
+        s->cs_glow_down = make_compute(gpu, "cs_glow_down", {F, S}, T);
+        s->cs_glow_down_1t = make_compute(gpu, "cs_glow_down_1t", {F, S}, T);
+        s->cs_glow_spread = make_compute(gpu, "cs_glow_spread", {U, F, S}, T);
+        s->cs_glow_bloom_upsample = make_compute(gpu, "cs_glow_bloom_upsample", {F, S}, T);
+        s->cs_glow_light_combine = make_compute(gpu, "cs_glow_light_combine", {F, F, S}, T);
+        if (!s->cs_glow_down || !s->cs_glow_down_1t || !s->cs_glow_spread || !s->cs_glow_bloom_upsample ||
+            !s->cs_glow_light_combine) {
+            s->glow_down = make_program(gpu, "glow_down", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE, {F}, T);
+            s->glow_spread = make_program(gpu, "glow_spread", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE, {U, F}, T);
+            s->glow_bloom_upsample =
+                make_program(gpu, "glow_bloom_upsample", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE, {F}, T);
+            s->glow_light_combine =
+                make_program(gpu, "glow_light_combine", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE, {F, F}, T);
+        }
+    }
+    const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    const bool use_safe_screen = fmt_idx == 1;
+    if (!s->glow_apply_tried[fmt_idx]) {
+        s->glow_apply_tried[fmt_idx] = true;
+        const int T = ZR_GPU_TIMED_GLOW, F = ZR_GPU_IMAGE_FLOAT;
+        s->glow_apply[fmt_idx] = make_program(gpu, "glow_apply", target_fmt, ZR_GPU_IMAGE_ADD, {F}, T);
+        s->glow_apply_fast[fmt_idx] = make_program(gpu, "glow_apply_fast", target_fmt, ZR_GPU_IMAGE_ADD, {F}, T);
+    }
+    if (!s->glow_light_tried[fmt_idx]) {
+        s->glow_light_tried[fmt_idx] = true;
+        const int T = ZR_GPU_TIMED_GLOW, F = ZR_GPU_IMAGE_FLOAT, U = ZR_GPU_IMAGE_UNFILTERED;
+        if (use_safe_screen)
+            s->glow_light[fmt_idx] =
+                make_program(gpu, "glow_light_safe", target_fmt, ZR_GPU_IMAGE_REPLACE, {F, U, U}, T);
+        else
+            s->glow_light[fmt_idx] = make_program(gpu, "glow_light", target_fmt, ZR_GPU_IMAGE_SCREEN, {F, U}, T);
+    }
+}
+
+void ensure_smaa_textures(ZrGpuDevice *gpu, State *s) {
+    if (s->smaa_area && s->smaa_search)
+        return;
+    /* The lookup textures as RGBA: the area's two channels in red and green, the search's one
+     * in red. */
+    std::vector<uint8_t> rgba(static_cast<size_t>(AREATEX_WIDTH) * AREATEX_HEIGHT * 4, 0);
+    for (int i = 0; i < AREATEX_WIDTH * AREATEX_HEIGHT; i++) {
+        rgba[static_cast<size_t>(i) * 4] = areaTexBytes[i * 2];
+        rgba[static_cast<size_t>(i) * 4 + 1] = areaTexBytes[i * 2 + 1];
+    }
+    if (!s->smaa_area) {
+        s->smaa_area = zr_gpu_texture_try_create(gpu, AREATEX_WIDTH, AREATEX_HEIGHT, ZR_GPU_FORMAT_RGBA8,
+                                                 ZR_GPU_USAGE_SAMPLED | ZR_GPU_USAGE_COPY_DEST);
+        if (s->smaa_area)
+            zr_gpu_texture_write(gpu, s->smaa_area, 0, 0, AREATEX_WIDTH, AREATEX_HEIGHT, rgba.data());
+    }
+    if (!s->smaa_search) {
+        rgba.assign(static_cast<size_t>(SEARCHTEX_WIDTH) * SEARCHTEX_HEIGHT * 4, 0);
+        for (int i = 0; i < SEARCHTEX_WIDTH * SEARCHTEX_HEIGHT; i++)
+            rgba[static_cast<size_t>(i) * 4] = searchTexBytes[i];
+        s->smaa_search = zr_gpu_texture_try_create(gpu, SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT, ZR_GPU_FORMAT_RGBA8,
+                                                   ZR_GPU_USAGE_SAMPLED | ZR_GPU_USAGE_COPY_DEST);
+        if (s->smaa_search)
+            zr_gpu_texture_write(gpu, s->smaa_search, 0, 0, SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT, rgba.data());
+    }
+}
+
+void ensure_smaa_programs(ZrGpuDevice *gpu, State *s, int target_fmt) {
+    const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    if (!s->smaa_tried) {
+        s->smaa_tried = true;
+        const int T = ZR_GPU_TIMED_ANTIALIAS;
+        s->smaa_edges =
+            make_program(gpu, "smaa_edges", ZR_GPU_FORMAT_RG8, ZR_GPU_IMAGE_REPLACE, {ZR_GPU_IMAGE_UNFILTERED}, T);
+        s->smaa_weights = make_program(gpu, "smaa_weights", ZR_GPU_FORMAT_RGBA8, ZR_GPU_IMAGE_REPLACE,
+                                       {ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_FLOAT}, T);
+    }
+    if (!s->smaa_blend_tried[fmt_idx]) {
+        s->smaa_blend_tried[fmt_idx] = true;
+        s->smaa_blend[fmt_idx] = make_program(gpu, "smaa_blend", target_fmt, ZR_GPU_IMAGE_REPLACE,
+                                              {ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_UNFILTERED}, ZR_GPU_TIMED_ANTIALIAS);
+    }
+}
+
+void ensure_taa_programs(ZrGpuDevice *gpu, State *s, int target_fmt) {
+    const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    if (!s->taa_tried) {
+        s->taa_tried = true;
+        const int T = ZR_GPU_TIMED_ANTIALIAS;
+        s->taa_resolve =
+            make_program(gpu, "taa_resolve", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE,
+                         {ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_DEPTH}, T);
+    }
+    if (!s->taa_apply_tried[fmt_idx]) {
+        s->taa_apply_tried[fmt_idx] = true;
+        s->taa_apply[fmt_idx] = make_program(gpu, "taa_apply", target_fmt, ZR_GPU_IMAGE_REPLACE,
+                                             {ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_UNFILTERED}, ZR_GPU_TIMED_ANTIALIAS);
+    }
+}
+
+void ensure_area_program(ZrGpuDevice *gpu, State *s) {
+    if (!s->area_tried) {
+        s->area_tried = true;
+        s->area = make_program(gpu, "area_resolve", ZR_GPU_FORMAT_RGBA8, ZR_GPU_IMAGE_REPLACE, {ZR_GPU_IMAGE_SRGB},
+                               ZR_GPU_TIMED_PRESENT);
+    }
+}
+
+void ensure_copies_program(ZrGpuDevice *gpu, State *s, int target_fmt) {
+    const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    if (!s->copies_tried[fmt_idx]) {
+        s->copies_tried[fmt_idx] = true;
+        s->copies[fmt_idx] =
+            make_program(gpu, "glow_copies", target_fmt, ZR_GPU_IMAGE_ADD, {ZR_GPU_IMAGE_FLOAT}, ZR_GPU_TIMED_FLAT);
+    }
+}
+
+void ensure_tonemap_program(ZrGpuDevice *gpu, State *s, int target_fmt) {
+    const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    if (!s->tonemap_tried[fmt_idx]) {
+        s->tonemap_tried[fmt_idx] = true;
+        s->tonemap_prog[fmt_idx] = make_program(gpu, "tonemap", target_fmt, ZR_GPU_IMAGE_REPLACE,
+                                                {ZR_GPU_IMAGE_UNFILTERED}, ZR_GPU_TIMED_PRESENT);
+    }
+}
+
+void ensure_copy_format_program(ZrGpuDevice *gpu, State *s, int to_fmt) {
+    const int fmt_idx = to_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    if (!s->copy_format_tried[fmt_idx]) {
+        s->copy_format_tried[fmt_idx] = true;
+        s->copy_format_prog[fmt_idx] = make_program(gpu, "copy_format", to_fmt, ZR_GPU_IMAGE_REPLACE,
+                                                    {ZR_GPU_IMAGE_UNFILTERED}, ZR_GPU_TIMED_FLAT);
+    }
+}
+
+void ensure_downsample_program(ZrGpuDevice *gpu, State *s) {
+    if (!s->downsample_tried) {
+        s->downsample_tried = true;
+        s->downsample_rgba8 = make_program(gpu, "glow_down", ZR_GPU_FORMAT_RGBA8, ZR_GPU_IMAGE_REPLACE,
+                                           {ZR_GPU_IMAGE_FLOAT}, ZR_GPU_TIMED_FLAT);
+    }
+}
+
+} // namespace
+
+int prepare(ZrGpuDevice *gpu, State *s, const WarmOptions &opt, bool (*between)(void *user), void *user) {
+    if (!gpu || !s)
+        return 0;
+    const int start = zr_gpu_image_program_count(gpu);
+    auto step = [&](auto fn) {
+        const int before = zr_gpu_image_program_count(gpu);
+        fn();
+        if (zr_gpu_image_program_count(gpu) != before && between && !between(user))
+            return false;
+        return true;
+    };
+    if (opt.occlusion && !step([&] { ensure_occlusion_programs(gpu, s, opt.target_format); }))
+        return zr_gpu_image_program_count(gpu) - start;
+    if (opt.glow && !step([&] { ensure_glow_programs(gpu, s, opt.target_format); }))
+        return zr_gpu_image_program_count(gpu) - start;
+    if (opt.antialiasing == ZR_ANTIALIASING_SMAA && !step([&] { ensure_smaa_programs(gpu, s, opt.target_format); }))
+        return zr_gpu_image_program_count(gpu) - start;
+    if (opt.antialiasing == ZR_ANTIALIASING_TAA && !step([&] { ensure_taa_programs(gpu, s, opt.target_format); }))
+        return zr_gpu_image_program_count(gpu) - start;
+    if (opt.tone_mapping != ZR_TONE_MAPPING_CLASSIC &&
+        !step([&] { ensure_tonemap_program(gpu, s, opt.target_format); }))
+        return zr_gpu_image_program_count(gpu) - start;
+    if (opt.area && !step([&] { ensure_area_program(gpu, s); }))
+        return zr_gpu_image_program_count(gpu) - start;
+    if (opt.helpers) {
+        if (!step([&] {
+                ensure_copy_format_program(gpu, s, ZR_GPU_FORMAT_RGBA8);
+                ensure_copy_format_program(gpu, s, ZR_GPU_FORMAT_RGBA16F);
+                ensure_copies_program(gpu, s, opt.target_format);
+                if (opt.target_format != ZR_GPU_FORMAT_RGBA8)
+                    ensure_copies_program(gpu, s, ZR_GPU_FORMAT_RGBA8);
+                ensure_downsample_program(gpu, s);
+            }))
+            return zr_gpu_image_program_count(gpu) - start;
+    }
+    return zr_gpu_image_program_count(gpu) - start;
+}
+
+bool occlusion(ZrGpuDevice *gpu, State *s, const OcclusionInputs &in) {
+    if (!gpu || !s || !in.target || !in.depth || !in.base || in.width <= 0 || in.height <= 0)
+        return false;
+    const ZrViewParams &view = in.view;
+    const ZrViewCamera &camera = view.camera;
+    ZrViewDepthMapping mapping;
+    if (!(camera.flags & ZR_VIEW_CAMERA_VALID) || !(camera.guard > 0.0f) || !(camera.tan_half_fov > 0.0f) ||
+        !zr_views_depth_mapping(view.clip_matrix, view.screen_scale[2], view.screen_offset[2], &mapping) ||
+        !mapping.linear)
+        return false;
+    const int target_fmt = zr_gpu_texture_format(in.target);
+    const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    ensure_occlusion_programs(gpu, s, target_fmt);
     const bool use_compute = s->cs_occ_depth_pyramid && s->cs_occ_main && s->cs_occ_resolve && s->cs_occ_factor;
     if ((!use_compute && (!s->occ_depth || !s->occ_reduce || !s->occ_main || !s->occ_resolve || !s->occ_factor)) ||
         !s->occ_apply[fmt_idx])
@@ -577,43 +762,10 @@ float glow_dead_zone(float c) {
 bool glow(ZrGpuDevice *gpu, State *s, const GlowInputs &in) {
     if (!gpu || !s || !in.target || !in.page)
         return false;
-    if (!s->glow_tried) {
-        s->glow_tried = true;
-        const int T = ZR_GPU_TIMED_GLOW;
-        const int F = ZR_GPU_IMAGE_FLOAT, U = ZR_GPU_IMAGE_UNFILTERED, S = ZR_GPU_IMAGE_STORAGE_RGBA16F;
-        s->cs_glow_down = make_compute(gpu, "cs_glow_down", {F, S}, T);
-        s->cs_glow_down_1t = make_compute(gpu, "cs_glow_down_1t", {F, S}, T);
-        s->cs_glow_spread = make_compute(gpu, "cs_glow_spread", {U, F, S}, T);
-        s->cs_glow_bloom_upsample = make_compute(gpu, "cs_glow_bloom_upsample", {F, S}, T);
-        s->cs_glow_light_combine = make_compute(gpu, "cs_glow_light_combine", {F, F, S}, T);
-        if (!s->cs_glow_down || !s->cs_glow_down_1t || !s->cs_glow_spread || !s->cs_glow_bloom_upsample ||
-            !s->cs_glow_light_combine) {
-            s->glow_down = make_program(gpu, "glow_down", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE, {F}, T);
-            s->glow_spread = make_program(gpu, "glow_spread", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE, {U, F}, T);
-            s->glow_bloom_upsample =
-                make_program(gpu, "glow_bloom_upsample", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE, {F}, T);
-            s->glow_light_combine =
-                make_program(gpu, "glow_light_combine", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE, {F, F}, T);
-        }
-    }
     const int target_fmt = zr_gpu_texture_format(in.target);
     const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
     const bool use_safe_screen = fmt_idx == 1;
-    if (!s->glow_apply_tried[fmt_idx]) {
-        s->glow_apply_tried[fmt_idx] = true;
-        const int T = ZR_GPU_TIMED_GLOW, F = ZR_GPU_IMAGE_FLOAT;
-        s->glow_apply[fmt_idx] = make_program(gpu, "glow_apply", target_fmt, ZR_GPU_IMAGE_ADD, {F}, T);
-        s->glow_apply_fast[fmt_idx] = make_program(gpu, "glow_apply_fast", target_fmt, ZR_GPU_IMAGE_ADD, {F}, T);
-    }
-    if (!s->glow_light_tried[fmt_idx]) {
-        s->glow_light_tried[fmt_idx] = true;
-        const int T = ZR_GPU_TIMED_GLOW, F = ZR_GPU_IMAGE_FLOAT, U = ZR_GPU_IMAGE_UNFILTERED;
-        if (use_safe_screen)
-            s->glow_light[fmt_idx] =
-                make_program(gpu, "glow_light_safe", target_fmt, ZR_GPU_IMAGE_REPLACE, {F, U, U}, T);
-        else
-            s->glow_light[fmt_idx] = make_program(gpu, "glow_light", target_fmt, ZR_GPU_IMAGE_SCREEN, {F, U}, T);
-    }
+    ensure_glow_programs(gpu, s, target_fmt);
     const bool use_compute = s->cs_glow_down && s->cs_glow_down_1t && s->cs_glow_spread && s->cs_glow_bloom_upsample &&
                              s->cs_glow_light_combine;
     if ((!use_compute && (!s->glow_down || !s->glow_spread || !s->glow_light_combine)) || !s->glow_apply[fmt_idx] ||
@@ -779,22 +931,37 @@ bool glow(ZrGpuDevice *gpu, State *s, const GlowInputs &in) {
         p[10] = in.rect[2];
         p[11] = in.rect[3];
         if (use_safe_screen) {
-            ZrGpuTexture *copy = nullptr;
-            if (s->aa_copy) {
-                int cw = 0, ch = 0;
-                zr_gpu_texture_size(s->aa_copy, &cw, &ch);
-                if (cw == width && ch == height && zr_gpu_texture_format(s->aa_copy) == target_fmt) {
-                    free_texture(gpu, s->glow_copy);
-                    copy = s->aa_copy;
+            if (in.target_swap && *in.target_swap == in.target) {
+                free_texture(gpu, s->glow_copy);
+                ZrGpuTexture *dst = sized_copy(gpu, s->aa_copy, width, height, target_fmt);
+                if (!dst)
+                    return false;
+                int spw = 0, sph = 0;
+                zr_gpu_texture_space(in.target, &spw, &sph);
+                zr_gpu_texture_set_space(dst, spw, sph);
+                ZrGpuTexture *inputs[3] = {t[kGlowHalf], in.base, in.target};
+                const bool light_ok = zr_gpu_image_pass(gpu, s->glow_light[fmt_idx], dst, inputs, p, sizeof(p));
+                if (light_ok)
+                    std::swap(*in.target_swap, s->aa_copy);
+                ok = light_ok && ok;
+            } else {
+                ZrGpuTexture *copy = nullptr;
+                if (s->aa_copy) {
+                    int cw = 0, ch = 0;
+                    zr_gpu_texture_size(s->aa_copy, &cw, &ch);
+                    if (cw == width && ch == height && zr_gpu_texture_format(s->aa_copy) == target_fmt) {
+                        free_texture(gpu, s->glow_copy);
+                        copy = s->aa_copy;
+                    }
                 }
+                if (!copy)
+                    copy = sized_copy(gpu, s->glow_copy, width, height, target_fmt);
+                if (!copy)
+                    return false;
+                zr_gpu_copy(gpu, in.target, copy);
+                ZrGpuTexture *inputs[3] = {t[kGlowHalf], in.base, copy};
+                ok = zr_gpu_image_pass(gpu, s->glow_light[fmt_idx], in.target, inputs, p, sizeof(p)) && ok;
             }
-            if (!copy)
-                copy = sized_copy(gpu, s->glow_copy, width, height, target_fmt);
-            if (!copy)
-                return false;
-            zr_gpu_copy(gpu, in.target, copy);
-            ZrGpuTexture *inputs[3] = {t[kGlowHalf], in.base, copy};
-            ok = zr_gpu_image_pass(gpu, s->glow_light[fmt_idx], in.target, inputs, p, sizeof(p)) && ok;
         } else {
             if (s->glow_copy)
                 free_texture(gpu, s->glow_copy);
@@ -821,37 +988,8 @@ namespace {
 bool smaa(ZrGpuDevice *gpu, State *s, const AntialiasInputs &in, int width, int height) {
     const int target_fmt = zr_gpu_texture_format(in.target);
     const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
-    if (!s->smaa_tried) {
-        s->smaa_tried = true;
-        const int T = ZR_GPU_TIMED_ANTIALIAS;
-        s->smaa_edges =
-            make_program(gpu, "smaa_edges", ZR_GPU_FORMAT_RG8, ZR_GPU_IMAGE_REPLACE, {ZR_GPU_IMAGE_UNFILTERED}, T);
-        s->smaa_weights = make_program(gpu, "smaa_weights", ZR_GPU_FORMAT_RGBA8, ZR_GPU_IMAGE_REPLACE,
-                                       {ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_FLOAT}, T);
-        /* The lookup textures as RGBA: the area's two channels in red and green, the search's one
-         * in red. */
-        std::vector<uint8_t> rgba(static_cast<size_t>(AREATEX_WIDTH) * AREATEX_HEIGHT * 4, 0);
-        for (int i = 0; i < AREATEX_WIDTH * AREATEX_HEIGHT; i++) {
-            rgba[static_cast<size_t>(i) * 4] = areaTexBytes[i * 2];
-            rgba[static_cast<size_t>(i) * 4 + 1] = areaTexBytes[i * 2 + 1];
-        }
-        s->smaa_area = zr_gpu_texture_try_create(gpu, AREATEX_WIDTH, AREATEX_HEIGHT, ZR_GPU_FORMAT_RGBA8,
-                                                 ZR_GPU_USAGE_SAMPLED | ZR_GPU_USAGE_COPY_DEST);
-        if (s->smaa_area)
-            zr_gpu_texture_write(gpu, s->smaa_area, 0, 0, AREATEX_WIDTH, AREATEX_HEIGHT, rgba.data());
-        rgba.assign(static_cast<size_t>(SEARCHTEX_WIDTH) * SEARCHTEX_HEIGHT * 4, 0);
-        for (int i = 0; i < SEARCHTEX_WIDTH * SEARCHTEX_HEIGHT; i++)
-            rgba[static_cast<size_t>(i) * 4] = searchTexBytes[i];
-        s->smaa_search = zr_gpu_texture_try_create(gpu, SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT, ZR_GPU_FORMAT_RGBA8,
-                                                   ZR_GPU_USAGE_SAMPLED | ZR_GPU_USAGE_COPY_DEST);
-        if (s->smaa_search)
-            zr_gpu_texture_write(gpu, s->smaa_search, 0, 0, SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT, rgba.data());
-    }
-    if (!s->smaa_blend_tried[fmt_idx]) {
-        s->smaa_blend_tried[fmt_idx] = true;
-        s->smaa_blend[fmt_idx] = make_program(gpu, "smaa_blend", target_fmt, ZR_GPU_IMAGE_REPLACE,
-                                              {ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_UNFILTERED}, ZR_GPU_TIMED_ANTIALIAS);
-    }
+    ensure_smaa_programs(gpu, s, target_fmt);
+    ensure_smaa_textures(gpu, s);
     if (!s->smaa_edges || !s->smaa_weights || !s->smaa_blend[fmt_idx] || !s->smaa_area || !s->smaa_search)
         return false;
     ZrGpuTexture *copy = sized_copy(gpu, s->aa_copy, width, height, target_fmt);
@@ -906,18 +1044,7 @@ bool smaa(ZrGpuDevice *gpu, State *s, const AntialiasInputs &in, int width, int 
 bool taa(ZrGpuDevice *gpu, State *s, const AntialiasInputs &in, int width, int height) {
     const int target_fmt = zr_gpu_texture_format(in.target);
     const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
-    if (!s->taa_tried) {
-        s->taa_tried = true;
-        const int T = ZR_GPU_TIMED_ANTIALIAS;
-        s->taa_resolve =
-            make_program(gpu, "taa_resolve", ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE,
-                         {ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_DEPTH}, T);
-    }
-    if (!s->taa_apply_tried[fmt_idx]) {
-        s->taa_apply_tried[fmt_idx] = true;
-        s->taa_apply[fmt_idx] = make_program(gpu, "taa_apply", target_fmt, ZR_GPU_IMAGE_REPLACE,
-                                             {ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_UNFILTERED}, ZR_GPU_TIMED_ANTIALIAS);
-    }
+    ensure_taa_programs(gpu, s, target_fmt);
     if (!s->taa_resolve || !s->taa_apply[fmt_idx] || !in.motion || !in.depth)
         return false;
     int history_width = 0, history_height = 0;
@@ -1012,11 +1139,7 @@ ZrGpuTexture *area_pass(ZrGpuDevice *gpu, State *s, ZrGpuTexture **kept, ZrGpuTe
                         int width, int height) {
     if (!gpu || !s || !source || width <= 0 || height <= 0)
         return nullptr;
-    if (!s->area_tried) {
-        s->area_tried = true;
-        s->area = make_program(gpu, "area_resolve", ZR_GPU_FORMAT_RGBA8, ZR_GPU_IMAGE_REPLACE,
-                               {ZR_GPU_IMAGE_SRGB}, ZR_GPU_TIMED_PRESENT);
-    }
+    ensure_area_program(gpu, s);
     if (!s->area)
         return nullptr;
     if (*kept) {
@@ -1064,11 +1187,7 @@ bool copies(ZrGpuDevice *gpu, State *s, const CopiesInputs &in) {
         return false;
     const int target_fmt = zr_gpu_texture_format(in.target);
     const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
-    if (!s->copies_tried[fmt_idx]) {
-        s->copies_tried[fmt_idx] = true;
-        s->copies[fmt_idx] =
-            make_program(gpu, "glow_copies", target_fmt, ZR_GPU_IMAGE_ADD, {ZR_GPU_IMAGE_FLOAT}, ZR_GPU_TIMED_FLAT);
-    }
+    ensure_copies_program(gpu, s, target_fmt);
     if (!s->copies[fmt_idx])
         return false;
     /* The pixels the copies can reach: the union of their rectangles. */
@@ -1095,11 +1214,7 @@ bool tonemap(ZrGpuDevice *gpu, State *s, const TonemapInputs &in) {
         return true;
     const int target_fmt = zr_gpu_texture_format(in.target);
     const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
-    if (!s->tonemap_tried[fmt_idx]) {
-        s->tonemap_tried[fmt_idx] = true;
-        s->tonemap_prog[fmt_idx] = make_program(gpu, "tonemap", target_fmt, ZR_GPU_IMAGE_REPLACE,
-                                                {ZR_GPU_IMAGE_UNFILTERED}, ZR_GPU_TIMED_PRESENT);
-    }
+    ensure_tonemap_program(gpu, s, target_fmt);
     if (!s->tonemap_prog[fmt_idx])
         return false;
     int width = 0, height = 0;
@@ -1149,11 +1264,7 @@ bool copy_format(ZrGpuDevice *gpu, State *s, ZrGpuTexture *from, ZrGpuTexture *t
     if (!s)
         return false;
     const int fmt_idx = to_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
-    if (!s->copy_format_tried[fmt_idx]) {
-        s->copy_format_tried[fmt_idx] = true;
-        s->copy_format_prog[fmt_idx] = make_program(gpu, "copy_format", to_fmt, ZR_GPU_IMAGE_REPLACE,
-                                                    {ZR_GPU_IMAGE_UNFILTERED}, ZR_GPU_TIMED_FLAT);
-    }
+    ensure_copy_format_program(gpu, s, to_fmt);
     if (!s->copy_format_prog[fmt_idx])
         return false;
     return zr_gpu_image_pass_rect(gpu, s->copy_format_prog[fmt_idx], to, &from, nullptr, 0, rect);
@@ -1210,11 +1321,7 @@ int read_rgba8(ZrGpuDevice *gpu, State *s, ZrGpuTexture *from, int x, int y, int
 bool downsample(ZrGpuDevice *gpu, State *s, ZrGpuTexture *source, ZrGpuTexture *target) {
     if (!gpu || !s || !source || !target)
         return false;
-    if (!s->downsample_tried) {
-        s->downsample_tried = true;
-        s->downsample_rgba8 = make_program(gpu, "glow_down", ZR_GPU_FORMAT_RGBA8, ZR_GPU_IMAGE_REPLACE,
-                                           {ZR_GPU_IMAGE_FLOAT}, ZR_GPU_TIMED_FLAT);
-    }
+    ensure_downsample_program(gpu, s);
     if (!s->downsample_rgba8)
         return false;
     int sw = 0, sh = 0, dw = 0, dh = 0;

@@ -32,7 +32,9 @@
 extern "C" {
 #endif
 
-/* True while the Xbox set is shown. One atomic read: ask it each time something is drawn. */
+/* Non-zero while button symbols differ from the unswapped console set (Xbox symbols, confirm/cancel
+ * swap, or both). Encodes (xbox ? 1 : 0) | (swap ? 2 : 0) so callers can detect any change.
+ * Atomic reads: ask it each time something is drawn. */
 int x1_buttons_xbox(void);
 
 /* The two-byte codes x1_buttons_text writes for the Xbox face buttons, in the row of the font's
@@ -61,6 +63,9 @@ const unsigned char *x1_buttons_glyph_coverage(int *width, int *height);
  * session. */
 ZrImage *x1_buttons_glyph_image(int *width, int *height);
 
+/* Whether any button rule applies to a picture of the set at game_path with base_block and
+ * palette_block in the current button mode. Fast coarse check before per-sprite UV testing. */
+int x1_buttons_picture_has_rules(const char *game_path, unsigned int base_block, unsigned int palette_block);
 /* Whether the sprite that reads the window texels u0, v0 to u1, v1 (either corner first, the
  * end beyond the last texel) of a picture of the set at game_path, whose texels start at
  * base_block of the set and which is read through palette_block, shows a part that

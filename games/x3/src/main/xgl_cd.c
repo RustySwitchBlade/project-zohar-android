@@ -25,6 +25,7 @@
 #include "zohar/zfs.h"
 #include "zohar/zlog.h"
 #include "zohar/zp.h"
+#include "zohar/zrt.h"
 
 #include <limits.h>
 
@@ -200,57 +201,77 @@ int x3_queue_next(void) {
     return x3_xglCdStartQueuedRead();
 }
 
+/* Per-tick multi-completion time budgets (nanoseconds): 3 ms during gameplay, up to 10 ms during loading drains. */
+#define CD_GAMEPLAY_BUDGET_NS 3000000ULL
+#define CD_MAX_RETIRE_PER_TICK 64
+
+static uint64_t xglCdDrainBudgetNs = CD_GAMEPLAY_BUDGET_NS;
+static unsigned char xglCdLoadingDrain;
+static unsigned char xglCdServicing;
+
 /*
- * One step of the active asynchronous read: reports its progress and, once the read is complete,
- * clears the sector tail and starts the next queued request. The progress callback is skipped
- * while xglCdServiceActive is set, and the function sets it on return.
- *
- * The read runs on the file system's workers and is only polled here. Code that waits for the
- * reader in a loop of its own calls this until the reader is idle. Such a loop would spin, so a
- * step that finds the read still running in the same frame waits for it.
+ * Services the active asynchronous read and retires completed FIFO queued reads within the per-tick
+ * time budget. Preserves strict FIFO callback order, re-entrancy, and single-step --step determinism.
  */
 void x3_xglCdServiceRead(void) {
-    x3_s64 bytes_done;
-    int status;
+    int stepMode = zrt_clock_mode() == ZRT_CLOCK_STEP;
+    int allowLoop = !stepMode && !xglCdServicing;
+    uint64_t deadline = allowLoop ? zp_time_ns() + xglCdDrainBudgetNs : 0;
+    int iter = 0;
 
-    if (LW.dispatch_state != CD_STATE_ASYNC_READ) {
-        xglCdServiceActive = 1;
-        return;
-    }
-    bytes_done = LW.valid_bytes;
-    status = 1;
-    if (LW.active_job != 0) {
-        status = zfs_job_poll(LW.active_job, &bytes_done);
-        if (status == 0 && xglCdServiceActive != 0) {
-            status = zfs_job_wait(LW.active_job) == Z_OK ? 1 : -1;
-            bytes_done = LW.valid_bytes;
+    if (allowLoop)
+        xglCdServicing = 1;
+    for (;;) {
+        x3_s64 bytes_done;
+        int status;
+
+        if (LW.dispatch_state != CD_STATE_ASYNC_READ) {
+            xglCdServiceActive = 1;
+            break;
         }
+        bytes_done = LW.valid_bytes;
+        status = 1;
+        if (LW.active_job != 0) {
+            status = zfs_job_poll(LW.active_job, &bytes_done);
+            if (status == 0) {
+                if ((iter == 0 && xglCdServiceActive != 0) ||
+                    (allowLoop && xglCdLoadingDrain && zp_time_ns() < deadline)) {
+                    status = zfs_job_wait(LW.active_job) == Z_OK ? 1 : -1;
+                    bytes_done = LW.valid_bytes;
+                }
+            }
+        }
+        if (xglCdServiceActive == 0 || iter > 0)
+            LW.completion_callback(CD_EVENT_PROGRESS_ASYNC, (int)bytes_done, LW.callback_argument);
+        xglCdServiceActive = 1;
+        /* The callback may have cancelled the read. */
+        if (LW.dispatch_state != CD_STATE_ASYNC_READ || status == 0)
+            break;
+        if (LW.active_job != 0) {
+            zfs_job_release(LW.active_job);
+            LW.active_job = 0;
+        }
+        if (LW.active_file != 0) {
+            zfs_close(LW.active_file);
+            LW.active_file = 0;
+        }
+        if (status < 0) {
+            /* The original had no failure here: the drive retried without end. A pack that cannot be
+             * read is reported, the buffer is cleared and the read ends as done, so that the read queue
+             * of the channels, which waits for that event, goes on. */
+            zlog_write(log_channel(), ZLOG_ERROR, "asynchronous read failed with error %d", status);
+            memset(LW.destination, 0, (size_t)LW.sector_bytes);
+            LW.completion_callback(CD_EVENT_READ_ERROR, status, LW.callback_argument);
+        } else {
+            clear_sector_tail();
+        }
+        x3_queue_next();
+        iter++;
+        if (!allowLoop || iter >= CD_MAX_RETIRE_PER_TICK || LW.queuedReadDelay > 0 || zp_time_ns() >= deadline)
+            break;
     }
-    if (xglCdServiceActive == 0)
-        LW.completion_callback(CD_EVENT_PROGRESS_ASYNC, (int)bytes_done, LW.callback_argument);
-    xglCdServiceActive = 1;
-    /* The callback may have cancelled the read. */
-    if (LW.dispatch_state != CD_STATE_ASYNC_READ || status == 0)
-        return;
-    if (LW.active_job != 0) {
-        zfs_job_release(LW.active_job);
-        LW.active_job = 0;
-    }
-    if (LW.active_file != 0) {
-        zfs_close(LW.active_file);
-        LW.active_file = 0;
-    }
-    if (status < 0) {
-        /* The original had no failure here: the drive retried without end. A pack that cannot be
-         * read is reported, the buffer is cleared and the read ends as done, so that the read queue
-         * of the channels, which waits for that event, goes on. */
-        zlog_write(log_channel(), ZLOG_ERROR, "asynchronous read failed with error %d", status);
-        memset(LW.destination, 0, (size_t)LW.sector_bytes);
-        LW.completion_callback(CD_EVENT_READ_ERROR, status, LW.callback_argument);
-    } else {
-        clear_sector_tail();
-    }
-    x3_queue_next();
+    if (allowLoop)
+        xglCdServicing = 0;
 }
 
 /* The original opened the disc through the file layer of the audio middleware here. The port
@@ -276,6 +297,17 @@ void x3_xglCdControlThread(void) {
     default: LW.dispatch_state = CD_STATE_IDLE; break;
     }
     xglCdServiceActive = 0;
+}
+
+void x3_xglCdDrainControlThread(unsigned int budget_us) {
+    uint64_t prevBudget = xglCdDrainBudgetNs;
+    unsigned char prevLoading = xglCdLoadingDrain;
+
+    xglCdDrainBudgetNs = (uint64_t)budget_us * 1000ULL;
+    xglCdLoadingDrain = 1;
+    x3_xglCdControlThread();
+    xglCdLoadingDrain = prevLoading;
+    xglCdDrainBudgetNs = prevBudget;
 }
 
 /*

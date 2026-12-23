@@ -5,6 +5,7 @@
 #include "zohar/zlog.h"
 
 #include <algorithm>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -13,6 +14,11 @@
 #include <iterator>
 #include <map>
 #include <string>
+#include <thread>
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 extern const char zr_gpu_shader_soft_float[];
 extern const char zr_gpu_shader_vstage_integer[];
@@ -184,16 +190,49 @@ bool build(Context *c, int variant) {
         operations = zr_gpu_shader_vstage_native;
     const std::string vertices = operations + zr_gpu_shader_vstage_vertices;
     const std::string triangles = operations + zr_gpu_shader_vstage_triangles;
-    const auto t0 = std::chrono::steady_clock::now();
-    c->vertex_pass[variant] = zr_gpu_compute_create(c->gpu, vertices.c_str(), "vertex_pass");
-    const auto t1 = std::chrono::steady_clock::now();
-    c->triangle_pass[variant] = zr_gpu_compute_create(c->gpu, triangles.c_str(), "triangle_pass");
-    const auto t2 = std::chrono::steady_clock::now();
+    bool parallel = std::thread::hardware_concurrency() > 1;
+    if (const char *threads_env = std::getenv("ZOHAR_GPU_WARM_THREADS")) {
+        char *end = nullptr;
+        const long val = std::strtol(threads_env, &end, 10);
+        if (end != threads_env && *end == '\0' && val >= 0)
+            parallel = val > 1;
+    }
+    long long vertex_ms = 0, triangle_ms = 0;
+    if (parallel) {
+        std::fenv_t caller_fenv;
+        std::fegetenv(&caller_fenv);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+        const unsigned int caller_mxcsr = _mm_getcsr();
+#endif
+        ZrGpuCompute *tri_built = nullptr;
+        std::thread tri_thread([&] {
+            std::fesetenv(&caller_fenv);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+            _mm_setcsr(caller_mxcsr);
+#endif
+            const auto ts = std::chrono::steady_clock::now();
+            tri_built = zr_gpu_compute_create(c->gpu, triangles.c_str(), "triangle_pass");
+            triangle_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ts).count();
+        });
+        const auto vs = std::chrono::steady_clock::now();
+        c->vertex_pass[variant] = zr_gpu_compute_create(c->gpu, vertices.c_str(), "vertex_pass");
+        vertex_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - vs).count();
+        tri_thread.join();
+        c->triangle_pass[variant] = tri_built;
+    } else {
+        const auto t0 = std::chrono::steady_clock::now();
+        c->vertex_pass[variant] = zr_gpu_compute_create(c->gpu, vertices.c_str(), "vertex_pass");
+        const auto t1 = std::chrono::steady_clock::now();
+        c->triangle_pass[variant] = zr_gpu_compute_create(c->gpu, triangles.c_str(), "triangle_pass");
+        const auto t2 = std::chrono::steady_clock::now();
+        vertex_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        triangle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count();
+    }
     zlog_write(log_channel(), ZLOG_INFO,
                "the %s passes of the vertex stage built: vertex pass %lld ms, triangle pass %lld ms",
-               variant == kInteger ? "integer" : "native",
-               static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count()),
-               static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count()));
+               variant == kInteger ? "integer" : "native", vertex_ms, triangle_ms);
     if (!c->vertex_pass[variant] || !c->triangle_pass[variant]) {
         zlog_write(log_channel(), ZLOG_WARN, "the %s passes of the vertex stage cannot be built on this device",
                    variant == kInteger ? "integer" : "native");
@@ -301,14 +340,17 @@ bool record(Context *c, Frame *f, int variant, Outputs &out) {
     grow(d, out.positions, std::max<uint64_t>(f->vertices, 1) * 12, 0);
     grow(d, out.indices, std::max<uint64_t>(f->triangles, 1) * 12, ZR_GPU_BUFFER_INDEX);
     const uint64_t items = f->items.size() / kItemWords;
-    grow(d, out.counts, std::max<uint64_t>(items, 1) * kCounterWords * 4, 0);
+    const uint64_t count_bytes = f->count_triangles ? std::max<uint64_t>(items, 1) * kCounterWords * 4 : 16;
+    grow(d, out.counts, count_bytes, 0);
     if (!out.vertices || !out.surface || !out.flags || !out.positions || !out.indices || !out.counts || !c->arena ||
         !c->params)
         return false;
-    /* The counts start from 0. The write lands after the work submitted before, so the read of an
-     * earlier frame's counts still sees that frame's. */
-    c->zeros.assign(static_cast<size_t>(std::max<uint64_t>(items, 1) * kCounterWords), 0);
-    zr_gpu_buffer_write(d, out.counts, 0, c->zeros.data(), c->zeros.size() * 4);
+    /* The counts start from 0 when triangle counting is enabled. The write lands after the work
+     * submitted before, so the read of an earlier frame's counts still sees that frame's. */
+    if (f->count_triangles) {
+        c->zeros.assign(static_cast<size_t>(std::max<uint64_t>(items, 1) * kCounterWords), 0);
+        zr_gpu_buffer_write(d, out.counts, 0, c->zeros.data(), c->zeros.size() * 4);
+    }
     ZrGpuBuffer *vertex_buffers[6] = {c->params, c->arena, out.vertices, out.flags, out.positions, out.surface};
     ZrGpuBuffer *triangle_buffers[6] = {c->params, c->arena, out.flags, out.positions, out.indices, out.counts};
     const uint32_t axis = std::max<uint32_t>(c->caps.max_workgroups_per_dimension, 1);
@@ -391,7 +433,7 @@ void execute_before(Context *c, Frame *f) {
     w[kHeadVertices] = f->vertices;
     w[kHeadRunCount] = static_cast<uint32_t>(f->runs.size() / kRunWords);
     w[kHeadSeconds] = f->seconds;
-    w[kHeadFlags] = f->no_snap ? 1u : 0u;
+    w[kHeadFlags] = (f->no_snap ? 1u : 0u) | (f->count_triangles ? 2u : 0u) | (f->motion ? 4u : 0u);
     w[kHeadJitter] = bits_of(f->jitter[0]);
     w[kHeadJitter + 1] = bits_of(f->jitter[1]);
     grow(d, c->params, w.size() * 4, 0);
@@ -404,7 +446,7 @@ void execute_before(Context *c, Frame *f) {
             record(c, f, kNative, c->out[kNative]);
         return;
     }
-    if (!record(c, f, f->variant, c->out[0]) || f->serial == 0)
+    if (!record(c, f, f->variant, c->out[0]) || !f->count_triangles || f->serial == 0)
         return;
     /* The per item counts come back without a wait, for the frame's records. */
     const uint64_t items = f->items.size() / kItemWords;
@@ -612,6 +654,8 @@ bool run_now(Context *c, Frame *f, int variant, std::vector<uint32_t> &vertices,
     f->compare = false;
     f->variant = variant;
     f->serial = 0;
+    f->count_triangles = true;
+    f->motion = !f->previous_records.empty();
     execute_before(c, f);
     Outputs &out = c->out[0];
     if (!c->vertex_pass[variant] || !out.vertices || !out.flags || !out.indices || !out.counts)

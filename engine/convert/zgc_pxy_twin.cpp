@@ -391,8 +391,7 @@ bool build_model_twin(const PxyFile &file, const uint8_t *data, ModelTwin &twin,
 }
 
 
-uint64_t model_level_requests(const PxyFile &model, std::vector<TextureLevelRequest> &requests) {
-    uint64_t conflicts = 0;
+void extract_model_level_requests(const PxyFile &model, std::vector<TextureLevelRequest> &raw) {
     for (const PxyMesh &mesh : model.meshes) {
         for (const PxyMaterial &m : mesh.materials) {
             if (!(m.flags & kPxyMaterialMipmaps) || !(m.flags & kPxyMaterialTextured) || m.tex0 == 0)
@@ -419,24 +418,36 @@ uint64_t model_level_requests(const PxyFile &model, std::vector<TextureLevelRequ
                 texture_twin_level_size(base.width, base.height, level, w.width, w.height);
                 request.levels.push_back(w);
             }
-            if (request.levels.empty())
-                continue;
-            bool known = false;
-            for (const TextureLevelRequest &before : requests) {
-                if (!texture_window_equal(before.base, base))
-                    continue;
-                known = true;
-                bool same = before.levels.size() == request.levels.size();
-                for (size_t n = 0; same && n < request.levels.size(); n++)
-                    same = texture_window_equal(before.levels[n], request.levels[n]);
-                conflicts += same ? 0 : 1;
-                break;
-            }
-            if (!known)
-                requests.push_back(std::move(request));
+            if (!request.levels.empty())
+                raw.push_back(std::move(request));
         }
     }
+}
+
+uint64_t merge_level_requests(const std::vector<TextureLevelRequest> &raw, std::vector<TextureLevelRequest> &requests) {
+    uint64_t conflicts = 0;
+    for (const TextureLevelRequest &request : raw) {
+        bool known = false;
+        for (const TextureLevelRequest &before : requests) {
+            if (!texture_window_equal(before.base, request.base))
+                continue;
+            known = true;
+            bool same = before.levels.size() == request.levels.size();
+            for (size_t n = 0; same && n < request.levels.size(); n++)
+                same = texture_window_equal(before.levels[n], request.levels[n]);
+            conflicts += same ? 0 : 1;
+            break;
+        }
+        if (!known)
+            requests.push_back(request);
+    }
     return conflicts;
+}
+
+uint64_t model_level_requests(const PxyFile &model, std::vector<TextureLevelRequest> &requests) {
+    std::vector<TextureLevelRequest> raw;
+    extract_model_level_requests(model, raw);
+    return merge_level_requests(raw, requests);
 }
 
 } // namespace zgc

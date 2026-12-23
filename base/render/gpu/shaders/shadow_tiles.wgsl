@@ -54,8 +54,12 @@ fn cs_tiles(@builtin(global_invocation_id) gid: vec3u) {
         return;
     }
     let layer = gid.z;
-    let layers = max(textureNumLayers(depth_array), 1u);
-    let stride_words = arrayLength(&touched) / layers;
+    // The words of each layer start a whole number of 64 words (256 bytes) apart, as
+    // shadow_map_make places them (touched_stride). Not arrayLength over textureNumLayers: wgpu 29
+    // translates textureNumLayers for Direct3D 12 into the count of mip levels (gfx-rs/wgpu#9542,
+    // fixed from wgpu 30 on), 1 here, so every layer after the first read past its words, found
+    // no tile touched and lost its shadows.
+    let stride_words = (tiles_dim.x * tiles_dim.y + 63u) / 64u * 64u;
     if (touched[layer * stride_words + gid.y * tiles_dim.x + gid.x] == 0u) {
         textureStore(out_tiles, vec2i(gid.xy), layer, vec4f(1.0, 1.0, 1e30, -1e30));
         textureStore(out_tile_owners, vec2i(gid.xy), layer, vec4u(0u, 0u, 0u, 0u));

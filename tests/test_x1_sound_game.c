@@ -56,6 +56,7 @@ int x1_xglSoundLoadSwd(const char *file_name, void *buffer);
 void x1_xglSoundLoadRequestSmd(const char *file_name, void *buffer);
 void x1_xglSoundEffectStopDirect(int soundEffectId);
 void x1_xglSoundSequenceStop(void);
+void x1_xglSoundStreamOpenPcm(int stream, const char *source);
 
 /* ---- Stand-ins for game symbols of files that this test does not link ---- */
 unsigned char x1_PadData[0x68];
@@ -520,6 +521,164 @@ static void run_file_stream(void) {
     sound_stop(bank);
 }
 
+/* Streams of <= 8 KiB, 8..16 KiB, and > 16 KiB must all play completely without being wiped
+ * to silence by ring wrap-around, then pad with silence and stop cleanly. */
+static void run_short_streams(ZfsSystem *original_files) {
+    static const int sizes[] = {4096, 8192, 12288, 16384, 20480};
+    long long sums[5] = {0, 0, 0, 0, 0};
+    const char *key = "short_stream.vds";
+    const char *path = X1_TEST_OUTPUT("x1_short_stream.vds");
+    int case_index;
+
+    make_stream_chunks();
+    mkdir(ZOHAR_TEST_OUTPUT_DIR, 0755);
+    for (case_index = 0; case_index < 5; case_index++) {
+        ZfsSystem *short_fs;
+        ZaBank *bank;
+        FILE *out;
+        int16_t samples[FRAME_FRAMES * 2];
+        long long sum = 0;
+        int ended = 0;
+        int frame;
+
+        out = fopen(path, "wb");
+        CHECK(out != NULL);
+        if (out == NULL)
+            continue;
+        CHECK_INT(fwrite(stream_chunks, 1, (size_t)sizes[case_index], out), sizes[case_index]);
+        fclose(out);
+
+        short_fs = zfs_create(1);
+        CHECK(short_fs != NULL);
+        CHECK_INT(zfs_mount_files(short_fs, &key, &path, 1, 0), Z_OK);
+        x1_files_set_system(short_fs);
+
+        bank = sound_start();
+        x1_xglSoundStreamOpenVagStereoParam(0, key, 0x1000, SOUND_VOLUME_MAX);
+        CHECK_INT(x1_SoundWork.stream.playback.type, SOUND_STREAM_VAG_STEREO);
+        for (frame = 0; frame < 3 * GAME_FRAMES_PER_SECOND; frame++) {
+            int status;
+
+            x1_xglCdStreamReadRingCore(&x1_SoundWork.stream.cd);
+            status = x1_xglSoundStreamMain();
+            x1_xglSendSePacket();
+            za_bank_render(bank, samples, FRAME_FRAMES);
+            sum += magnitude(samples, FRAME_FRAMES * 2);
+            if (status == -1) {
+                ended = 1;
+                break;
+            }
+        }
+        CHECK_INT(ended, 1);
+        CHECK_INT(x1_SoundWork.stream.playback.type, SOUND_STREAM_NONE);
+        CHECK(sum > 100000);
+        sums[case_index] = sum;
+        za_bank_render(bank, samples, FRAME_FRAMES);
+        za_bank_render(bank, samples, FRAME_FRAMES);
+        CHECK_INT(magnitude(samples, FRAME_FRAMES * 2), 0);
+        sound_stop(bank);
+
+        x1_files_set_system(original_files);
+        zfs_destroy(short_fs);
+        remove(path);
+    }
+    /* Longer streams must deliver more audio than shorter ones (chunks 2..3 were not wiped). */
+    CHECK(sums[2] > sums[1]);
+    CHECK(sums[3] > sums[2]);
+    CHECK(sums[4] > sums[3]);
+    printf("short streams: 4KiB=%lld 8KiB=%lld 12KiB=%lld 16KiB=%lld 20KiB=%lld\n", sums[0], sums[1], sums[2], sums[3],
+           sums[4]);
+}
+
+/* Regression checks for stream teardown: quitting while a VAG stream is open must not crash,
+ * and xglSoundStreamStop must dispose streams whose status low byte is already 0 so later
+ * streams can open cleanly. */
+static void run_stream_lifecycle_regressions(ZfsSystem *original_files) {
+    const char *key = "lifecycle_stream.vds";
+    const char *path = X1_TEST_OUTPUT("x1_lifecycle_stream.vds");
+    ZfsSystem *temp_fs;
+    ZaBank *bank;
+    FILE *out;
+    int status = 0;
+
+    /* Calling x1_SsdQuit() while a VAG stream is open must dispose cleanly without crashing. */
+    bank = sound_start();
+    x1_SsdInitVagStreamStereo(CHUNK_BYTES, CHUNK_SLOTS);
+    x1_SsdPlayVagStream(SOUND_VOLUME_MAX, 0, 0x1000);
+    x1_SsdGetVagStreamStatusStereo();
+    CHECK_INT(x1_SsdGetResultValue(&status), 0);
+    CHECK_INT(status, (CHUNK_SLOTS << 8) | 1);
+    sound_stop(bank);
+
+    /* Calling x1_xglSoundStreamStop after status low byte is 0 must still dispose the stream
+     * so subsequent VAG and PCM stream opens succeed. */
+    make_stream_chunks();
+    mkdir(ZOHAR_TEST_OUTPUT_DIR, 0755);
+    out = fopen(path, "wb");
+    CHECK(out != NULL);
+    if (out == NULL)
+        return;
+    CHECK_INT(fwrite(stream_chunks, 1, 8192, out), 8192);
+    fclose(out);
+
+    temp_fs = zfs_create(1);
+    CHECK(temp_fs != NULL);
+    CHECK_INT(zfs_mount_files(temp_fs, &key, &path, 1, 0), Z_OK);
+    x1_files_set_system(temp_fs);
+
+    bank = sound_start();
+
+    /* VAG stereo: stop underlying stream (status low byte -> 0), then xglSoundStreamStop. */
+    x1_xglSoundStreamOpenVagStereoParam(0, key, 0x1000, SOUND_VOLUME_MAX);
+    CHECK_INT(x1_SoundWork.stream.playback.type, SOUND_STREAM_VAG_STEREO);
+    x1_SsdStopVagStream(0);
+    x1_SsdGetVagStreamStatusStereo();
+    CHECK_INT(x1_SsdGetResultValue(&status), 0);
+    CHECK(status != -1);
+    CHECK_INT(status & 0xff, 0);
+    x1_xglSoundStreamStop(0);
+    CHECK_INT(x1_SoundWork.stream.playback.type, SOUND_STREAM_NONE);
+    x1_SsdGetVagStreamStatusStereo();
+    CHECK_INT(x1_SsdGetResultValue(&status), 0);
+    CHECK_INT(status, -1);
+
+    /* Calling VAG volume setter after disposal through the game wrapper must not crash. */
+    x1_SsdSetVagStreamVolume(-1, 64, 0);
+
+    /* Subsequent VAG stereo open must succeed. */
+    x1_xglSoundStreamOpenVagStereoParam(0, key, 0x1000, SOUND_VOLUME_MAX);
+    x1_SsdGetVagStreamStatusStereo();
+    CHECK_INT(x1_SsdGetResultValue(&status), 0);
+    CHECK_INT(status & 0xff, 1);
+    x1_xglSoundStreamStop(0);
+
+    /* PCM: stop underlying stream (status low byte -> 0), then xglSoundStreamStop. */
+    x1_xglSoundStreamOpenPcm(0, key);
+    CHECK_INT(x1_SoundWork.stream.playback.type, SOUND_STREAM_PCM);
+    x1_SsdStopPcmStream(0);
+    x1_SsdGetPcmStreamStatus();
+    CHECK_INT(x1_SsdGetResultValue(&status), 0);
+    CHECK(status != -1);
+    CHECK_INT(status & 0xff, 0);
+    x1_xglSoundStreamStop(0);
+    CHECK_INT(x1_SoundWork.stream.playback.type, SOUND_STREAM_NONE);
+    x1_SsdGetPcmStreamStatus();
+    CHECK_INT(x1_SsdGetResultValue(&status), 0);
+    CHECK_INT(status, -1);
+
+    /* Subsequent PCM open must succeed. */
+    x1_xglSoundStreamOpenPcm(0, key);
+    x1_SsdGetPcmStreamStatus();
+    CHECK_INT(x1_SsdGetResultValue(&status), 0);
+    CHECK_INT(status & 0xff, 1);
+    x1_xglSoundStreamStop(0);
+
+    sound_stop(bank);
+    x1_files_set_system(original_files);
+    zfs_destroy(temp_fs);
+    remove(path);
+}
+
 static void write_le(FILE *file, unsigned int value, int bytes) {
     while (bytes-- > 0) {
         fputc(value & 0xff, file);
@@ -602,6 +761,8 @@ int main(void) {
 
     run_stream_ring();
     run_file_stream();
+    run_short_streams(files);
+    run_stream_lifecycle_regressions(files);
 
     free(first.samples);
     free(second.samples);

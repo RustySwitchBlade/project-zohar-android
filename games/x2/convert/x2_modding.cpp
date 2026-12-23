@@ -12,6 +12,10 @@
  *                         the same start of the data, members at multiples of 16 bytes and of 1
  *   credit.bin            the slides of the credits (logo.c): an offset archive whose data
  *                         starts at the table's size plus 0x43, rounded down to 64 bytes
+ *   iwase\img\door\doorimg.dat
+ *                         the 18 Segment Address door thumbnails (ysegf.c): a 32-bit count
+ *                         followed by count absolute 32-bit offsets, each a standalone XTX file
+ *                         aligned to 16 bytes
  *   *.esd, *.esp          effect files: chunk lists (engine/zgc_container.h)
  *
  * None of the readers expands a packed member, so members are stored as they are. Member n is the
@@ -74,13 +78,99 @@ bool is_effect_path(const std::string &path) {
     return ends_with(lower, ".esd") || ends_with(lower, ".esp");
 }
 
+bool is_door_archive(const std::string &path) {
+    return lower_text(path) == "iwase\\img\\door\\doorimg.dat";
+}
+
+uint32_t get_u32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+void put_u32(uint8_t *p, uint32_t value) {
+    p[0] = static_cast<uint8_t>(value);
+    p[1] = static_cast<uint8_t>(value >> 8);
+    p[2] = static_cast<uint8_t>(value >> 16);
+    p[3] = static_cast<uint8_t>(value >> 24);
+}
+
+struct DoorArchiveSpans {
+    uint32_t count = 0;
+    std::vector<size_t> begin, end;
+};
+
+bool door_archive_spans(const uint8_t *data, size_t size, DoorArchiveSpans &out, std::string &error) {
+    if (size < 4) {
+        error = "the file is too short for a count";
+        return false;
+    }
+    out.count = get_u32(data);
+    const uint64_t table_end = 4 + static_cast<uint64_t>(out.count) * 4;
+    if (out.count == 0 || table_end > size) {
+        error = "the offset table does not lie in the file";
+        return false;
+    }
+    out.begin.clear();
+    out.end.clear();
+    for (uint32_t k = 0; k < out.count; k++) {
+        const size_t begin = get_u32(data + 4 + static_cast<size_t>(k) * 4);
+        const size_t end = k + 1 < out.count ? get_u32(data + 4 + static_cast<size_t>(k + 1) * 4) : size;
+        if (begin < table_end || end < begin || end > size) {
+            error = "member " + std::to_string(k) + " does not lie in the file";
+            return false;
+        }
+        out.begin.push_back(begin);
+        out.end.push_back(end);
+    }
+    return true;
+}
+
+bool door_archive_split(const uint8_t *data, size_t size, std::vector<std::vector<uint8_t>> &members,
+                        std::string &error) {
+    DoorArchiveSpans spans;
+    if (!door_archive_spans(data, size, spans, error))
+        return false;
+    members.clear();
+    for (uint32_t k = 0; k < spans.count; k++)
+        members.emplace_back(data + spans.begin[k], data + spans.end[k]);
+    return true;
+}
+
+bool door_archive_join(const uint8_t *original, size_t size, const std::vector<zgc::MemberBytes> &members,
+                       std::vector<uint8_t> &out, std::string &error) {
+    DoorArchiveSpans spans;
+    if (!door_archive_spans(original, size, spans, error))
+        return false;
+    if (members.size() != spans.count) {
+        error = "the archive has " + std::to_string(spans.count) + " members, not " + std::to_string(members.size());
+        return false;
+    }
+    out.assign(original, original + spans.begin[0]);
+    for (uint32_t k = 0; k < spans.count; k++) {
+        if (out.size() > 0xFFFFFFFFu) {
+            error = "the archive grows past 4 GiB";
+            return false;
+        }
+        put_u32(out.data() + 4 + static_cast<size_t>(k) * 4, static_cast<uint32_t>(out.size()));
+        const size_t orig_len = spans.end[k] - spans.begin[k];
+        if (members[k].size == orig_len &&
+            (orig_len == 0 || std::memcmp(members[k].data, original + spans.begin[k], orig_len) == 0)) {
+            out.insert(out.end(), original + spans.begin[k], original + spans.end[k]);
+        } else {
+            out.insert(out.end(), members[k].data, members[k].data + members[k].size);
+            out.resize((out.size() + 15) & ~static_cast<size_t>(15), 0);
+        }
+    }
+    return true;
+}
+
 void copy_error(char *out, size_t size, const std::string &text) {
     if (out && size)
         std::snprintf(out, size, "%s", text.c_str());
 }
 
 bool hook_is_container(const char *path) {
-    return path && (archive_layout(path) || is_effect_path(path));
+    return path && (archive_layout(path) || is_door_archive(path) || is_effect_path(path));
 }
 
 int hook_split(const char *path, const void *data, size_t size,
@@ -94,8 +184,10 @@ int hook_split(const char *path, const void *data, size_t size,
     std::string why;
     const zgc::ArchiveLayout *layout = archive_layout(path);
     const uint8_t *bytes = static_cast<const uint8_t *>(data);
-    if (layout ? !zgc::archive_split(bytes, size, *layout, members, why)
-               : !zgc::chunk_list_split(bytes, size, members, why)) {
+    const bool ok = layout                  ? zgc::archive_split(bytes, size, *layout, members, why)
+                    : is_door_archive(path) ? door_archive_split(bytes, size, members, why)
+                                            : zgc::chunk_list_split(bytes, size, members, why);
+    if (!ok) {
         copy_error(error, error_size, why);
         return Z_ERROR_FORMAT;
     }
@@ -117,8 +209,10 @@ int hook_join(const char *path, const void *original, size_t size, const ZGameBy
     std::string why;
     const zgc::ArchiveLayout *layout = archive_layout(path);
     const uint8_t *from = static_cast<const uint8_t *>(original);
-    if (layout ? !zgc::archive_join(from, size, *layout, list, bytes, why)
-               : !zgc::chunk_list_join(from, size, list, bytes, why)) {
+    const bool ok = layout                  ? zgc::archive_join(from, size, *layout, list, bytes, why)
+                    : is_door_archive(path) ? door_archive_join(from, size, list, bytes, why)
+                                            : zgc::chunk_list_join(from, size, list, bytes, why);
+    if (!ok) {
         copy_error(error, error_size, why);
         return Z_ERROR_FORMAT;
     }
@@ -131,8 +225,8 @@ bool hook_feeds_twins(const char *path) {
         return false;
     const std::string lower = lower_text(path);
     return ends_with(lower, ".xtx") || ends_with(lower, ".txy") || ends_with(lower, ".pxy") ||
-           ends_with(lower, ".bin") || is_effect_path(lower) || lower == "font0.us" || lower == "font1.us" ||
-           lower == "font0.tex" || lower == "font1.tex";
+           ends_with(lower, ".bin") || is_door_archive(lower) || is_effect_path(lower) || lower == "font0.us" ||
+           lower == "font1.us" || lower == "font0.tex" || lower == "font1.tex";
 }
 
 int hook_build_twins(ZGameTwinJob *job) {
@@ -317,4 +411,6 @@ extern "C" const ZGameModding x2_game_modding = {
     x2::hook_glyph_patch,
     x2::table_export,
     x2::table_import,
+    nullptr,
+    nullptr,
 };

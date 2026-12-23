@@ -51,8 +51,8 @@ typedef struct CamShotState {
     f32 reserved9C;
     Vector4 vectors[4];   /* 0xA0: indexed by the caller's index in battleSlotBlendPoint */
     f32 scale;            /* 0xE0 */
-    s8 moveKind;          /* 0xE4 */
-    s8 moveFrames;        /* 0xE5 */
+    u8 moveKind;          /* 0xE4 */
+    u8 moveFrames;        /* 0xE5: 0..255 frames (original passed it through u8 params) */
     CamShotChannelFn commandCallback; /* cameraPositionSet or cameraOrbitSet */
     s32 fitFlags;         /* shotFlags & 0x603C, written by camShotBegin */
 } CamShotState;

@@ -16,6 +16,8 @@
  *     tool and compares against its output, for every volume it loads.
  *   - results of methods that run in the interpreter
  *   - the native calls of the opening script, in order, with their arguments
+ *   - the text that the question of the U-TIC Card leaves in its window's queue, with and without
+ *     game.x1.fix.utic_card_question
  *   - that bad references stop the script thread with a report and nothing else
  *   - that the heap is back at its mark after a volume is dropped
  * Exit code 77 means that the pack is not there and the test was skipped. */
@@ -26,13 +28,17 @@
 #include "main/init_class_db.h"
 #include "main/init_vm.h"
 #include "main/jni.h"
+#include "main/msg_init.h"
 #include "main/pdb.h"
 #include "main/string_utf_get_hash.h"
+#include "main/twsys_init.h"
 #include "main/xgl_cd.h"
 #include "main/xgl_thread.h"
 #include "main/xheap.h"
 #include "x1_files.h"
+#include "x1_options.h"
 #include "x1_script_mem.h"
+#include "zohar/zcfg.h"
 #include "zohar/zfs.h"
 #include "zohar/zlog.h"
 #include "zohar/zmem.h"
@@ -515,12 +521,26 @@ static void native_setcfbg(JThread *thread, VMSlot *arguments, VMSlot *result) {
     setcfbg_calls++;
 }
 
+/* Window.create(int): the window of the test, whose text queue the game's own print fills. */
+static TComponent *test_window;
+
+static void native_window_create(JThread *thread, VMSlot *arguments, VMSlot *result) {
+    (void)thread;
+    (void)arguments;
+    x1_slotSetPtr(result, test_window);
+}
+
+void x1_Java_xeno_util_Window_print__aLjava_lang_String_I(JThread *thread, VMSlot *arguments, VMSlot *result);
+
 static const VMNativeBinding test_natives[] = {
     {"Java_xeno_vm_System_arraycopy__Ljava_lang_Object_ILjava_lang_Object_II", (void (*)())native_arraycopy},
     {"Java_xeno_vm_Math_random__", (void (*)())native_random},
     {"Java_xeno_vm_Math_cos__F", (void (*)())native_cos},
     /* The one name of the game's table that is found through the second name form. */
     {"Java_xeno_Stage_setCFBG__II_F", (void (*)())native_setcfbg},
+    {"Java_xeno_util_Window_create__I", (void (*)())native_window_create},
+    {"Java_xeno_util_Window_print__aLjava_lang_String_I",
+     (void (*)())x1_Java_xeno_util_Window_print__aLjava_lang_String_I},
     {0, 0},
 };
 
@@ -1149,6 +1169,165 @@ static void test_extremes(ZpkPack *pack) {
         load_and_drop(largest, mark, 0);
 }
 
+static void test_beach_exit_patch(void) {
+    TestVolume volume;
+    size_t mark = x1_xheap_used();
+    JavaClass *st2020;
+    JavaMethod *init_method = 0;
+    int i;
+
+    if (!load_volume(&volume, "data\\scene\\ST2020.evt")) {
+        CHECK(!"ST2020.evt loads");
+        return;
+    }
+    x1_classDB[2] = volume.reference;
+    st2020 = x1_loadClass(x1_loadConstString("ST2020", -1), 0);
+    CHECK(st2020 != 0);
+    if (st2020 != 0) {
+        for (i = 0; i < st2020->methodCount; i++) {
+            JavaMethod *m = &st2020->methods[i];
+            if (m->name && strcmp(m->name->bytes, "init") == 0 && m->descriptor &&
+                strcmp(m->descriptor->bytes, "()V") == 0) {
+                init_method = m;
+                break;
+            }
+        }
+    }
+    CHECK(init_method != 0);
+    if (init_method != 0) {
+        const unsigned char *c = init_method->code;
+        CHECK_INT(init_method->codeLength, 1682);
+        CHECK(c != 0);
+        if (c != 0 && init_method->codeLength == 1682) {
+            /* 1089: flag 315 != 0 jumps to shifted return at 1681 (+585 = 0x0249). */
+            CHECK(c[1089] == 0x11 && c[1090] == 0x01 && c[1091] == 0x3B);
+            CHECK(c[1096] == 0x9A && c[1097] == 0x02 && c[1098] == 0x49);
+            /* 1099: flag 7153 != 0 jumps past exit-event NPCs to 1455 (+349 = 0x015D). */
+            CHECK(c[1099] == 0x11 && c[1100] == 0x1B && c[1101] == 0xF1 && c[1102] == 0x04);
+            CHECK(c[1106] == 0x9A && c[1107] == 0x01 && c[1108] == 0x5D);
+            /* 1455: flag 7123 != 0 jumps past BAYBAY() to return at 1681 (+219 = 0x00DB). */
+            CHECK(c[1455] == 0x11 && c[1456] == 0x1B && c[1457] == 0xD3 && c[1458] == 0x05);
+            CHECK(c[1462] == 0x9A && c[1463] == 0x00 && c[1464] == 0xDB);
+            CHECK(c[1681] == 0xB1);
+        }
+    }
+    CHECK(memcmp(volume.image, volume.pristine, (size_t)volume.size) == 0);
+    x1_xheap_pop();
+    x1_classDB[2] = 0;
+    x1_xheap_push();
+    load_native_classes();
+    CHECK_INT(x1_xheap_used(), mark);
+    free_volume(&volume);
+}
+
+/* ---- game.x1.fix.utic_card_question ---- */
+
+static unsigned char window_text[2048];
+
+/* Runs a method of ST1059 that prints one of the scene's texts, in the interpreter, with an empty window. Returns the
+ * number of converted bytes that the print left in the window's queue. */
+static int print_scene_text(JavaClass *clazz, void *scene, const char *name, const char *descriptor,
+                            const char *field_name) {
+    JavaMethod *method = find_method(clazz, name, descriptor);
+    SceneField *field = (SceneField *)x1_lookupClassField(clazz, x1_loadConstString2(field_name, -1), 0);
+    VMSlot arguments[2];
+    VMSlot result;
+
+    memset(test_window, 0, sizeof(*test_window));
+    memset(window_text, 0, sizeof(window_text));
+    test_window->queue.buffer = window_text;
+    test_window->queue.size = sizeof(window_text);
+    test_window->queue.limit = 400;
+    CHECK(method != 0 && field != 0);
+    if (!method || !field)
+        return 0;
+    memset(arguments, 0, sizeof(arguments));
+    x1_slotSetPtr(&arguments[0], scene);
+    arguments[1].i = *(int *)((char *)scene + field->location.offset);
+    CHECK(arguments[1].i != 0);
+    default_vm->method = method; /* the thread's first frame runs its own method (x1_script_debug.h) */
+    CHECK(!(call(method, arguments, &result) & JTHREAD_FLAG_FAULTED));
+    default_vm->method = 0;
+    return test_window->queue.tail;
+}
+
+/* How often the converted tags stand in the queue, and whether they are its end. */
+static int count_tags(const unsigned char *tags, int size, int length, int *at_end) {
+    int count = 0;
+
+    *at_end = 0;
+    for (int at = 0; at + size <= length; at++) {
+        if (memcmp(window_text + at, tags, (size_t)size) == 0) {
+            count++;
+            *at_end = at + size == length;
+        }
+    }
+    return count;
+}
+
+static void test_utic_question(void) {
+    ZcfgRegistry *registry = zcfg_registry_create();
+    unsigned char tags[64];
+    TestVolume volume;
+    JavaClass *clazz;
+    VMSlot arguments[1];
+    VMSlot result;
+    void *scene;
+    int tags_size, shown, length, reported, at_end;
+
+    if (!load_volume(&volume, "data\\scene\\ST1059.evt")) {
+        CHECK(!"ST1059.evt loads");
+        zcfg_registry_destroy(registry);
+        return;
+    }
+    x1_classDB[2] = volume.reference;
+    test_window = x1_script_record_alloc(sizeof(*test_window), "test window");
+    clazz = load_class("ST1059");
+    scene = clazz ? x1_newObject(clazz) : 0;
+    CHECK(test_window != 0 && scene != 0);
+    if (test_window && scene) {
+        memset(arguments, 0, sizeof(arguments));
+        x1_slotSetPtr(&arguments[0], scene);
+        CHECK(!(call(find_method(clazz, "<init>", "()V"), arguments, &result) & JTHREAD_FLAG_FAULTED));
+        memset(tags, 0, sizeof(tags));
+        x1_MSG_convert(tags, sizeof(tags), "/[waitkey(64)]/[close()]", -1);
+        tags_size = (int)strlen((const char *)tags);
+        CHECK(tags_size > 0);
+
+        /* As the original: the question has no end, which is reported. */
+        x1_options_register(registry);
+        reported = reports[ZDBG_KIND_ORIGINAL_BUG];
+        shown = print_scene_text(clazz, scene, "DefaultMenu", "([Ljava/lang/String;)I", "Q_ROOM4_CARDKEY");
+        CHECK(shown > tags_size);
+        CHECK_INT(count_tags(tags, tags_size, shown, &at_end), 0);
+        CHECK_INT(reports[ZDBG_KIND_ORIGINAL_BUG], reported + 1);
+
+        /* With the option the same text gets the wait and the close, once, and nothing is reported. */
+        CHECK(zcfg_set_from_text(zcfg_find(registry, "game.x1.fix.utic_card_question"), "true") == Z_OK);
+        length = print_scene_text(clazz, scene, "DefaultMenu", "([Ljava/lang/String;)I", "Q_ROOM4_CARDKEY");
+        CHECK_INT(length, shown + tags_size);
+        CHECK_INT(count_tags(tags, tags_size, length, &at_end), 1);
+        CHECK(at_end);
+        CHECK_INT(reports[ZDBG_KIND_ORIGINAL_BUG], reported + 1);
+
+        /* A text that closes its window already, as a mod may give the question, gets no second end. */
+        length = print_scene_text(clazz, scene, "DefaultMenu", "([Ljava/lang/String;)I", "CardReader2");
+        CHECK_INT(count_tags(tags, tags_size, length, &at_end), 1);
+        CHECK(at_end);
+        /* The question printed by another method of the scene is left alone. */
+        length = print_scene_text(clazz, scene, "DefaultTalk", "([Ljava/lang/String;)V", "Q_ROOM4_CARDKEY");
+        CHECK_INT(length, shown);
+        CHECK_INT(reports[ZDBG_KIND_ORIGINAL_BUG], reported + 1);
+        x1_options_register(0);
+    }
+    zcfg_registry_destroy(registry);
+    x1_xheap_pop();
+    x1_classDB[2] = 0;
+    x1_xheap_push();
+    load_native_classes();
+    free_volume(&volume);
+}
+
 static ZpkPack *pack;
 
 void x1_ControlEntry(void *argument) {
@@ -1160,6 +1339,8 @@ void x1_ControlEntry(void *argument) {
     test_scenes();
     test_static_initialiser();
     test_damaged_volume();
+    test_beach_exit_patch();
+    test_utic_question();
     test_extremes(pack);
     printf("reports: %d invariant, %d limit, %d original bug. Last: %s\n", reports[0], reports[1], reports[2],
            last_report);

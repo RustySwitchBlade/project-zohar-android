@@ -46,7 +46,7 @@ X3SndStream *x3_soundSlotStream(int soundSlotNumber) {
 SoundSlot *x3_soundSlotGet(int soundSlotNumber) {
     SoundSlot *soundSlot;
 
-    if (soundSlotNumber >= SOUND_SLOT_RECORDS) {
+    if (soundSlotNumber < 0 || soundSlotNumber >= SOUND_SLOT_RECORDS) {
         return 0;
     }
     soundSlot = &x3_gSoundRecordBlock.soundSlotRecords[soundSlotNumber];
@@ -288,6 +288,8 @@ void x3_seBankInstall(int id, void *bankAddress) {
         if (bankStart < bankEnd) {
             if (x3_gSoundRecordBlock.layoutMode == 0) {
                 if (slot < groupFirstSlot || groupLastSlot < slot) {
+                    groupFirstSlot = -1;
+                    groupLastSlot = -1;
                     for (i = 0; x3_soundBankGroups[i] != 0; i += SOUND_BANK_MODE_2) {
                         firstGroupSlot = x3_soundBankGroups[i];
                         if (slot >= firstGroupSlot) {
@@ -299,8 +301,12 @@ void x3_seBankInstall(int id, void *bankAddress) {
                             }
                         }
                     }
-                    for (i = groupFirstSlot; i <= groupLastSlot; i++) {
-                        x3_soundBankSlotRelease(i);
+                    if (groupFirstSlot >= 0) {
+                        for (i = groupFirstSlot; i <= groupLastSlot; i++) {
+                            x3_soundBankSlotRelease(i);
+                        }
+                    } else {
+                        x3_soundBankSlotRelease(slot);
                     }
                 }
             } else {
@@ -876,7 +882,7 @@ void *x3_soundWorkSource(s32 soundSlotNumber, void *workBuffer, s32 workBufferSi
     SoundSlot *soundSlot;
     requestBuffer = workBuffer;
     requestSize = workBufferSize;
-    isValidSlot = soundSlotNumber < 4;
+    isValidSlot = soundSlotNumber >= 0 && soundSlotNumber < 4;
     if (isValidSlot != 0) {
         soundSlot = &x3_gSoundRecordBlock.soundSlotRecords[soundSlotNumber];
         if ((requestBuffer != 0) && (requestSize == 0)) {

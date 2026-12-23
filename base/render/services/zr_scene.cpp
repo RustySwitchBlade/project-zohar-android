@@ -17,6 +17,7 @@
 #include "zohar/zr_scene.h"
 #include "zohar/zr_views.h"
 
+#include "zr_effects_internal.h"
 #include "zr_scene_history.h"
 #include "zr_step_scan.h"
 #include "zr_contact.h"
@@ -45,6 +46,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include <imgui.h>
@@ -198,6 +200,7 @@ struct Block {
     float local_max[3] = {0, 0, 0};
     bool bounds_valid = false;
     bool skin_bounds_valid = false;
+    bool animates = false; /* a run shows a material with a texture animation (computed in parse_model) */
     uint32_t skin_max_bone = 0;
     float skin_weight_slack = 0.0f;
     std::vector<BoneBound> skin_bones;
@@ -581,6 +584,8 @@ bool parse_model(ZrModel &m, const char *&error) {
                 error = "a run lies outside the vertices of its block";
                 return false;
             }
+            if (m.materials[run.material].frame_count != 0)
+                b.animates = true;
         }
         for (int k = 0; k < 8; k++) {
             if (!(o.arrays & kArrays[k].bit))
@@ -931,7 +936,10 @@ struct Scene {
         struct Cascade {
             float radius = 0, x = 0, y = 0, z = 0; /* the centre in the light's axes, x and y in whole texels */
             float nearest = 0;                     /* the light's side of the nearest caster */
+            bool has_casters = false;
+            float caster_min_x = 0, caster_max_x = 0, caster_min_y = 0, caster_max_y = 0, caster_min_z = 0;
         } cascade[zr_shadow::kCascades];
+        std::unordered_set<uint64_t> receiver_seen;
         struct ShadowRange {
             uint32_t first, count;
             ZrImage *image;
@@ -952,7 +960,13 @@ struct Scene {
     std::vector<uint32_t> card_item_records;
     uint64_t sequence = 0;
     uint64_t logic = 0; /* the logic frames counted when the frame began (zrt_clock_frame_count) */
+    bool debug_stats = false;
+    bool collect_records = false;
+    bool want_motion = false;
 };
+
+/* -1 auto (follows zr_gpu_pass_timing_state(): on until pass timing is turned off), 0 off, 1 on. */
+std::atomic<int> g_scene_debug_stats{-1};
 
 /* The items of the newest complete frame, for the inspector, and the scenes of freed frames,
  * kept with their work arrays for the next frames. */
@@ -1020,8 +1034,17 @@ void destroy_scene(void *data) {
         zr_vstage::defer(scene->card_context, std::move(d));
         publish_ready(scene->card_context, false);
     } else {
+        if (scene->card_context)
+            publish_ready(scene->card_context, false);
         d.state = 0;
         publish(d);
+        /* Recycle last_frame's old vector capacities back into scene before returning it to spare. */
+        scene->records.swap(d.records);
+        scene->light_sets.swap(d.light_sets);
+        scene->view_depths.swap(d.views);
+        scene->records.clear();
+        scene->light_sets.clear();
+        scene->view_depths.clear();
     }
     {
         std::lock_guard<std::mutex> lock(last_frame.mutex);
@@ -1071,6 +1094,10 @@ Scene *scene_of(ZrFrame *f) {
         scene->shadow.out = nullptr;
         scene->card_view = -1;
         scene->card_serial = 0;
+        scene->debug_stats = zr_scene_debug_stats() != 0;
+        zr_views::State *views = zr_frame_views(zr_frame_context(f));
+        scene->collect_records = scene->debug_stats || (views && zr_views::level(views) == zr_views::kFrame);
+        scene->want_motion = zr_frame_wants_motion(f);
         scene->card_context = card;
         scene->sequence = frame_sequence.fetch_add(1) + 1;
         scene->logic = zrt_clock_frame_count();
@@ -2386,14 +2413,23 @@ void stage_facing_drop(const StageInput &in, uint32_t count, uint8_t *skip) {
 
 /* Marks in skip the triangles with a vertex that stage_positions kept beyond the original's clip
  * volume (beyond bit 0) unless:
- *   (a) the triangle lies flat in the world (world normal within 45 degrees of vertical), except
- *       when it has a vertex behind the camera (w <= 0, beyond bit 4) and lies wholly above the
- *       camera's world Y (so overhead prop/ceiling faces crossing w = 0 are dropped while ground
- *       below the camera and positive-w overhead panels stay kept), OR
- *   (b) all 3 vertices lie strictly on one side (all clip.x < 0 or all clip.x > 0, beyond bits 2/3)
+ *   (a) keep_sloped is set and the triangle is sloped/non-vertical (world.x^2 + world.z^2 <=
+ *       4 * world.y^2, within ~63.4 degrees of horizontal, e.g. sloped cockpit canopies and water,
+ *       while keeping dead-vertical walls/holograms like MC_ELS01 holo01 subject to the guard), OR
+ *   (b) the triangle lies flat in the world (world normal within 45 degrees of vertical), except
+ *       when it has a vertex behind the camera (w <= 0, beyond bit 4) and fails the upward ground
+ *       clearance check: it is dropped if it faces downward in the world (e.g. a ceiling as in
+ *       Episode I's ev1071 MC_VOK02 ten002), lies wholly above the camera's world Y (e.g. ev3062
+ *       MC_KUK02 polySurface361F), lies on/behind the camera side of its plane (signed distance
+ *       <= 0), or rises above the camera's world Y while the camera sits within 0.25 world units
+ *       of its plane (e.g. a sloped console cutting across the lens as in ev2380 MC_UTK03
+ *       polySurface33085). Upward-facing ground below the camera, uphill ramps with >= 0.25
+ *       clearance above their plane, and positive-w panels stay kept, OR
+ *   (c) all 3 vertices lie strictly on one side (all clip.x < 0 or all clip.x > 0, beyond bits 2/3)
  *       and either all 3 vertices are only horizontally outside the clip volume (beyond bit 1) or
  *       its camera-space geometric normal faces sideways (n_cam.x^2 > n_cam.z^2). */
-void stage_ground_guard(const StageInput &in, uint32_t count, const uint16_t *beyond, uint8_t *skip) {
+void stage_ground_guard(const StageInput &in, uint32_t count, const uint16_t *beyond, uint8_t *skip,
+                        bool keep_sloped = false) {
     const float *w = in.world;
     const float *m = in.clip_matrix;
     const float lx2 = (m[0] * m[0] + m[4] * m[4]) + m[8] * m[8];
@@ -2415,15 +2451,33 @@ void stage_ground_guard(const StageInput &in, uint32_t count, const uint16_t *be
         float world[3];
         for (int c = 0; c < 3; c++)
             world[c] = (n[0] * w[c] + n[1] * w[3 + c]) + n[2] * w[6 + c];
-        if (world[0] * world[0] + world[2] * world[2] <= world[1] * world[1]) {
+        const float horiz2 = world[0] * world[0] + world[2] * world[2];
+        const float vert2 = world[1] * world[1];
+        if (keep_sloped && horiz2 <= 4.0f * vert2)
+            continue;
+        if (horiz2 <= vert2) {
             if (!((b0 | b1 | b2) & 0x10u) || !(in.view->camera.flags & ZR_VIEW_CAMERA_VALID))
                 continue;
-            const float wy0 = ((p0[0] * w[1] + p0[1] * w[4]) + p0[2] * w[7]) + w[10];
-            const float wy1 = ((p1[0] * w[1] + p1[1] * w[4]) + p1[2] * w[7]) + w[10];
-            const float wy2 = ((p2[0] * w[1] + p2[1] * w[4]) + p2[2] * w[7]) + w[10];
-            const float cam_y = in.view->camera.position[1];
-            if (!(wy0 > cam_y && wy1 > cam_y && wy2 > cam_y))
-                continue;
+            const bool downward = (i & 1u) ? (world[1] > 0.0f) : (world[1] < 0.0f);
+            if (!downward) {
+                const float wy0 = ((p0[0] * w[1] + p0[1] * w[4]) + p0[2] * w[7]) + w[10];
+                const float wy1 = ((p1[0] * w[1] + p1[1] * w[4]) + p1[2] * w[7]) + w[10];
+                const float wy2 = ((p2[0] * w[1] + p2[1] * w[4]) + p2[2] * w[7]) + w[10];
+                const float *cam = in.view->camera.position;
+                const float cam_y = cam[1];
+                const bool above = wy0 > cam_y && wy1 > cam_y && wy2 > cam_y;
+                if (!above) {
+                    const float wx0 = ((p0[0] * w[0] + p0[1] * w[3]) + p0[2] * w[6]) + w[9];
+                    const float wz0 = ((p0[0] * w[2] + p0[1] * w[5]) + p0[2] * w[8]) + w[11];
+                    const float sign = (i & 1u) ? -1.0f : 1.0f;
+                    const float ox = sign * world[0], oy = sign * world[1], oz = sign * world[2];
+                    const float dot = ((cam[0] - wx0) * ox + (cam[1] - wy0) * oy) + (cam[2] - wz0) * oz;
+                    const bool below_all = wy0 <= cam_y && wy1 <= cam_y && wy2 <= cam_y;
+                    const float len2 = horiz2 + vert2;
+                    if (dot > 0.0f && (below_all || 0.0625f * len2 <= dot * dot))
+                        continue;
+                }
+            }
         }
         if (all & (4u | 8u)) {
             const float nx = (n[0] * m[0] + n[1] * m[4]) + n[2] * m[8];
@@ -2809,9 +2863,11 @@ uint32_t card_add_view(zr_vstage::Frame &cf, const ZrViewParams &view) {
     uint32_t *w = &cf.views[at];
     card_put(w, view.screen_scale, 3);
     card_put(w + 3, view.screen_offset, 3);
-    /* The draw origin as stage_positions takes it. */
+    /* The draw origin as stage_positions takes it, followed by the view's world camera position. */
     w[6] = static_cast<uint32_t>(static_cast<int32_t>(view.draw_origin[0] * 16.0f));
     w[7] = static_cast<uint32_t>(static_cast<int32_t>(view.draw_origin[1] * 16.0f));
+    card_put(w + 8, view.camera.position, 3);
+    w[11] = 0u;
     return index;
 }
 
@@ -2887,12 +2943,13 @@ uint32_t card_add_light(zr_vstage::Frame &cf, const ZrLightParams *lights) {
 }
 
 uint32_t card_add_item(zr_vstage::Frame &cf, const StageInput &in, uint32_t view, uint32_t sides,
-                       const CardItem &ci) {
+                       const CardItem &ci, bool want_motion = true) {
     using namespace zr_vstage;
     const uint32_t index = static_cast<uint32_t>(cf.items.size() / kItemWords);
     const size_t at = cf.items.size();
     cf.items.resize(at + kItemWords, 0);
-    cf.previous.push_back(kNone);
+    if (want_motion)
+        cf.previous.push_back(kNone);
     const bool front_programs = in.family == ZR_FAMILY_ADD && in.sides == ZR_SIDES_FRONT;
     const bool camera_valid = in.view && (in.view->camera.flags & ZR_VIEW_CAMERA_VALID) != 0;
     const float cam_y = camera_valid ? in.view->camera.position[1] : 0.0f;
@@ -3049,7 +3106,7 @@ uint32_t card_add_material(zr_vstage::Frame &cf, const StageInput &in) {
  * 3 for the second strip of a routine of the six-light program, 0 without a second strip. */
 CardPlace card_add_run(zr_vstage::Frame &cf, uint32_t item, const CardBlock &cb, uint32_t local, uint32_t n,
                        const StageInput &in, uint32_t material_index, uint32_t sides, uint32_t family,
-                       uint32_t variant, uint32_t second_kind, bool keep_beyond = false) {
+                       uint32_t variant, uint32_t second_kind, bool keep_beyond = false, bool keep_sloped = false) {
     using namespace zr_vstage;
     const uint32_t r = static_cast<uint32_t>(cf.runs.size() / kRunWords);
     const uint32_t first = cf.vertices;
@@ -3064,7 +3121,8 @@ CardPlace card_add_run(zr_vstage::Frame &cf, uint32_t item, const CardBlock &cb,
     w[kRunMaterial] = material_index;
     const uint32_t face_mode =
         sides == ZR_SIDES_BOTH ? 0u : (in.skinned || cb.face_normals == kNone) ? 2u : 1u;
-    w[kRunModes] = face_mode | second_kind << 2 | (keep_beyond ? kRunKeepBeyond : 0u);
+    w[kRunModes] =
+        face_mode | second_kind << 2 | (keep_beyond ? kRunKeepBeyond : 0u) | (keep_sloped ? kRunKeepSloped : 0u);
     w[kRunSecond] = kNone;
     if (second_kind) {
         /* The second vertices lie beside the main ones: the second vertex of main vertex v is v among
@@ -3957,6 +4015,7 @@ struct PreparedRun {
     float emboss_scale = 0.0f;
     float depth_offset = 0.0f;
     bool keep_beyond = false;
+    bool keep_sloped = false;
     bool third = false;
     uint32_t run = 0; /* the index of the run in its block */
     /* The ranges of the alpha bytes of the strip and of its second strip on the card (card_alpha_range),
@@ -4047,6 +4106,143 @@ bool scenery_run(const ZrDrawItem &item, ZrTextureSet *set, const PreparedRun &p
            !(item.flags & ZR_ITEM_STATE_TEXTURE) && pr.linear && set && pr.image_index < set->images.size();
 }
 
+/* Materializes >= 2 uncreated replaced images of a bound texture set in parallel across worker
+ * threads, avoiding single-threaded decode/I/O hitches on high-resolution mod packs. */
+void prewarm_bound_images(ZrTextureSet *set, const BoundSet *bound) {
+    if (!set || !set->context || !bound || !zr_context_images_named(set->context) ||
+        set->made >= set->images.size())
+        return;
+    std::vector<uint32_t> pending;
+    for (uint32_t idx : bound->images) {
+        if (idx < set->images.size() && !set->images[idx].image)
+            pending.push_back(idx);
+    }
+    if (pending.size() < 2)
+        return;
+    std::sort(pending.begin(), pending.end());
+    pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
+    if (pending.size() < 2)
+        return;
+    if (!set->bytes.data) {
+        if (!set->fs || !open_twin_by_key(set->fs, set->source_key, set->bytes, "texture set"))
+            return;
+        note_resident_set(set);
+    } else {
+        touch_resident_set(set);
+    }
+    std::vector<uint32_t> created;
+    created.reserve(pending.size());
+    for (uint32_t idx : pending) {
+        ZrTextureSet::Image &image = set->images[idx];
+        image.image = image.levels > 0
+                          ? zr_image_create_levels(set->context, static_cast<int>(image.width),
+                                                   static_cast<int>(image.height), static_cast<int>(image.levels) + 1)
+                          : zr_image_create(set->context, static_cast<int>(image.width), static_cast<int>(image.height));
+        if (image.image)
+            created.push_back(idx);
+    }
+    if (created.empty())
+        return;
+    const size_t hw = std::max<size_t>(std::thread::hardware_concurrency(), 2u);
+    const size_t workers = std::min<size_t>(created.size(), std::min<size_t>(hw, 8u));
+    std::atomic<size_t> next{0};
+    auto run_worker = [&]() {
+        for (;;) {
+            const size_t pos = next.fetch_add(1, std::memory_order_relaxed);
+            if (pos >= created.size())
+                break;
+            const uint32_t idx = created[pos];
+            const ZrTextureSet::Image &image = set->images[idx];
+            char window[160];
+            std::snprintf(window, sizeof(window), "base 0x%X width %u format 0x%02X x %u y %u palette 0x%X",
+                          image.base_block, image.buffer_width, image.pixel_format, image.x, image.y,
+                          image.palette_block);
+            const ZrTwinImage twin = {set->path.empty() ? nullptr : set->path.c_str(), static_cast<int>(idx), window};
+            zr_image_update_twin(image.image, set->bytes.data + image.offset, &twin);
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(workers - 1);
+    for (size_t t = 1; t < workers; t++)
+        threads.emplace_back(run_worker);
+    {
+        /* Match the default IEEE-754 float environment of worker threads so parallel decode is deterministic. */
+        std::fenv_t saved_env = {};
+        std::fegetenv(&saved_env);
+        std::fesetenv(FE_DFL_ENV);
+        run_worker();
+        std::fesetenv(&saved_env);
+    }
+    for (std::thread &t : threads)
+        t.join();
+    set->made += created.size();
+    release_made_set(set);
+}
+
+/* Generates mipmap chains for >= 2 replaced scenery images in parallel under video.mipmaps "scenery". */
+void prewarm_scenery_levels(const Scene &scene, const ZrDrawItem &item, ZrTextureSet *set,
+                            const std::vector<PreparedRun> &runs) {
+    if (scene.mipmaps != ZR_MIPMAPS_SCENERY || item.owner != 0 ||
+        (item.role != ZR_ROLE_MAIN && item.role != ZR_ROLE_DEPTH_PREPASS) || (item.flags & ZR_ITEM_STATE_TEXTURE) ||
+        !set || !set->context || !zr_context_images_named(set->context))
+        return;
+    struct PendingMip {
+        uint32_t index;
+        int alpha_reference;
+    };
+    std::vector<PendingMip> pending;
+    for (const PreparedRun &pr : runs) {
+        if (!pr.linear || pr.image_index >= set->images.size())
+            continue;
+        const ZrTextureSet::Image &img = set->images[pr.image_index];
+        if (!img.image || img.levels > 0 || img.generated)
+            continue;
+        bool seen = false;
+        for (const PendingMip &pm : pending) {
+            if (pm.index == pr.image_index) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen)
+            pending.push_back({pr.image_index, pr.alpha_reference});
+    }
+    if (pending.size() < 2)
+        return;
+    std::vector<uint8_t> replaced(pending.size(), 0);
+    const size_t hw = std::max<size_t>(std::thread::hardware_concurrency(), 2u);
+    const size_t workers = std::min<size_t>(pending.size(), std::min<size_t>(hw, 8u));
+    std::atomic<size_t> next{0};
+    auto run_worker = [&]() {
+        for (;;) {
+            const size_t pos = next.fetch_add(1, std::memory_order_relaxed);
+            if (pos >= pending.size())
+                break;
+            const PendingMip pm = pending[pos];
+            if (zr_image_replaced_levels(set->images[pm.index].image, pm.alpha_reference))
+                replaced[pos] = 1;
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(workers - 1);
+    for (size_t t = 1; t < workers; t++)
+        threads.emplace_back(run_worker);
+    {
+        /* Match the default IEEE-754 float environment of worker threads so parallel mipgen is deterministic. */
+        std::fenv_t saved_env = {};
+        std::fegetenv(&saved_env);
+        std::fesetenv(FE_DFL_ENV);
+        run_worker();
+        std::fesetenv(&saved_env);
+    }
+    for (std::thread &t : threads)
+        t.join();
+    for (size_t i = 0; i < pending.size(); i++) {
+        if (replaced[i])
+            set->images[pending[i].index].generated = true;
+    }
+}
+
 /* The levels of a run's draw (zr_frame_scene_texture_levels): the original's, with the view's factor on
  * q, or for scenery (scenery_run) under video.mipmaps "scenery" or video.anisotropy the card's own, which
  * keeps level 0 as the original samples it wherever the texture is not drawn at less than half its size
@@ -4080,7 +4276,7 @@ struct PreparedItem {
     /* The stage's input of the item before its picture's values and its runs. */
     StageInput in = {};
     bool skinned = false, mirror = false, blend_colors = false, blend_shape = false, six_split = false,
-         raw_point_normals = false, pixel_lit = false, samples_texture = false;
+         raw_point_normals = false, pixel_lit = false, samples_texture = false, any_surface_blend = false;
     int shape_lanes = 4;
     ColorProgram card_program = kProgramLight;
     /* The record's image and texture flag, from the first run. */
@@ -4192,6 +4388,16 @@ struct InputMatch {
     }
 };
 
+/* The material whose texture a run shows: for a material with a texture animation, the frame of the
+ * logic frame, one frame per logic frame from the first, so that it plays at the same pace at
+ * every frame rate. */
+uint32_t shown_material(const ZrModel *model, uint32_t material, uint64_t logic) {
+    const Material &m = model->materials[material];
+    if (m.frame_count == 0)
+        return material;
+    return m.frame_first + static_cast<uint32_t>(logic % m.frame_count);
+}
+
 /* Gives to w the bytes of everything prepare_item reads of the item and the scene: the fields that
  * tell items apart most often first, and of the tables by material, the entries of the materials
  * of the block's runs. */
@@ -4228,6 +4434,11 @@ template <typename Sink> void prepare_inputs(const Scene &scene, const ZrDrawIte
     w.value(item.flat_color);
     w.bytes(item.multiply_color, sizeof(item.multiply_color));
     w.value(item.transparency);
+    /* The frame each texture animation shows changes the item's textures: the frames, not the logic frame,
+     * so that the set-up of a frame is taken again when the animation comes back to it. */
+    if (const Block &block = item.model->blocks[item.block]; block.animates)
+        for (uint32_t r = 0; r < block.info.run_count; r++)
+            w.value(shown_material(item.model, item.model->runs[block.info.first_run + r].material, scene.logic));
     if (item.projection)
         w.value(item.projection->kind);
     if (const ZrHighlightParams *h = item.highlight) {
@@ -4273,6 +4484,12 @@ template <typename Sink> void prepare_inputs(const Scene &scene, const ZrDrawIte
             w.value(program);
         }
     }
+}
+
+/* Blends that draw a surface over the picture rather than adding to, subtracting from, or
+ * darkening it: opaque, normal alpha blend, and fixed alpha blend. */
+bool surface_blend(uint8_t blend) {
+    return blend == ZR_BLEND_NONE || blend == ZR_BLEND_NORMAL || blend == ZR_BLEND_FIXED;
 }
 
 /* What every state of the item's runs takes from the item and the view. */
@@ -4414,7 +4631,7 @@ void prepare_item(const Scene &scene, const ZrDrawItem &item, PreparedItem &p) {
         in.flat = true;
         in.flat_color = item.flat_color;
     }
-    p.mirror = (item.flags & ZR_ITEM_MIRROR_Y) && skinned && face_skinned && sides != ZR_SIDES_BOTH;
+    p.mirror = (item.flags & ZR_ITEM_MIRROR_Y) && skinned && face_skinned;
     /* Per-pixel lighting takes over the light of the lit programs of the four families that draw
      * the picture, for a block with normals and an item whose lights are a set of the scene. The
      * others keep the vertex stage's: the vertex color programs (the map's light is in its colors),
@@ -4455,6 +4672,8 @@ void prepare_item(const Scene &scene, const ZrDrawItem &item, PreparedItem &p) {
     const BoundSet *bound = item.texture_set && (samples_texture || variant == ZR_VARIANT_REFLECTION)
                                 ? bound_set(model, item.texture_set)
                                 : nullptr;
+    if (bound)
+        prewarm_bound_images(item.texture_set, bound);
     p.card_program = card_program(variant, (arrays & ZR_ARRAY_NORMALS) != 0);
     /* The ranges of the alpha bytes are those of a frame whose stage is on the card. */
     const bool ranges = scene.card_mode != ZR_VERTEX_STAGE_PRECISE && scene.card_mode != ZR_VERTEX_STAGE_COMPARE;
@@ -4519,6 +4738,7 @@ void prepare_item(const Scene &scene, const ZrDrawItem &item, PreparedItem &p) {
         in.distance_fade[0] = vertex_color_routines && routine ? routine->distance_fade[0] : 0.0f;
         in.distance_fade[1] = vertex_color_routines && routine ? routine->distance_fade[1] : 0.0f;
         pr.keep_beyond = routine && routine->keep_beyond != 0;
+        pr.keep_sloped = (item.flags & ZR_ITEM_KEEP_SLOPED) != 0;
         for (int k = 0; k < 2; k++)
             in.second_scale[k] = six ? six->second_scale[k] : 1.0f;
         if (n < 3)
@@ -4528,11 +4748,12 @@ void prepare_item(const Scene &scene, const ZrDrawItem &item, PreparedItem &p) {
         in.u_scale = in.v_scale = 1.0f;
         in.u_offset = in.v_offset = 0.0f;
         if (samples_texture) {
-            const Window &w = material.texture;
+            const uint32_t shown = shown_material(model, run.material, scene.logic);
+            const Window &w = model->materials[shown].texture;
             ZrImage *image = nullptr;
             uint32_t index = kNone;
             if (w.mode != 0 && bound) {
-                index = bound->images[run.material * 2ull];
+                index = bound->images[shown * 2ull];
                 if (index != kNone)
                     image = zr_texture_set_image(item.texture_set, index);
             }
@@ -4775,6 +4996,21 @@ void prepare_item(const Scene &scene, const ZrDrawItem &item, PreparedItem &p) {
     }
     /* The runs take their own values: the item's input keeps those of no run. */
     std::memcpy(in.multiply_color, item.multiply_color, sizeof(in.multiply_color));
+    /* Items whose active runs all add to, subtract from, or darken the picture (e.g. additive rain,
+     * fog, and glow models whose per-material blend lives in material_states) neither receive
+     * dynamic shadows nor need per-pixel lighting: let the vertex stage light them. */
+    bool any_surface = false;
+    for (const PreparedRun &run : p.runs) {
+        if (!run.none && run.n >= 3 && surface_blend(run.state.blend)) {
+            any_surface = true;
+            break;
+        }
+    }
+    p.any_surface_blend = any_surface;
+    if (!any_surface) {
+        p.pixel_lit = false;
+        in.pixel_light = false;
+    }
 }
 
 /* The check of the kept set-ups (ZOHAR_SCENE_PREPARE_CHECK=1): every item taken from the block's
@@ -4833,6 +5069,7 @@ void prepare_check(const Scene &scene, const ZrDrawItem &item, const PreparedIte
                 again.blend_colors == kept.blend_colors && again.blend_shape == kept.blend_shape &&
                 again.six_split == kept.six_split && again.raw_point_normals == kept.raw_point_normals &&
                 again.pixel_lit == kept.pixel_lit && again.samples_texture == kept.samples_texture &&
+                again.any_surface_blend == kept.any_surface_blend &&
                 again.shape_lanes == kept.shape_lanes && again.card_program == kept.card_program &&
                 again.record_image == kept.record_image && again.record_textured == kept.record_textured;
     for (size_t r = 0; same && r < again.runs.size(); r++)
@@ -5042,10 +5279,7 @@ bool item_frustum_culled(const ZrFrame *f, const Scene &scene, const ZrDrawItem 
             }
         }
         const bool face_skinned = family == ZR_FAMILY_ENV || family == ZR_FAMILY_ADD_ENV;
-        uint32_t sides = family == ZR_FAMILY_PROREAL ? static_cast<uint32_t>(ZR_SIDES_BOTH) : item.sides;
-        if (sides > ZR_SIDES_BACK)
-            sides = ZR_SIDES_BOTH;
-        if ((item.flags & ZR_ITEM_MIRROR_Y) && face_skinned && sides != ZR_SIDES_BOTH) {
+        if ((item.flags & ZR_ITEM_MIRROR_Y) && face_skinned) {
             const double y0 = bmin[1], y1 = bmax[1];
             bmin[1] = -y1;
             bmax[1] = -y0;
@@ -5061,6 +5295,8 @@ bool item_frustum_culled(const ZrFrame *f, const Scene &scene, const ZrDrawItem 
     return aabb_outside_frustum(scene.view, space_w, space_h, clip_matrix, bmin, bmax);
 }
 
+void record_shadow_receiver(ZrFrame *f, Scene &scene, ZrModel *model, const Block &block, const ZrDrawItem &item);
+
 void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
     ZrSceneStats &stats = scene.stats;
     stats.items++;
@@ -5068,23 +5304,24 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
     const uint32_t family = item.family;
     if (family < ZR_FAMILY_COUNT)
         stats.items_by_family[family]++;
-    ZrSceneItemRecord local_record;
-    ZrSceneItemRecord *record = &local_record;
-    if (scene.records.size() < ZR_SCENE_RECORD_LIMIT) {
+    ZrSceneItemRecord *record = nullptr;
+    if (scene.collect_records && scene.records.size() < ZR_SCENE_RECORD_LIMIT) {
         scene.records.emplace_back();
         record = &scene.records.back();
+        fill_record(*record, item);
     }
-    fill_record(*record, item);
-    zr_frame_scene_item(f, record == &local_record ? -1 : static_cast<int32_t>(record - scene.records.data()),
+    zr_frame_scene_item(f, record ? static_cast<int32_t>(record - scene.records.data()) : -1,
                         static_cast<int>(family));
     if (!model || item.block >= model->blocks.size()) {
         stats.items_skipped++;
         return;
     }
     const Block &block = model->blocks[item.block];
-    std::memcpy(record->model_name, model->info.name, sizeof(record->model_name));
-    std::memcpy(record->block_name, block.info.name, sizeof(record->block_name));
-    record->joint_mode = static_cast<uint8_t>(block.info.joint_mode);
+    if (record) {
+        std::memcpy(record->model_name, model->info.name, sizeof(record->model_name));
+        std::memcpy(record->block_name, block.info.name, sizeof(record->block_name));
+        record->joint_mode = static_cast<uint8_t>(block.info.joint_mode);
+    }
     float clip_matrix[16];
     if (item.part_matrix)
         matrix_multiply(clip_matrix, item.part_matrix, scene.view.clip_matrix);
@@ -5142,9 +5379,7 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
      * color is its vertices'. */
     uint32_t shade_record = 0;
     const bool receives = scene.shadow.active && item.role == ZR_ROLE_MAIN && !silhouette && !drop && !proreal &&
-                          !in.flat &&
-                          (item.state.blend == ZR_BLEND_NONE || item.state.blend == ZR_BLEND_NORMAL ||
-                           item.state.blend == ZR_BLEND_FIXED);
+                          !in.flat && p.any_surface_blend;
     /* A character's or an object's surface lit by a set of the scene, or by lights of its own in the
      * six-light program, loses only what the key light gave it (ZR_GPU_LIGHT_SHADOW_SHARE): the set's
      * key light, or for the six-light program the key light of the shadow pass's set, which is light
@@ -5158,7 +5393,12 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
     ZrGpuLighting shade = {};
     uint32_t shade_material = kNone;
     uint16_t packed_contact = 0;
+    uint32_t lighting_shadow_flags = 0;
     if (receives) {
+        if (item.owner == 0 && item.transparency >= 0.99f && block.bounds_valid && scene.shadow.out &&
+            !scene.shadow.out->draws.empty()) {
+            record_shadow_receiver(f, scene, model, block, item);
+        }
         const uint32_t owner = shadow_owner_number(scene.shadow, item.owner);
         const uint32_t share_flags = share ? ZR_GPU_LIGHT_SHADOW_SHARE : 0u;
         /* The receivers of the contact shadows: the item's key, its object, and its flags: it loses only
@@ -5180,7 +5420,8 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
         }
         const uint32_t key = share ? static_cast<uint32_t>(key_light) : 0u;
         if (pixel_lit) {
-            lighting.flags |= ZR_GPU_LIGHT_SHADOW | share_flags;
+            lighting_shadow_flags = ZR_GPU_LIGHT_SHADOW | share_flags;
+            lighting.flags |= lighting_shadow_flags;
             lighting.shadow_owner = owner;
             lighting.shadow_key = key;
         } else {
@@ -5268,14 +5509,20 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
     /* The frame's records of the item's runs, made again only when a run's material differs from
      * the run's before it: the run itself and its highlight strip. */
     uint32_t lit_material = kNone, lit_run = 0, lit_highlight = 0;
-    auto light_run = [&](const PreparedRun &q) {
+    bool lit_receives = false;
+    auto light_run = [&](const PreparedRun &q, bool run_receives) {
         const uint32_t material = q.material;
-        if (material == lit_material)
+        if (material == lit_material && run_receives == lit_receives)
             return;
         run_input(q);
         lit_material = material;
+        lit_receives = run_receives;
         if (six_split)
             lighting_six(in, lighting);
+        if (run_receives)
+            lighting.flags |= lighting_shadow_flags;
+        else
+            lighting.flags &= ~(ZR_GPU_LIGHT_SHADOW | ZR_GPU_LIGHT_SHADOW_SHARE);
         /* The routines of the six-light program by material: the highlight of the first strip, and
          * the highlight strip. */
         /* The field program's environment routine has no highlight in its first strip, and the
@@ -5358,7 +5605,7 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
      * auxiliary target, which has no motion output. */
     zr_history::Previous previous;
     zr_history::Inputs now;
-    if (!silhouette) {
+    if (!silhouette && (scene.want_motion || zr_step_scan::on())) {
         now.clip = in.clip_matrix;
         now.part = item.part_matrix;
         now.screen = zr_history::screen_of(scene.view);
@@ -5366,7 +5613,8 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
         now.bone_count = skinned ? static_cast<uint32_t>(item.bone_count) : 0;
         now.shape_weight = blend_shape ? shape_weight : 0.0f;
         now.mirror = mirror;
-        previous = zr_history::note_item(scene.view, scene.view_continues, item.key, item.pass, now);
+        if (scene.want_motion)
+            previous = zr_history::note_item(scene.view, scene.view_continues, item.key, item.pass, now);
         if (zr_step_scan::on())
             zr_step_scan::item(item.key, item.pass, scene.view.camera.id, model->info.name, block.info.name, item.part_matrix,
                                now.bones, now.bone_count, now.shape_weight, item.uv_scroll, item.transparency,
@@ -5384,10 +5632,11 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
      * screen are those of the frame before. */
     const bool pose = previous.kind == zr_history::kMoved && same_pose(previous, now);
 
-    if (p.record_textured) {
+    if (record && p.record_textured) {
         record->image = p.record_image;
         record->textured = 1;
     }
+    prewarm_scenery_levels(scene, item, item.texture_set, p.runs);
     /* The card run whose draw is the frame's last command, with its second strip as a layer of it
      * or none: a run after it with the same draw continues that command (zr_frame_card_continue). */
     const PreparedRun *continued = nullptr;
@@ -5413,12 +5662,15 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
             continue;
         stats.runs++;
         stats.vertices_in += n;
-        record->strips++;
-        record->vertices += n;
+        if (record) {
+            record->strips++;
+            record->vertices += n;
+        }
         if (n < 3)
             continue;
         stats.triangles_in += n - 2;
-        record->triangles_in += n - 2;
+        if (record)
+            record->triangles_in += n - 2;
         stats.untextured_runs += pr.untextured;
         const PreparedRun *before = continued;
         const bool before_second = continued_second, before_layered = continued_layered;
@@ -5491,17 +5743,22 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
                     if (scene.card_view < 0)
                         scene.card_view = static_cast<int32_t>(card_add_view(cf, scene.view));
                     card_item = static_cast<int32_t>(
-                        card_add_item(cf, in, static_cast<uint32_t>(scene.card_view), sides, card_input));
-                    if (previous.kind == zr_history::kMoved)
+                        card_add_item(cf, in, static_cast<uint32_t>(scene.card_view), sides, card_input,
+                                      scene.want_motion));
+                    if (scene.want_motion && previous.kind == zr_history::kMoved) {
                         card_add_previous(cf, static_cast<uint32_t>(card_item), previous, pose, card_input);
+                        cf.motion = true;
+                    }
                     stats.items_card++;
-                    /* The card's counts of the item's triangles complete its record later. */
-                    scene.card_item_records.push_back(record == &local_record
-                                                          ? zr_vstage::kNone
-                                                          : static_cast<uint32_t>(record - scene.records.data()));
-                    if (!card_compare && cf.serial == 0) {
-                        cf.serial = zr_vstage::next_serial(zr_frame_vstage_context(zr_frame_context(f)));
-                        scene.card_serial = cf.serial;
+                    if (scene.collect_records) {
+                        /* The card's counts of the item's triangles complete its record later. */
+                        scene.card_item_records.push_back(
+                            record ? static_cast<uint32_t>(record - scene.records.data()) : zr_vstage::kNone);
+                        if (!card_compare && cf.serial == 0) {
+                            cf.count_triangles = true;
+                            cf.serial = zr_vstage::next_serial(zr_frame_vstage_context(zr_frame_context(f)));
+                            scene.card_serial = cf.serial;
+                        }
                     }
                 }
                 /* A third strip has the image of the second register set: a record of its own. */
@@ -5514,7 +5771,7 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
                 const CardPlace place =
                     card_add_run(cf, static_cast<uint32_t>(card_item), *card, local, n, in, card_material, run_sides,
                                  family, variant, second_strip ? (six_second ? 3u : reflect ? 2u : 1u) : 0u,
-                                 pr.keep_beyond);
+                                 pr.keep_beyond, pr.keep_sloped);
                 card_second = place.second;
                 cf.variant = scene.card_mode == ZR_VERTEX_STAGE_VERY_FAST ? zr_vstage::kNative : zr_vstage::kInteger;
                 cf.compare = card_compare;
@@ -5550,19 +5807,22 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
                     /* The ranges of the alpha bytes of the strip and its second strip (prepare_item). */
                     const int range[4] = {pr.range[0], pr.range[1], pr.range[2], pr.range[3]};
                     int left_out[2] = {0, 0};
+                    const bool run_receives = receives && surface_blend(state.blend);
                     zr_frame_scene_state(f, &state);
                     zr_frame_scene_surface_outputs(f, surface_outputs);
                     zr_frame_scene_reflect(f, pr.reflect_share);
-                    zr_frame_scene_contact(f, packed_contact);
+                    zr_frame_scene_contact(f, run_receives ? packed_contact : 0);
                     const ZrGpuTextureLevels levels = levels_for_run(scene, item, item.texture_set, pr);
                     zr_frame_scene_texture_levels(f, &levels);
                     if (pixel_lit && !emboss) {
-                        light_run(pr);
+                        light_run(pr, run_receives);
                         zr_frame_scene_lighting_number(f, lit_run);
                     }
-                    shade_run(pr);
-                    if (shade_record)
-                        zr_frame_scene_lighting_number(f, shade_record);
+                    if (run_receives) {
+                        shade_run(pr);
+                        if (shade_record)
+                            zr_frame_scene_lighting_number(f, shade_record);
+                    }
                     /* The second strip as the second layer of the run's draw where it can be, else as a
                      * draw of its own after it. The highlight strip is lit per pixel with its run, the
                      * reflection strip keeps the coordinates of its vertices. */
@@ -5670,7 +5930,7 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
             std::any_of(scene.beyond.begin(), scene.beyond.end(), [](uint16_t b) { return (b & 1u) != 0; })) {
             if (!skip)
                 scene.skip.assign(count, 0);
-            stage_ground_guard(in, count, scene.beyond.data(), scene.skip.data());
+            stage_ground_guard(in, count, scene.beyond.data(), scene.skip.data(), pr.keep_sloped);
             skip = scene.skip.data();
         }
         if (card_run) {
@@ -5721,10 +5981,12 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
         stats.triangles_rejected += rejected;
         stats.triangles_culled += culled;
         stats.triangles_out += n - 2 - rejected - culled;
-        record->triangles_out += n - 2 - rejected - culled;
+        if (record)
+            record->triangles_out += n - 2 - rejected - culled;
         if (scene.triangles.empty())
             continue;
-        record->drawn = 1;
+        if (record)
+            record->drawn = 1;
         /* What the extra outputs know of the vertices. The silhouette draws into an auxiliary
          * target, which has none. */
         const ZrGpuSurface *surface = nullptr;
@@ -5735,19 +5997,22 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
             stage_surface(in, count, scene.clip.data(), mirror, scene.surface.data());
             surface = scene.surface.data();
         }
+        const bool run_receives = receives && surface_blend(state.blend);
         zr_frame_scene_state(f, &state);
         zr_frame_scene_surface_outputs(f, surface_outputs);
         zr_frame_scene_reflect(f, pr.reflect_share);
-        zr_frame_scene_contact(f, packed_contact);
+        zr_frame_scene_contact(f, run_receives ? packed_contact : 0);
         const ZrGpuTextureLevels levels = levels_for_run(scene, item, item.texture_set, pr);
         zr_frame_scene_texture_levels(f, &levels);
         if (run_lit) {
-            light_run(pr);
+            light_run(pr, run_receives);
             zr_frame_scene_lighting_number(f, lit_run);
         }
-        shade_run(pr);
-        if (shade_record)
-            zr_frame_scene_lighting_number(f, shade_record);
+        if (run_receives) {
+            shade_run(pr);
+            if (shade_record)
+                zr_frame_scene_lighting_number(f, shade_record);
+        }
         /* The second strip goes over the first: the same vertices with the color of the
          * highlight, or with the reflection's coordinates and color. It is the second layer of the
          * run's draw where it can be, else a draw of its own after it. */
@@ -5807,7 +6072,8 @@ void draw_item(ZrFrame *f, Scene &scene, const ZrDrawItem &item) {
                 stats.highlight_strips++;
         }
     }
-    record->stage = static_cast<uint8_t>(stage);
+    if (record)
+        record->stage = static_cast<uint8_t>(stage);
     stats.items_by_stage[stage]++;
     if (bad_joints && first_report(kReportBadJoint, family))
         zlog_write(log_channel(), ZLOG_WARN,
@@ -6150,7 +6416,7 @@ static bool view_depth_of(const ZrViewParams &view, ZrSceneViewDepth *out) {
     const float picture_width = std::max(static_cast<float>(ZR_GAME_WIDTH), 2.0f * (2048.0f - view.draw_origin[0]));
     float box[4] = {0.0f, 0.0f, picture_width, static_cast<float>(ZR_GAME_HEIGHT)};
     for (int axis = 0; axis < 2; axis++) {
-        const float half = std::fabs(view.screen_scale[axis]) / camera.guard;
+        const float half = std::fabs(view.screen_scale[axis]) / zr_view_guard(&camera, axis);
         const float centre = view.screen_offset[axis] - view.draw_origin[axis];
         box[axis] = std::max(box[axis], centre - half);
         box[axis + 2] = std::min(box[axis + 2], centre + half);
@@ -6191,7 +6457,8 @@ void zr_scene_begin_view(ZrFrame *f, const ZrViewParams *view) {
     scene->card_view = -1;
     scene->stats.views++;
     scene->view_continues = false;
-    zr_history::begin_view(zr_frame_context(f), zr_context_submitted(zr_frame_context(f)), *view);
+    if (scene->want_motion)
+        zr_history::begin_view(zr_frame_context(f), zr_context_submitted(zr_frame_context(f)), *view);
     if (zr_step_scan::on()) {
         zr_step_scan::frame(zr_context_submitted(zr_frame_context(f)));
         if (view->camera.id != 0)
@@ -6404,6 +6671,17 @@ int zr_scene_last_light_sets(ZrSceneLightSet *out, int capacity) {
 void zr_scene_last_stats(ZrSceneStats *out) {
     std::lock_guard<std::mutex> lock(last_frame.mutex);
     *out = last_frame.stats;
+}
+
+void zr_scene_set_debug_stats(int enabled) {
+    g_scene_debug_stats.store(enabled < 0 ? -1 : (enabled ? 1 : 0), std::memory_order_relaxed);
+}
+
+int zr_scene_debug_stats(void) {
+    const int mode = g_scene_debug_stats.load(std::memory_order_relaxed);
+    if (mode >= 0)
+        return mode;
+    return zr_gpu_pass_timing_state() != 0 ? 1 : 0;
 }
 
 void zr_scene_settle(ZrContext *c) {
@@ -7940,7 +8218,9 @@ int zr_scene_shadow_begin(ZrFrame *f, const ZrViewCamera *camera, uint32_t light
         cascade.y = std::floor(dot3f(centre, sp.up) / texel) * texel;
         cascade.z = dot3f(centre, sp.forward);
         cascade.nearest = cascade.z - radius;
+        cascade.has_casters = false;
     }
+    sp.receiver_seen.clear();
     sp.count = count;
     zr_shadow::Arena &arena = zr_context_shadow_arena(zr_frame_context(f));
     if (arena.generation == 0 || arena.full) {
@@ -8033,7 +8313,9 @@ void zr_scene_shadow_draw(ZrFrame *f, const ZrDrawItem *item, const float sphere
         const uint32_t count = sb->run_count[r];
         if (count == 0)
             continue;
-        const Material &material = model->materials[run.material];
+        /* The cut-outs of a texture animation follow its frame. */
+        const uint32_t shown = shown_material(model, run.material, scene.logic);
+        const Material &material = model->materials[shown];
         ZrImage *image = nullptr;
         float map[4] = {1.0f, 0.0f, 1.0f, 0.0f};
         int sampler = 0;
@@ -8042,9 +8324,11 @@ void zr_scene_shadow_draw(ZrFrame *f, const ZrDrawItem *item, const float sphere
             if (!bound_looked) {
                 bound = bound_set(model, item->texture_set);
                 bound_looked = true;
+                if (bound)
+                    prewarm_bound_images(item->texture_set, bound);
             }
             if (bound) {
-                const uint32_t index = bound->images[run.material * 2ull];
+                const uint32_t index = bound->images[shown * 2ull];
                 image = index != kNone ? zr_texture_set_image(item->texture_set, index) : nullptr;
                 if (image) {
                     ZrState state = run_state;
@@ -8071,10 +8355,29 @@ void zr_scene_shadow_draw(ZrFrame *f, const ZrDrawItem *item, const float sphere
     zr_shadow::Frame &out = *sp.out;
 
     const float r = std::fabs(sphere[3]);
+    const float cx = dot3f(sphere, sp.right);
+    const float cy = dot3f(sphere, sp.up);
     const float z = dot3f(sphere, sp.forward);
-    for (int k = 0; k < sp.count; k++)
-        if (mask & (1 << k))
-            sp.cascade[k].nearest = std::min(sp.cascade[k].nearest, z - r);
+    for (int k = 0; k < sp.count; k++) {
+        if (!(mask & (1 << k)))
+            continue;
+        Scene::ShadowPass::Cascade &c = sp.cascade[k];
+        c.nearest = std::min(c.nearest, z - r);
+        if (!c.has_casters) {
+            c.has_casters = true;
+            c.caster_min_x = cx - r;
+            c.caster_max_x = cx + r;
+            c.caster_min_y = cy - r;
+            c.caster_max_y = cy + r;
+            c.caster_min_z = z - r;
+        } else {
+            c.caster_min_x = std::min(c.caster_min_x, cx - r);
+            c.caster_max_x = std::max(c.caster_max_x, cx + r);
+            c.caster_min_y = std::min(c.caster_min_y, cy - r);
+            c.caster_max_y = std::max(c.caster_max_y, cy + r);
+            c.caster_min_z = std::min(c.caster_min_z, z - r);
+        }
+    }
 
     /* The item: its matrix to the world and, for a skinned block of a skinned family, its joints. */
     ZrGpuShadowItem record = {};
@@ -8091,7 +8394,7 @@ void zr_scene_shadow_draw(ZrFrame *f, const ZrDrawItem *item, const float sphere
         record.first_bone = static_cast<uint32_t>(out.bones.size() / 16);
         record.bone_count = static_cast<uint32_t>(item->bone_count);
         record.joint_mode = block.info.joint_mode;
-        if ((item->flags & ZR_ITEM_MIRROR_Y) && item->sides != ZR_SIDES_BOTH)
+        if (item->flags & ZR_ITEM_MIRROR_Y)
             record.flags |= ZR_GPU_SHADOW_MIRROR_Y;
         out.bones.insert(out.bones.end(), item->bone_matrices, item->bone_matrices + item->bone_count * 16ull);
     }
@@ -8139,6 +8442,158 @@ void zr_scene_shadow_draw(ZrFrame *f, const ZrDrawItem *item, const float sphere
         }
     }
 }
+
+namespace {
+
+void record_shadow_receiver(ZrFrame *f, Scene &scene, ZrModel *model, const Block &block, const ZrDrawItem &item) {
+    Scene::ShadowPass &sp = scene.shadow;
+    if (!sp.active || !sp.out || sp.out->draws.empty())
+        return;
+    if (item.key != 0 && !sp.receiver_seen.insert(item.key).second)
+        return;
+    const float *world = item.world_matrix ? item.world_matrix : item.part_matrix;
+    float bx_min = FLT_MAX, bx_max = -FLT_MAX;
+    float by_min = FLT_MAX, by_max = -FLT_MAX;
+    float bz_min = FLT_MAX, bz_max = -FLT_MAX;
+    for (int corner = 0; corner < 8; corner++) {
+        const float px = (corner & 1) ? block.local_max[0] : block.local_min[0];
+        const float py = (corner & 2) ? block.local_max[1] : block.local_min[1];
+        const float pz = (corner & 4) ? block.local_max[2] : block.local_min[2];
+        float w[3];
+        if (world) {
+            w[0] = world[0] * px + world[4] * py + world[8] * pz + world[12];
+            w[1] = world[1] * px + world[5] * py + world[9] * pz + world[13];
+            w[2] = world[2] * px + world[6] * py + world[10] * pz + world[14];
+        } else {
+            w[0] = px;
+            w[1] = py;
+            w[2] = pz;
+        }
+        const float lx = dot3f(w, sp.right);
+        const float ly = dot3f(w, sp.up);
+        const float lz = dot3f(w, sp.forward);
+        bx_min = std::min(bx_min, lx);
+        bx_max = std::max(bx_max, lx);
+        by_min = std::min(by_min, ly);
+        by_max = std::max(by_max, ly);
+        bz_min = std::min(bz_min, lz);
+        bz_max = std::max(bz_max, lz);
+    }
+    zr_shadow::Frame &out = *sp.out;
+    const float inv_size = out.size > 0 ? 1.0f / static_cast<float>(out.size) : 0.0f;
+    int mask = 0;
+    for (int k = 0; k < sp.count; k++) {
+        const Scene::ShadowPass::Cascade &c = sp.cascade[k];
+        if (!c.has_casters)
+            continue;
+        const float pad = 24.0f * (2.0f * c.radius * inv_size);
+        if (bx_max < c.caster_min_x - pad || bx_min > c.caster_max_x + pad ||
+            by_max < c.caster_min_y - pad || by_min > c.caster_max_y + pad)
+            continue;
+        if (bz_max < c.caster_min_z || bz_min > c.z + c.radius)
+            continue;
+        mask |= 1 << k;
+    }
+    if (!mask)
+        return;
+
+    const ZrModel::ShadowBlock *sb = nullptr;
+    const BoundSet *bound = nullptr;
+    bool bound_looked = false;
+    auto &ranges = sp.scratch_ranges;
+    ranges.clear();
+    for (uint32_t r = 0; r < block.info.run_count; r++) {
+        const Run &run = model->runs[block.info.first_run + r];
+        const ZrState &run_state =
+            (item.material_states && run.material < item.material_count) ? item.material_states[run.material] : item.state;
+        if (!run_state.depth_write || run_state.alpha_test == ZR_ATEST_NEVER)
+            continue;
+        const bool run_tested = run_state.alpha_test != ZR_ATEST_ALWAYS;
+        if (run_state.blend != ZR_BLEND_NONE && !run_tested)
+            continue;
+        if (!sb) {
+            sb = shadow_block(f, scene, model, item.block);
+            if (!sb)
+                return;
+        }
+        const uint32_t count = sb->run_count[r];
+        if (count == 0)
+            continue;
+        /* The cut-outs of a texture animation follow its frame. */
+        const uint32_t shown = shown_material(model, run.material, scene.logic);
+        const Material &material = model->materials[shown];
+        ZrImage *image = nullptr;
+        float map[4] = {1.0f, 0.0f, 1.0f, 0.0f};
+        int sampler = 0;
+        if (run_tested && item.texture_set && !(item.flags & ZR_ITEM_STATE_TEXTURE) && material.texture.mode != 0 &&
+            material.texture.alpha_from_texture) {
+            if (!bound_looked) {
+                bound = bound_set(model, item.texture_set);
+                bound_looked = true;
+            }
+            if (bound) {
+                const uint32_t index = bound->images[shown * 2ull];
+                image = index != kNone ? zr_texture_set_image(item.texture_set, index) : nullptr;
+                if (image) {
+                    ZrState state = run_state;
+                    window_state(material.texture, image, state, map);
+                    sampler = (state.filter_linear ? ZR_SAMPLER_LINEAR : 0) | (state.clamp_u ? ZR_SAMPLER_CLAMP_U : 0) |
+                              (state.clamp_v ? ZR_SAMPLER_CLAMP_V : 0);
+                }
+            }
+        }
+        const uint8_t range_atest = image ? run_state.alpha_test : ZR_ATEST_ALWAYS;
+        const uint8_t range_aref = image ? run_state.alpha_ref : 0;
+        const uint32_t first = sb->first_index + sb->run_first[r];
+        if (!ranges.empty() && ranges.back().first + ranges.back().count == first && ranges.back().image == image &&
+            ranges.back().alpha_test == range_atest && ranges.back().alpha_ref == range_aref &&
+            (!image || (ranges.back().sampler == sampler && std::memcmp(ranges.back().window, map, sizeof(map)) == 0))) {
+            ranges.back().count += count;
+            continue;
+        }
+        ranges.push_back(Scene::ShadowPass::ShadowRange{
+            first, count, image, sampler, range_atest, range_aref, {map[0], map[1], map[2], map[3]}});
+    }
+    if (ranges.empty())
+        return;
+
+    ZrGpuShadowItem record = {};
+    if (world) {
+        std::memcpy(record.matrix, world, sizeof(record.matrix));
+    } else {
+        for (int k = 0; k < 4; k++)
+            record.matrix[k * 5] = 1.0f;
+    }
+    const uint32_t item_index = static_cast<uint32_t>(out.items.size());
+    out.items.push_back(record);
+
+    for (int k = 0; k < sp.count; k++) {
+        if (!(mask & (1 << k)))
+            continue;
+        for (const Scene::ShadowPass::ShadowRange &range : ranges) {
+            ZrGpuShadowDraw draw = {};
+            draw.item = item_index;
+            draw.cascade = static_cast<uint32_t>(k);
+            draw.alpha_test = range.alpha_test;
+            draw.alpha_ref = range.alpha_ref;
+            std::memcpy(draw.window, range.window, sizeof(draw.window));
+            draw.scroll[0] = item.uv_scroll[0];
+            draw.scroll[1] = item.uv_scroll[1];
+            zr_shadow::Draw d;
+            d.layer = static_cast<uint32_t>(k);
+            d.first_index = range.first;
+            d.count = range.count;
+            d.base_vertex = static_cast<int32_t>(sb->base_vertex);
+            d.record = static_cast<uint32_t>(out.records.size());
+            d.alpha_image = range.image;
+            d.sampler = range.sampler;
+            out.records.push_back(draw);
+            out.receiver_draws.push_back(d);
+        }
+    }
+}
+
+} // namespace
 
 void zr_scene_shadow_end(ZrFrame *f) {
     Scene &scene = *scene_of(f);

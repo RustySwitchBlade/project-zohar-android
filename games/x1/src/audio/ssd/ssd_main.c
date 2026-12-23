@@ -332,6 +332,10 @@ void x1_SsdEffectTrackSequence(SsdSequence *sequence) {
             ++sequence->active_tracks;
             note.trigger = 0;
             stream = part->stream;
+            if (stream == 0) {
+                ++part;
+                continue;
+            }
             while (part->wait == 0) {
                 part->flags &= ~(SSD_TRACK_NOTE | SSD_TRACK_SLURRED | SSD_TRACK_REST);
                 note.velocity = part->velocity.current.value >> 16;
@@ -363,11 +367,11 @@ void x1_SsdEffectTrackSequence(SsdSequence *sequence) {
                 } while (!(part->flags & (SSD_TRACK_NOTE | SSD_TRACK_REST)));
                 part->stream = stream;
                 if (part->flags & SSD_TRACK_ACTIVE) {
-                    SsdTrackLoop *loop;
+                    int loop_depth;
                     if (part->flags & SSD_TRACK_SLUR_MODE) {
                         part->flags |= SSD_TRACK_SLURRED;
                     }
-                    loop = &part->loops[part->loop_depth];
+                    loop_depth = part->loop_depth < 4 ? (int)part->loop_depth : -1;
                     while ((signed char)(opcode = *stream) < 0) {
                         int hold_command = SSD_SEQ_TIE;
                         int repeat_command = SSD_SEQ_LOOP_END;
@@ -386,16 +390,16 @@ void x1_SsdEffectTrackSequence(SsdSequence *sequence) {
                             part->flags |= SSD_TRACK_SLURRED;
                             break;
                         } else {
-                            if (opcode == repeat_command) {
-                                if (loop->remaining != 0) {
-                                    stream = loop->x1_start;
+                            if (opcode == repeat_command && loop_depth >= 0) {
+                                if (part->loops[loop_depth].remaining != 0) {
+                                    stream = part->loops[loop_depth].x1_start;
                                     continue;
                                 }
-                                --loop;
+                                --loop_depth;
                             }
-                            if (opcode == exit_command && loop->remaining == 0) {
-                                stream = loop->escape;
-                                --loop;
+                            if (opcode == exit_command && loop_depth >= 0 && part->loops[loop_depth].remaining == 0) {
+                                stream = part->loops[loop_depth].escape;
+                                --loop_depth;
                             } else {
                                 stream += x1_SsdSeqFuncLength[opcode - SSD_SEQ_COMMAND_BASE];
                             }
@@ -522,6 +526,11 @@ void x1_SsdDeviceVoiceEvent(SsdMidiDevice *device) {
                 if (events & SSD_VOICE_EVENT_PITCH) {
                     int note = voice->note + channel->transpose + voice->lfo.pitch;
                     note += (channel->pitch_offset + device->master_note) >> 16;
+                    if (note < 0) {
+                        note = 0;
+                    } else if (note > 32767) {
+                        note = 32767;
+                    }
                     voice->pitch = x1_SsdNoteToPitch((short)note) & SSD_VOICE_PITCH_MAX;
                     voice->flags |= SSD_VOICE_FLAG_PITCH;
                 }

@@ -14,8 +14,34 @@
 #include <string.h>
 #include "main/xgl_font.h"
 
-int x3_symbols_xbox(void) {
+#define SYMBOL_MODES 3
+
+static const char *const mode_suffix[SYMBOL_MODES] = {"#xbox", "#swap", "#xbox-swap"};
+
+static int symbols_xbox_set(void) {
     return zi_button_symbols() == ZI_SYMBOLS_XBOX;
+}
+
+static int symbols_swap(void) {
+    return zi_swap_confirm() ? 1 : 0;
+}
+
+static int symbols_original_swap_only(void) {
+    return !symbols_xbox_set() && symbols_swap();
+}
+
+int x3_symbols_xbox(void) {
+    return (symbols_xbox_set() ? 1 : 0) | (symbols_swap() ? 2 : 0);
+}
+
+static int swap_face(int button) {
+    if (!symbols_swap())
+        return button;
+    if (button == X3_SYMBOL_CIRCLE)
+        return X3_SYMBOL_CROSS;
+    if (button == X3_SYMBOL_CROSS)
+        return X3_SYMBOL_CIRCLE;
+    return button;
 }
 
 /* ---- Letters ----
@@ -686,7 +712,9 @@ static int paint_engraved(Image *image, const Image *original, const Cell *cell,
 static int paint_cell(Image *image, const Image *original, const Sheet *sheet, const Cell *cell,
                       unsigned int palette_block, X3SymbolsSource source_pixels, void *source_context) {
     Found *found = malloc(sizeof(*found));
-    char name = cell->style == STYLE_PLATE || cell->style == STYLE_ENGRAVED ? cell->mark : face_letter(cell->mark);
+    const int is_plate = cell->style == STYLE_PLATE || cell->style == STYLE_ENGRAVED;
+    const int effective = is_plate ? cell->mark : swap_face(cell->mark);
+    char name = is_plate ? cell->mark : face_letter(effective);
     const Letter *letter = letter_find(name, cell->weight);
     int rows, row, column, x0, y0;
     Ramp ramp;
@@ -710,7 +738,7 @@ static int paint_cell(Image *image, const Image *original, const Sheet *sheet, c
     } else {
         const Family *family = &sheet->families[(int)cell->family];
         Ramp red, green;
-        switch (cell->mark) {
+        switch (effective) {
         case X3_SYMBOL_CIRCLE:
             source_ramp(original, cell, &family->circle, palette_block, source_pixels, source_context, rows, &ramp);
             break;
@@ -779,10 +807,101 @@ static int paint_cell(Image *image, const Image *original, const Sheet *sheet, c
     return 1;
 }
 
+/* Swaps a Circle or Cross cell with its peer in Original PS2 mode, preserving original artwork. */
+static int paint_swap_original_cell(Image *image, const Image *original, const Sheet *sheet, const Cell *cell,
+                                    unsigned int palette_block, X3SymbolsSource source_pixels, void *source_context) {
+    const Cell *peer = 0;
+    const int wanted = cell->mark == X3_SYMBOL_CIRCLE ? X3_SYMBOL_CROSS : X3_SYMBOL_CIRCLE;
+    Image other = {0, 0, 0};
+    const Image *from = original;
+    int i, row, column;
+
+    if (cell->style == STYLE_PLATE || cell->style == STYLE_ENGRAVED ||
+        (cell->mark != X3_SYMBOL_CIRCLE && cell->mark != X3_SYMBOL_CROSS))
+        return 0;
+    for (i = 0; i < sheet->count; i++) {
+        if (sheet->cells[i].style == cell->style && sheet->cells[i].family == cell->family &&
+            sheet->cells[i].mark == wanted) {
+            peer = &sheet->cells[i];
+            break;
+        }
+    }
+    if (!peer)
+        return 0;
+    if (peer->palette != SAME && palette_block != SAME && peer->palette != palette_block) {
+        if (!source_pixels ||
+            !(other.rgba = source_pixels(source_context, peer->palette, &other.width, &other.height)))
+            return 0;
+        from = &other;
+    }
+    if (cell->w == peer->w && cell->h == peer->h) {
+        for (row = 0; row < cell->h; row++)
+            for (column = 0; column < cell->w; column++)
+                put(image, cell->x + column, cell->y + row, pixel(from, peer->x + column, peer->y + row));
+        free(other.rgba);
+        return 1;
+    }
+    {
+        Found *dst_found = malloc(sizeof(*dst_found));
+        Found *src_found = malloc(sizeof(*src_found));
+        int dleft, dright, dtop, dbottom, dx, dy;
+
+        if (!dst_found || !src_found) {
+            free(dst_found);
+            free(src_found);
+            free(other.rgba);
+            return 0;
+        }
+        find_symbol(original, cell, dst_found);
+        find_symbol(from, peer, src_found);
+        if (dst_found->count == 0 || src_found->count == 0) {
+            free(dst_found);
+            free(src_found);
+            free(other.rgba);
+            return 0;
+        }
+        dleft = dst_found->w;
+        dright = -1;
+        dtop = dst_found->h;
+        dbottom = -1;
+        for (row = 0; row < dst_found->h; row++)
+            for (column = 0; column < dst_found->w; column++) {
+                if (dst_found->mark[row][column])
+                    put(image, cell->x + column, cell->y + row, dst_found->background[row][column]);
+                if (dst_found->background[row][column].a != 0) {
+                    if (column < dleft)
+                        dleft = column;
+                    if (column > dright)
+                        dright = column;
+                    if (row < dtop)
+                        dtop = row;
+                    if (row > dbottom)
+                        dbottom = row;
+                }
+            }
+        dx = (dleft + dright - src_found->left - src_found->right) / 2;
+        dy = (dtop + dbottom - src_found->top - src_found->bottom) / 2;
+        for (row = 0; row < src_found->h; row++)
+            for (column = 0; column < src_found->w; column++) {
+                if (src_found->mark[row][column] == 1) {
+                    const int dr = row + dy, dc = column + dx;
+                    if (dr >= 0 && dc >= 0 && dr < dst_found->h && dc < dst_found->w &&
+                        dst_found->background[dr][dc].a != 0)
+                        put(image, cell->x + dc, cell->y + dr, pixel(from, peer->x + column, peer->y + row));
+                }
+            }
+        free(dst_found);
+        free(src_found);
+        free(other.rgba);
+        return 1;
+    }
+}
+
 int x3_symbols_paint(const char *path, unsigned int base_block, unsigned int buffer_width, unsigned int pixel_format,
                      unsigned int palette_block, unsigned char *rgba, int width, int height,
                      X3SymbolsSource source_pixels, void *source_context) {
     const Sheet *sheet = sheet_find(path, base_block, buffer_width, pixel_format);
+    const int swap_only = symbols_original_swap_only();
     size_t bytes = (size_t)width * (size_t)height * 4;
     Image image, original;
     int i, painted = 0;
@@ -798,27 +917,33 @@ int x3_symbols_paint(const char *path, unsigned int base_block, unsigned int buf
     memcpy(original.rgba, rgba, bytes);
     for (i = 0; i < sheet->count; i++)
         if (palette_block == SAME || cell_drawn_with(&sheet->cells[i], palette_block))
-            painted +=
-                paint_cell(&image, &original, sheet, &sheet->cells[i], palette_block, source_pixels, source_context);
-    for (i = 0; i < sheet->patch_count; i++) {
-        const Patch *patch = &sheet->patches[i];
-        Color clear = {0, 0, 0, 0};
-        int row, column;
-        for (row = 0; row < patch->h; row++)
-            for (column = 0; column < patch->w; column++)
-                if (patch->from_x == PATCH_CAPITAL_K) {
-                    if (row < 12 && column < 8) {
-                        Color white = {255, 255, 255, 255};
-                        white.a = (capitalK[row][column] * 128 + 127) / 255;
-                        if (white.a)
-                            put(&image, patch->x + column, patch->y + row, white);
+            painted += swap_only
+                           ? paint_swap_original_cell(&image, &original, sheet, &sheet->cells[i], palette_block,
+                                                      source_pixels, source_context)
+                           : paint_cell(&image, &original, sheet, &sheet->cells[i], palette_block, source_pixels,
+                                        source_context);
+    if (!swap_only) {
+        for (i = 0; i < sheet->patch_count; i++) {
+            const Patch *patch = &sheet->patches[i];
+            Color clear = {0, 0, 0, 0};
+            int row, column;
+            for (row = 0; row < patch->h; row++)
+                for (column = 0; column < patch->w; column++)
+                    if (patch->from_x == PATCH_CAPITAL_K) {
+                        if (row < 12 && column < 8) {
+                            Color white = {255, 255, 255, 255};
+                            white.a = (capitalK[row][column] * 128 + 127) / 255;
+                            if (white.a)
+                                put(&image, patch->x + column, patch->y + row, white);
+                        }
+                    } else {
+                        put(&image, patch->x + column, patch->y + row,
+                            patch->from_x == PATCH_CLEAR
+                                ? clear
+                                : pixel(&original, patch->from_x + column, patch->from_y + row));
                     }
-                } else {
-                    put(&image, patch->x + column, patch->y + row,
-                        patch->from_x == PATCH_CLEAR ? clear
-                                                     : pixel(&original, patch->from_x + column, patch->from_y + row));
-                }
-        painted++;
+            painted++;
+        }
     }
     free(original.rgba);
     return painted;
@@ -840,6 +965,18 @@ void x3_symbols_paint_font(unsigned char *coverage, int width, int height, const
         if (cells[button][0] < 0 || cells[button][1] < 0 || cells[button][0] + cell_width > width ||
             cells[button][1] + cell_height > height)
             return;
+    if (symbols_original_swap_only()) {
+        unsigned char *circle = coverage + (size_t)cy * width + cx;
+        unsigned char *cross = coverage + (size_t)cells[X3_SYMBOL_CROSS][1] * width + cells[X3_SYMBOL_CROSS][0];
+
+        for (row = 0; row < cell_height; row++) {
+            unsigned char tmp[CELL_MAX];
+            memcpy(tmp, circle + (size_t)row * width, (size_t)cell_width);
+            memcpy(circle + (size_t)row * width, cross + (size_t)row * width, (size_t)cell_width);
+            memcpy(cross + (size_t)row * width, tmp, (size_t)cell_width);
+        }
+        return;
+    }
     for (row = 0; row < cell_height; row++)
         for (column = 0; column < cell_width; column++) {
             unsigned char level = coverage[(size_t)(cy + row) * width + cx + column];
@@ -858,7 +995,7 @@ void x3_symbols_paint_font(unsigned char *coverage, int width, int height, const
     if (right < 0)
         return;
     for (button = 0; button < 4; button++) {
-        const Letter *letter = letter_find(face_letter(button), 0);
+        const Letter *letter = letter_find(face_letter(swap_face(button)), 0);
         int rows = letter_height(letter), x0, y0;
         unsigned char *cell = coverage + (size_t)cells[button][1] * width + cells[button][0];
 
@@ -896,9 +1033,9 @@ int x3_symbols_font_button(const unsigned char *text, unsigned char before) {
 #define FONT_PLANE_WIDTH (4 * X3_FONT_GLYPH_WIDTH)
 
 static struct {
-    unsigned int generation; /* of the font's bytes and colors the image was made from */
+    unsigned int generation[SYMBOL_MODES]; /* of the font's bytes and colors each image was made from */
     ZrContext *context;
-    ZrImage *image;
+    ZrImage *image[SYMBOL_MODES];
 } fontCopy;
 
 static ZrContext *render_context(void) {
@@ -907,9 +1044,13 @@ static ZrContext *render_context(void) {
 }
 
 static void font_forget(void) {
-    if (fontCopy.image && fontCopy.context == render_context())
-        zr_image_destroy(fontCopy.image);
-    fontCopy.image = 0;
+    int s;
+    for (s = 0; s < SYMBOL_MODES; s++) {
+        if (fontCopy.image[s] && fontCopy.context == render_context())
+            zr_image_destroy(fontCopy.image[s]);
+        fontCopy.image[s] = 0;
+        fontCopy.generation[s] = 0;
+    }
     fontCopy.context = 0;
 }
 
@@ -928,12 +1069,14 @@ static void plane_columns(const unsigned char *plane, int cell, int *left, int *
 }
 
 void x3_symbols_font_plane(const unsigned char *font_bytes, unsigned char *plane) {
+    const int swap_only = symbols_original_swap_only();
     int cells[4][2], left[4], right[4], button, row, column;
 
     /* The levels of the four glyphs, which lie in the first of the four planes of the font's texels. */
     for (button = 0; button < 4; button++) {
+        const int src = swap_only ? swap_face(button) : button;
         const int glyph =
-            x3_xglFontGetGlyphIndex(symbolCodes[button][0], symbolCodes[button][1]) & (X3_FONT_GLYPH_COUNT - 1);
+            x3_xglFontGetGlyphIndex(symbolCodes[src][0], symbolCodes[src][1]) & (X3_FONT_GLYPH_COUNT - 1);
         const unsigned char *texels = font_bytes + (size_t)glyph * X3_FONT_GLYPH_WIDTH * X3_FONT_GLYPH_HEIGHT;
 
         for (row = 0; row < X3_FONT_GLYPH_HEIGHT; row++)
@@ -944,6 +1087,8 @@ void x3_symbols_font_plane(const unsigned char *font_bytes, unsigned char *plane
         cells[button][1] = 0;
         plane_columns(plane, button, &left[button], &right[button]);
     }
+    if (swap_only)
+        return;
     x3_symbols_paint_font(plane, FONT_PLANE_WIDTH, X3_FONT_GLYPH_HEIGHT, (const int (*)[2])cells, X3_FONT_GLYPH_WIDTH,
                           X3_FONT_GLYPH_HEIGHT);
     /* The ring stands where the circle does. A symbol that stands further left or right in its cell, as the
@@ -977,6 +1122,8 @@ ZrImage *x3_symbols_font_sheet(int *width, int *height) {
     ZrContext *context = render_context();
     const unsigned char *font_bytes = x3_font_bytes();
     const unsigned int *colors = x3_font_colors();
+    const int mode = x3_symbols_xbox();
+    const int slot = mode > 0 ? mode - 1 : 0;
     unsigned char plane[FONT_PLANE_WIDTH * X3_FONT_GLYPH_HEIGHT];
     unsigned char *rgba;
     int x, y;
@@ -987,8 +1134,8 @@ ZrImage *x3_symbols_font_sheet(int *width, int *height) {
     *height = FONT_SHEET_HEIGHT;
     if (fontCopy.context != context)
         font_forget();
-    if (fontCopy.image && fontCopy.generation == x3_font_generation())
-        return fontCopy.image;
+    if (fontCopy.image[slot] && fontCopy.generation[slot] == x3_font_generation())
+        return fontCopy.image[slot];
     rgba = malloc((size_t)FONT_SHEET_WIDTH * FONT_SHEET_HEIGHT * 4);
     if (!rgba)
         return 0;
@@ -1010,17 +1157,22 @@ ZrImage *x3_symbols_font_sheet(int *width, int *height) {
             out[3] = (unsigned char)(color >> 24);
         }
     }
-    if (!fontCopy.image)
-        fontCopy.image = zr_image_create(context, FONT_SHEET_WIDTH, FONT_SHEET_HEIGHT);
+    if (!fontCopy.image[slot])
+        fontCopy.image[slot] = zr_image_create(context, FONT_SHEET_WIDTH, FONT_SHEET_HEIGHT);
     fontCopy.context = context;
-    fontCopy.generation = x3_font_generation();
-    if (fontCopy.image) {
-        const ZrTwinImage img = {x3_release_is_japanese() ? "mnu\\jp\\font1.bin#xbox" : "mnu\\us\\font1.bin#xbox", 0,
-                                 "xbox font symbols"};
-        zr_image_update_twin(fontCopy.image, rgba, &img);
+    fontCopy.generation[slot] = x3_font_generation();
+    if (fontCopy.image[slot]) {
+        char path[64];
+        ZrTwinImage img;
+        snprintf(path, sizeof(path), "%s%s", x3_release_is_japanese() ? "mnu\\jp\\font1.bin" : "mnu\\us\\font1.bin",
+                 mode_suffix[slot]);
+        img.path = path;
+        img.index = 0;
+        img.window = "font symbols";
+        zr_image_update_twin(fontCopy.image[slot], rgba, &img);
     }
     free(rgba);
-    return fontCopy.image;
+    return fontCopy.image[slot];
 }
 
 /* ---- The pictures of the texture sets ---- */
@@ -1034,8 +1186,8 @@ typedef struct Noted {
     int match_palette;
     unsigned int palette_block;
     ZrContext *context;
-    ZrImage *copy; /* made at the first sprite that needs it */
-    int failed;
+    ZrImage *copy[SYMBOL_MODES]; /* made at the first sprite that needs each mode */
+    int failed[SYMBOL_MODES];
 } Noted;
 
 static Noted noted[NOTED_MAX];
@@ -1046,7 +1198,7 @@ void x3_symbols_note(const ZrImage *image, ZgsTextureSet *set, unsigned int base
     const Sheet *sheet;
     int i;
 
-    if (!image || !set || !x3_symbols_xbox())
+    if (!image || !set)
         return;
     for (i = 0; i < notedCount; i++)
         if (noted[i].image == image)
@@ -1072,10 +1224,11 @@ void x3_symbols_note(const ZrImage *image, ZgsTextureSet *set, unsigned int base
 }
 
 void x3_symbols_forget(void) {
-    int i;
+    int i, s;
     for (i = 0; i < notedCount; i++)
-        if (noted[i].copy && noted[i].context == render_context())
-            zr_image_destroy(noted[i].copy);
+        for (s = 0; s < SYMBOL_MODES; s++)
+            if (noted[i].copy[s] && noted[i].context == render_context())
+                zr_image_destroy(noted[i].copy[s]);
     notedCount = 0;
     font_forget();
 }
@@ -1087,7 +1240,7 @@ static unsigned char *other_palette(void *context, unsigned int palette_block, i
                                   palette_block, 0, width, height);
 }
 
-static ZrImage *make_copy(Noted *entry) {
+static ZrImage *make_copy(Noted *entry, int slot) {
     const Sheet *sheet = entry->sheet;
     int index = 0, width = 0, height = 0;
     unsigned char *rgba =
@@ -1100,18 +1253,18 @@ static ZrImage *make_copy(Noted *entry) {
         return 0;
     x3_symbols_paint(sheet->path, sheet->base_block, sheet->buffer_width, sheet->pixel_format, entry->palette_block,
                      rgba, width, height, other_palette, entry);
-    entry->copy = zr_image_create(entry->context, width, height);
-    if (entry->copy) {
-        snprintf(path, sizeof(path), "%s#xbox", sheet->path);
+    entry->copy[slot] = zr_image_create(entry->context, width, height);
+    if (entry->copy[slot]) {
+        snprintf(path, sizeof(path), "%s%s", sheet->path, mode_suffix[slot]);
         snprintf(window, sizeof(window), "base 0x%X width %u format 0x%02X palette 0x%X", sheet->base_block,
                  sheet->buffer_width, sheet->pixel_format, entry->palette_block);
         twin.path = path;
         twin.index = index;
         twin.window = window;
-        zr_image_update_twin(entry->copy, rgba, &twin);
+        zr_image_update_twin(entry->copy[slot], rgba, &twin);
     }
     free(rgba);
-    return entry->copy;
+    return entry->copy[slot];
 }
 
 /* The hue of a color moved to that of an Xbox button, with its saturation and value kept: the
@@ -1151,10 +1304,13 @@ static int face_hue(int button) {
 }
 
 ZrImage *x3_symbols_sprite_image(const ZrImage *image, int u0, int v0, int u1, int v1, uint32_t *rgba) {
-    int i, c;
+    const int mode = x3_symbols_xbox();
+    const int swap_only = symbols_original_swap_only();
+    int slot, i, c;
 
-    if (!image || !x3_symbols_xbox())
+    if (!image || !mode)
         return 0;
+    slot = mode - 1;
     if (u1 < u0) {
         int t = u0;
         u0 = u1;
@@ -1175,22 +1331,30 @@ ZrImage *x3_symbols_sprite_image(const ZrImage *image, int u0, int v0, int u1, i
             const Cell *cell = &entry->sheet->cells[c];
             /* The sprite shows the cell when the two overlap by more than the texel at the edge
              * that a sprite's last coordinate reaches. */
+            if (swap_only && (cell->style == STYLE_PLATE || cell->style == STYLE_ENGRAVED ||
+                              (cell->mark != X3_SYMBOL_CIRCLE && cell->mark != X3_SYMBOL_CROSS)))
+                continue;
             if ((entry->palette_block != SAME && !cell_drawn_with(cell, entry->palette_block)) || u1 <= cell->x ||
                 u0 >= cell->x + cell->w || v1 <= cell->y || v0 >= cell->y + cell->h)
                 continue;
-            if (!entry->copy && !entry->failed && !make_copy(entry))
-                entry->failed = 1;
-            if (entry->copy && rgba && cell->style == STYLE_CUT)
-                *rgba = tint_to_hue(*rgba, face_hue(cell->mark));
-            return entry->copy;
+            if (!entry->copy[slot] && !entry->failed[slot] && !make_copy(entry, slot))
+                entry->failed[slot] = 1;
+            if (entry->copy[slot] && rgba && cell->style == STYLE_CUT) {
+                const int hue = swap_only ? (cell->mark == X3_SYMBOL_CIRCLE ? 220 : 0)
+                                          : face_hue(swap_face(cell->mark));
+                *rgba = tint_to_hue(*rgba, hue);
+            }
+            return entry->copy[slot];
         }
-        for (c = 0; c < entry->sheet->patch_count; c++) {
-            const Patch *patch = &entry->sheet->patches[c];
-            if (u1 <= patch->x || u0 >= patch->x + patch->w || v1 <= patch->y || v0 >= patch->y + patch->h)
-                continue;
-            if (!entry->copy && !entry->failed && !make_copy(entry))
-                entry->failed = 1;
-            return entry->copy;
+        if (!swap_only) {
+            for (c = 0; c < entry->sheet->patch_count; c++) {
+                const Patch *patch = &entry->sheet->patches[c];
+                if (u1 <= patch->x || u0 >= patch->x + patch->w || v1 <= patch->y || v0 >= patch->y + patch->h)
+                    continue;
+                if (!entry->copy[slot] && !entry->failed[slot] && !make_copy(entry, slot))
+                    entry->failed[slot] = 1;
+                return entry->copy[slot];
+            }
         }
         return 0;
     }
@@ -1269,13 +1433,29 @@ static float block_letter_sdf(int button, float x, float y) {
     }
 }
 
+static float block_original_sdf(int draw_circle, float x, float y) {
+    if (draw_circle) {
+        float dx = x - 31.5f, dy = y - 31.5f;
+        return fabsf(sqrtf(dx * dx + dy * dy) - 15.5f) - 3.2f;
+    }
+    {
+        float d1 = sd_bar(x, y, 18.5f, 16.5f, 44.5f, 46.5f, 3.2f, 15.5f, 47.5f);
+        float d2 = sd_bar(x, y, 44.5f, 16.5f, 18.5f, 46.5f, 3.2f, 15.5f, 47.5f);
+        return fmin2(d1, d2);
+    }
+}
+
 int x3_symbols_paint_block(int button, unsigned char *rgba, int width, int height) {
+    const int swap_only = symbols_original_swap_only();
+    const int effective = swap_face(button);
     Image image;
     Color bg, fg;
     int x0 = 5, x1 = width - 6, y0 = 5, y1 = height - 10;
     int best_luma, x, y;
 
     if (!rgba || width < 16 || height < 16 || button < X3_SYMBOL_CIRCLE || button > X3_SYMBOL_TRIANGLE)
+        return 0;
+    if (swap_only && button != X3_SYMBOL_CIRCLE && button != X3_SYMBOL_CROSS)
         return 0;
     image.rgba = rgba;
     image.width = width;
@@ -1304,7 +1484,9 @@ int x3_symbols_paint_block(int button, unsigned char *rgba, int width, int heigh
                 float py = ((float)y + ((float)iy + 0.5f) * 0.25f) * 64.0f / (float)height - 0.5f;
                 for (ix = 0; ix < 4; ix++) {
                     float px = ((float)x + ((float)ix + 0.5f) * 0.25f) * 64.0f / (float)width - 0.5f;
-                    if (block_letter_sdf(button, px, py) <= 0.0f)
+                    const float d = swap_only ? block_original_sdf(button == X3_SYMBOL_CROSS, px, py)
+                                              : block_letter_sdf(effective, px, py);
+                    if (d <= 0.0f)
                         hits++;
                 }
             }
@@ -1392,6 +1574,7 @@ static void block_resolve_keys(ZfsSystem *files) {
 }
 
 ZrTextureSet *x3_symbols_model_set(ZrContext *context, ZfsSystem *files, const uint8_t key[16]) {
+    const int swap_only = symbols_original_swap_only();
     const BlockEntry *entry = 0;
     const void *data = 0;
     size_t size = 0;
@@ -1411,6 +1594,32 @@ ZrTextureSet *x3_symbols_model_set(ZrContext *context, ZfsSystem *files, const u
         }
     if (!entry)
         return 0;
+    if (swap_only) {
+        const int wanted = entry->button == X3_SYMBOL_CIRCLE  ? X3_SYMBOL_CROSS
+                           : entry->button == X3_SYMBOL_CROSS ? X3_SYMBOL_CIRCLE
+                                                              : -1;
+        const BlockEntry *peer = 0;
+        if (wanted < 0)
+            return 0;
+        for (i = 0; i < COUNT(blockEntries); i++)
+            if (blockEntries[i].valid && blockEntries[i].button == wanted) {
+                peer = &blockEntries[i];
+                break;
+            }
+        if (!peer || zfs_twin_open(files, peer->key, &data, &size) != Z_OK || !data) {
+            if (data)
+                zfs_twin_release(files, data);
+            return 0;
+        }
+        set = zr_texture_set_open_memory(context, data, size);
+        if (set) {
+            char path[96];
+            snprintf(path, sizeof(path), "%s#swap", entry->twin_path + 5);
+            zr_texture_set_set_path(set, path);
+        }
+        zfs_twin_release(files, data);
+        return set;
+    }
     if (zfs_twin_open(files, key, &data, &size) != Z_OK || !data || size < 32 + 48) {
         if (data)
             zfs_twin_release(files, data);
@@ -1446,8 +1655,12 @@ ZrTextureSet *x3_symbols_model_set(ZrContext *context, ZfsSystem *files, const u
             if (levels > 0)
                 downsample_levels(copy + (size_t)offset, width, height, levels);
             set = zr_texture_set_open_memory(context, copy, size);
-            if (set)
-                zr_texture_set_set_path(set, entry->xbox_path);
+            if (set) {
+                char path[96];
+                snprintf(path, sizeof(path), "%s%s", entry->twin_path + 5,
+                         symbols_swap() ? "#xbox-swap" : "#xbox");
+                zr_texture_set_set_path(set, path);
+            }
         }
     }
     free(copy);
@@ -1728,10 +1941,22 @@ static size_t words_apply(const unsigned char *text, size_t length, size_t shown
     return o;
 }
 
+static size_t words_passthrough(const char *text, size_t length, size_t shown, char *out, size_t size,
+                                size_t *out_shown) {
+    size_t copy = length < size - 1 ? length : size - 1;
+    memcpy(out, text, copy);
+    out[copy] = 0;
+    if (out_shown)
+        *out_shown = shown < copy ? shown : copy;
+    return copy;
+}
+
 size_t x3_symbols_words(const char *text, size_t length, char *out, size_t size) {
     size_t shown;
     if (!text || !out || size == 0)
         return 0;
+    if (symbols_original_swap_only())
+        return words_passthrough(text, length, length, out, size, &shown);
     return words_apply((const unsigned char *)text, length, length, (unsigned char *)out, size, &shown);
 }
 
@@ -1739,5 +1964,7 @@ size_t x3_symbols_words_shown(const char *text, size_t length, size_t shown, cha
                               size_t *out_shown) {
     if (!text || !out || size == 0 || !out_shown)
         return 0;
+    if (symbols_original_swap_only())
+        return words_passthrough(text, length, shown, out, size, out_shown);
     return words_apply((const unsigned char *)text, length, shown, (unsigned char *)out, size, out_shown);
 }

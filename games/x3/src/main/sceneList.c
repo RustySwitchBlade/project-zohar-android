@@ -721,10 +721,11 @@ s32 x3_sceneListRun(void) {
     x3_memPoolReset();
     x3_gVsyncsPerFrame = savedVsyncs;
     if (x3_gSceneListChoice != 0xFF) {
-        /* A record is four 16-bit words: the first two make the word that carries the place and the entry kind. */
+        /* A record is four 16-bit words: [0] place (bits 0..13) and roster selector (bits 14..15),
+         * [1] entry marker, [2] story progress threshold, [3] unused. */
         entryRecord = x3_gSceneListEntries[x3_gSceneListChoice];
         entryWord = entryRecord[0] | ((u32)entryRecord[1] << 16);
-        x3_sceneEnterWithReturn(entryWord & 0x3FFF, (s16)entryRecord[2], (entryWord >> 0xE) & 3);
+        x3_sceneEnterWithReturn(entryWord & 0x3FFF, (s16)entryRecord[1], (entryWord >> 0xE) & 3);
     }
     return loopResult;
 }

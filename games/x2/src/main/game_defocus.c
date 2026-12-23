@@ -386,10 +386,31 @@ static void defocus_emit_frame_begin(void) {
     defocusFlipWriteBack = 0;
 }
 
-/* The pass ends: the frame is the target again and the picture is kept for the layers of the next frame that read
- * the frame before; while a type 09 layer runs, the picture is also written back into the work page, as the
- * original's display wrote the picture it showed. */
+/* The pass ends: while a type 09 layer runs, convert the picture to BT.601 luminance (matching the
+ * original GS EXTBUF EMODC=1 display write-back into the work page) before capturing for the next
+ * frame and copying back to the work page. */
 static void defocus_emit_frame_end(void) {
+    if (defocusFlipWriteBack) {
+        ZrFrame *frame = x2_frame_current();
+        if (frame != NULL) {
+            ZrState mono;
+            x2_gsPageDone();
+            zr_state_default(&mono);
+            mono.depth_test = ZR_DEPTH_ALWAYS;
+            mono.depth_write = 0;
+            mono.color_mask = ZR_WRITE_RGB;
+            mono.mask_write = ZR_MASK_KEEP;
+            mono.texture_function = ZR_TFX_DECAL;
+            mono.texture_alpha = 0;
+            mono.luma_weights[0] = 0x26;
+            mono.luma_weights[1] = 0x4B;
+            mono.luma_weights[2] = 0x0F;
+            zr_frame_layer_begin(frame, ZR_LAYER_POST);
+            zr_target_capture(frame, X2_FRAME_CAPTURE_WORK);
+            zr_fx_draw_capture(frame, X2_FRAME_CAPTURE_WORK, &mono, NULL, DEFOCUS_COLOR_NEUTRAL);
+            zr_frame_layer_end(frame);
+        }
+    }
     x2_gsPageKeepLast();
     if (defocusFlipWriteBack && defocus_logic()) {
         x2_gsPageCopy(X2_GS_PAGE_FRAME, X2_GS_PAGE_WORK);
@@ -1182,6 +1203,9 @@ void x2_DefocusMainType09(DefocusLayer *layer, XglPacket *packet) {
     u64 *extbuf;
 
     (void)packet;
+    /* Keep the monochrome write-back active on every rendered frame (including interpolated
+     * sub-frames above 30 FPS) so the filter never flickers between color and B&W. */
+    defocusFlipWriteBack = 1;
     if (!defocus_logic()) {
         return;
     }

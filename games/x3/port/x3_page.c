@@ -631,12 +631,12 @@ void x3_pageDrawFill(const X3PageDraw *draw, int x0, int y0, int x1, int y1, uin
     x3_pageDrawSprite(&fill, x0, y0, x1, y1, 0, 0, 0, 0, z, rgba);
 }
 
-void x3_pageDrawPrimitives(const X3PageDraw *draw, int kind, const X3DrawVertex *vertices, int count) {
+void x3_pageDrawPrimitivesState(const X3PageDraw *draw, const ZrState *state, int kind, const X3DrawVertex *vertices,
+                                int count) {
     /* A batch of scaled/rounded vertices: whole sprites, lines and triangles (a multiple of 2 and 3,
      * large enough for the 510-vertex ripple strips and 502-vertex radial blur fans). */
     enum { SCALED_BATCH = 516 };
     X3DrawVertex scaled[SCALED_BATCH];
-    ZrState state;
     int width = draw->texture >= 0 ? draw->texelWidth : 0;
     int height = draw->texture >= 0 ? PAGE_HEIGHT : 0;
     int pictureWidth;
@@ -646,13 +646,13 @@ void x3_pageDrawPrimitives(const X3PageDraw *draw, int kind, const X3DrawVertex 
     int part;
     int i;
 
-    if (count <= 0 || !x3_pageDrawBegin(draw, &state)) {
+    if (count <= 0) {
         return;
     }
     pictureWidth = x3_frame_picture_width();
     round = pageRound && draw->target == X3_PAGE_FRAME && pictureWidth > PAGE_WIDTH;
     if (draw->colorScale == 0x80 && !round) {
-        x3_draw_primitives(&state, kind, vertices, count, width, height);
+        x3_draw_primitives(state, kind, vertices, count, width, height);
         return;
     }
     if (round) {
@@ -684,6 +684,15 @@ void x3_pageDrawPrimitives(const X3PageDraw *draw, int kind, const X3DrawVertex 
                 }
             }
         }
-        x3_draw_primitives(&state, kind, scaled, part, width, height);
+        x3_draw_primitives(state, kind, scaled, part, width, height);
     }
+}
+
+void x3_pageDrawPrimitives(const X3PageDraw *draw, int kind, const X3DrawVertex *vertices, int count) {
+    ZrState state;
+
+    if (count <= 0 || !x3_pageDrawBegin(draw, &state)) {
+        return;
+    }
+    x3_pageDrawPrimitivesState(draw, &state, kind, vertices, count);
 }

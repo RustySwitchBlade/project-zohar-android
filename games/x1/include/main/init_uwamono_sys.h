@@ -110,6 +110,8 @@ int x1_CheckBrokenMapUnit(struct MapUnitRecord *unit);
 void x1_GameStateRestoreKoware(void);
 void x1_SetMapUwamono(void);
 void x1_ResetShootSys(void);
+/* PORT: a loaded save placed the player here (game.c), until the scene changes. */
+void x1_KowareLoadedAt(const Vector4 *position);
 void x1_UnlockMapUnit(void);
 int x1_CheckNearMapUnit(void);
 void x1_ShootMapUnit(void);

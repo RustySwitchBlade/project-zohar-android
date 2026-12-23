@@ -32,7 +32,6 @@ s32 x3_battleHudBenchStepMenu(void);
 void x3_battleHudBenchDrawMenu(void);
 void x3_xglFontPrint(int x, int y, unsigned int color, const char *text);
 void x3_xglRenderClearFrame(void);
-extern char x3_gBattleHudBenchStepNames[];
 extern const unsigned int x3_gBattleHudBenchTitleBlock[4];
 extern const char x3_gBattleHudBenchBanner[24];
 extern const unsigned int x3_gBattleHudBenchBannerBlock[4];
@@ -116,10 +115,10 @@ void x3_battleHudBenchDrawMenu(void) {
     for (i = 0; i < 3; i++) {
         if (i == x3_gBattleHudBenchStepIndex) {
             x3_xglFontPrint(0, 0, 0xFFFFF0, (const char *)x3_gBattleHudBenchCursorOnBlock);
-            x3_xglFontPrint(20, i * 20 + 30, 0xFFFFF0, x3_gBattleHudBenchStepNames + i * 36);
+            x3_xglFontPrint(20, i * 20 + 30, 0xFFFFF0, x3_gBattleHudBenchStepTable[i].name);
         } else {
             x3_xglFontPrint(0, 0, 0xFFFFF0, (const char *)x3_gBattleHudBenchCursorOffBlock);
-            x3_xglFontPrint(30, i * 20 + 30, 0xFFFFF0, x3_gBattleHudBenchStepNames + i * 36);
+            x3_xglFontPrint(30, i * 20 + 30, 0xFFFFF0, x3_gBattleHudBenchStepTable[i].name);
         }
     }
 }
@@ -965,18 +964,12 @@ const char x3_gAsherMessageRecord[112] = "ASHER\x00"
                                       "\xa5"
                                       "\xc8";
 
-char x3_gBattleHudBenchStepNames[32] = "EventViewer Test";
-
-/* Render step table: two 36-byte records (handler, 32-byte name field). The menu rows are 36 bytes apart from
- * gBattleHudBenchStepNames, so row i has the handler of record i but its label sits in the name field of record i - 1:
- * "EventViewer Test" (row 0, handler dataModeRunFromDebugMenu), "Battle test Robo" (row 1, handler battleHudBenchSetup)
- * and "Exit" (row 2, no handler). gBattleHudBenchStepTableTail below holds the zero bytes that end the last label. */
-RenderStepRecord x3_gBattleHudBenchStepTable[2] = {
-    {x3_dataModeRunFromDebugMenu, "Battle test Robo"},
-    {x3_battleHudBenchSetup, "Exit"},
+/* Render step table: three records pairing each menu row's handler and label. */
+RenderStepRecord x3_gBattleHudBenchStepTable[3] = {
+    {x3_dataModeRunFromDebugMenu, "EventViewer Test"},
+    {x3_battleHudBenchSetup, "Battle test Robo"},
+    {0, "Exit"},
 };
-
-s32 x3_gBattleHudBenchStepTableTail[2] = {0, 0};
 
 BenchStepFn x3_gRenderCallback = 0;
 
@@ -1019,7 +1012,7 @@ typedef struct EsSlotRecord {
 
 extern s32 x3_gBattleHudBenchState;
 extern void x3_xglRenderClearFrame(void);
-static s32 gBattleHudBenchEsSlots[64];
+static EsSlotRecord gBattleHudBenchEsSlots[4];
 static Ring440 gBattleHudBenchRing;
 static s16 sBattleHudBenchRingBounds[4];
 static EsChoiceEntry gBattleHudBenchEntry;
@@ -1050,11 +1043,7 @@ extern void x3_mainSequenceStart(void);
 extern void x3_publishedCountSet(s32 count);
 extern void x3_hudResetSceneGroupsAndDamageNumbers(void);
 
-typedef struct EsSlotTable {
-    EsSlotRecord slots[4];
-} EsSlotTable;
-
-#define gEsSlots (((EsSlotTable *)gBattleHudBenchEsSlots)->slots)
+#define gEsSlots gBattleHudBenchEsSlots
 
 /* Setup of the HUD bench ("Battle test Robo" row): clears the frame, sets the test stats of the four E.S. slots (names
  * from gBattleHudBenchEsNames), sets up the party tables and the planes, then installs battleHudBenchFrame as the
@@ -1099,10 +1088,10 @@ s32 x3_battleHudBenchSetup(void) {
     x3_sceneEnter();
     x3_packAppendCallsModeA(x3_gBattleHudBenchModeACalls, 7);
     x3_valueTableStorePrefix(x3_gBattleHudBenchValuePrefixDesc[0]);
-    x3_sceneSlotRecordApply(1, (SlotSetRecord *)(gBattleHudBenchEsSlots));
-    x3_sceneSlotRecordApply(2, (SlotSetRecord *)(gBattleHudBenchEsSlots + 16));
-    x3_sceneSlotRecordApply(3, (SlotSetRecord *)(gBattleHudBenchEsSlots + 32));
-    x3_sceneSlotRecordApply(5, (SlotSetRecord *)(gBattleHudBenchEsSlots + 48));
+    x3_sceneSlotRecordApply(1, (SlotSetRecord *)&gBattleHudBenchEsSlots[0]);
+    x3_sceneSlotRecordApply(2, (SlotSetRecord *)&gBattleHudBenchEsSlots[1]);
+    x3_sceneSlotRecordApply(3, (SlotSetRecord *)&gBattleHudBenchEsSlots[2]);
+    x3_sceneSlotRecordApply(5, (SlotSetRecord *)&gBattleHudBenchEsSlots[3]);
     x3_esHudSetCommandListLayer(1);
     x3_esHudSetUnitPanelLayer(4, 1);
     x3_esHudSetUnitPanelLayer(5, 1);
@@ -1216,10 +1205,10 @@ s32 x3_battleHudBenchFrame(void) {
     }
     x3_esEnGaugeSetup(&sBattleHudBenchPlaneRingParams);
     x3_packAppendCallsModeA(x3_gBattleHudBenchModeACalls, 7);
-    x3_sceneSlotRecordApply(1, (SlotSetRecord *)(gBattleHudBenchEsSlots));
-    x3_sceneSlotRecordApply(2, (SlotSetRecord *)(gBattleHudBenchEsSlots + 16));
-    x3_sceneSlotRecordApply(3, (SlotSetRecord *)(gBattleHudBenchEsSlots + 32));
-    x3_sceneSlotRecordApply(5, (SlotSetRecord *)(gBattleHudBenchEsSlots + 48));
+    x3_sceneSlotRecordApply(1, (SlotSetRecord *)&gBattleHudBenchEsSlots[0]);
+    x3_sceneSlotRecordApply(2, (SlotSetRecord *)&gBattleHudBenchEsSlots[1]);
+    x3_sceneSlotRecordApply(3, (SlotSetRecord *)&gBattleHudBenchEsSlots[2]);
+    x3_sceneSlotRecordApply(5, (SlotSetRecord *)&gBattleHudBenchEsSlots[3]);
     x3_slotUsedFlagsClearAll();
     x3_slotMarkUsed(gBattleHudBenchSlotIndex);
     x3_mainFrameUpdate();
@@ -1505,7 +1494,7 @@ static s32 sBattleHudBenchSetupComplete;
 static s32 sBattleHudBenchResetWordA;
 static s32 sBattleHudBenchResetWordB;
 static s32 gBattleHudBenchSlotIndex;
-static s32 gBattleHudBenchEsSlots[64];
+static EsSlotRecord gBattleHudBenchEsSlots[4];
 static Ring440 gBattleHudBenchRing;
 static s16 sBattleHudBenchRingBounds[4];
 static EsGaugeRequest sBattleHudBenchPlaneRingParams;

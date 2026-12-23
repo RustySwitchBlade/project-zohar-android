@@ -28,6 +28,7 @@
 #include "ov02/robo_battle.h"
 #include "ov02/robo_battle_table.h"
 #include "ov02/unit_cmd.h"
+#include "x3_cheats.h"
 #include "main/xc_decode.h"
 #include "main/sefEffectRuntime.h"
 #include "x3_memory.h"
@@ -1067,9 +1068,14 @@ s32 x3_battleActorCountdownCheck(BattleActor *actor) {
             unitSide = actor->battleUnit;
             battleEntry = ROBO_ACTOR_STATS(actor);
             scaledAmount = (battleEntry->maxHp * COUNTDOWN_HP_PERCENT) / 100;
+            if (x3_cheat_no_damage() && actor->battleKey > 0 && actor->battleKey < BATTLE_UNIT_COUNT) {
+                scaledAmount = 0;
+            }
             x3_calcHp(unitSide, -scaledAmount);
             x3_publishEntryRecords();
-            x3_battleUnitSubmitQueuedValue(actor, scaledAmount, 1);
+            if (scaledAmount > 0) {
+                x3_battleUnitSubmitQueuedValue(actor, scaledAmount, 1);
+            }
             x3_battleActorPostStartEvent(actor);
         } else {
             x3_battleActorStateSet(actor, 1, 0, 0);
@@ -1294,8 +1300,8 @@ void x3_battleActorReset(BattleActor *actor) {
 
 extern const char x3_gBattlePayloadAssert[];
 
-/* Fixed address of the payload handed to xcLocatePayload. */
-#define BATTLE_PAYLOAD_ADDRESS 0x00980000
+/* Action model payload buffer handed to xcLocatePayload (PS2 0x00980000). */
+#define BATTLE_PAYLOAD_ADDRESS x3_memWindowAt(X3_WIN_ACTION_MODEL)
 
 /* the assert's format: no extended motion, with the BIC key and name */
 /* Applies the action entry's weapon data to the actor and attaches the sections of the fixed payload: the first is
@@ -1316,7 +1322,7 @@ void x3_battleActorAttachActionPayload(BattleActor *actor, s32 actionNumber) {
         weapon = x3_battleWeaponEntryGet(templateNo);
         ROBO_ACTOR_STATS(actor)->joints[3] = weapon->joint;
     }
-    if (x3_xcLocatePayload(&payloadLinks, (u8 *)BATTLE_PAYLOAD_ADDRESS) == 0) {
+    if (x3_xcLocatePayload(&payloadLinks, BATTLE_PAYLOAD_ADDRESS) == 0) {
         x3_assertFailed(x3_gBattlePayloadAssert, x3_gBattleSourceFile, 0x4B6);
     }
     actor->extEffect = payloadLinks->secondPresent != 0 ? (u8 *)payloadLinks + payloadLinks->secondOffset : 0;
@@ -1396,7 +1402,7 @@ void x3_roboExtEffectPayloadLoad(void) {
     u8 *resultSection;
     u8 *soundSection;
 
-    if (x3_xcLocatePayload(&payloadLinks, (u8 *)BATTLE_PAYLOAD_ADDRESS) == 0) {
+    if (x3_xcLocatePayload(&payloadLinks, BATTLE_PAYLOAD_ADDRESS) == 0) {
         x3_assertFailed(x3_gBattlePayloadAssert, x3_gBattleSourceFile, 0x4E9);
     }
     resultSection = payloadLinks->secondPresent != 0 ? (u8 *)payloadLinks + payloadLinks->secondOffset : 0;

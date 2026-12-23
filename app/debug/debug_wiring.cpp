@@ -158,30 +158,34 @@ const SpeedChoice *speed_neighbour(int direction) {
 /* The speed in one translated sentence, and the colour of the status line: empty at the normal
  * speed with the game running. */
 std::string speed_sentence(bool for_status) {
+    const bool paused = zrt_clock_paused();
+    const int speed = zrt_clock_speed();
+    if (for_status && !paused && speed == ZRT_SPEED_NORMAL)
+        return std::string();
     const char *key = nullptr;
     for (const SpeedChoice &c : kSpeeds)
-        if (c.percent == zrt_clock_speed())
+        if (c.percent == speed)
             key = c.label_key;
     char percent[32];
-    std::snprintf(percent, sizeof(percent), "%g", zrt_clock_speed() / 100.0);
+    std::snprintf(percent, sizeof(percent), "%g", speed / 100.0);
     const char *speed_text = key ? zstr_get(key) : percent;
     char text[256];
-    if (zrt_clock_paused()) {
+    if (paused) {
         char frame[32];
         std::snprintf(frame, sizeof(frame), "%llu", static_cast<unsigned long long>(zrt_clock_frame_count()));
         const char *args[] = {frame};
         zstr_format(text, sizeof(text), for_status ? "speed.status.paused" : "speed.state.paused", args, 1);
         return text;
     }
-    if (zrt_clock_speed() == ZRT_SPEED_NORMAL)
+    if (speed == ZRT_SPEED_NORMAL)
         return for_status ? std::string() : std::string(zstr_get("speed.state.normal"));
     /* The player's own speeds have their words, and an indicator that can be turned off. */
     if (for_status && (speed_source() == SPEED_SOURCE_FAST_FORWARD || speed_source() == SPEED_SOURCE_BATTLE))
         return speed_indicator_text();
     const char *args[] = {speed_text};
     zstr_format(text, sizeof(text),
-                zrt_clock_speed() < ZRT_SPEED_NORMAL ? (for_status ? "speed.status.slow" : "speed.state.slow")
-                                                     : (for_status ? "speed.status.fast" : "speed.state.fast"),
+                speed < ZRT_SPEED_NORMAL ? (for_status ? "speed.status.slow" : "speed.state.slow")
+                                         : (for_status ? "speed.status.fast" : "speed.state.fast"),
                 args, 1);
     return text;
 }
@@ -191,8 +195,6 @@ void draw_speed(void *) {
     const bool changed = zrt_clock_paused() || zrt_clock_speed() != ZRT_SPEED_NORMAL;
     std::string sentence = speed_sentence(false);
     zdbg_text_state(changed ? ZDBG_STATE_WARNING : ZDBG_STATE_GOOD, "%s", sentence.c_str());
-    if (zrt_clock_mode() == ZRT_CLOCK_AUDIO)
-        zdbg_text_wrapped("%s", zstr_get("speed.movie"));
     /* Whoever set the speed, the panel shows it: here is who. */
     if (speed_source() != SPEED_SOURCE_NONE) {
         const char *who = speed_source() == SPEED_SOURCE_DEBUG          ? "speed.source.debug"

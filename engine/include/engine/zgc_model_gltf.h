@@ -40,11 +40,34 @@ const uint32_t kModelGltfFormat = 1;
 /* The longest triangle strip an import builds, the room of the vertex programs' input buffer. */
 const uint32_t kModelGltfMaxStrip = 60;
 
-/* A joint of the skeleton: its name and its rest matrix as the file has it (16 floats, rows
- * first with the translation in the last row, which is glTF's column order). */
+/* A joint of the skeleton: its name, its global rest matrix in model space (16 floats, rows
+ * first with the translation in the last row, which is glTF's column order), an optional explicit
+ * inverse bind matrix (when has_inverse_bind is true; otherwise computed as the inverse of matrix),
+ * and its parent joint index (-1 for a root joint directly under node 0). */
 struct GltfJoint {
     std::string name;
     float matrix[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float inverse_bind[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    bool has_inverse_bind = false;
+    int32_t parent = -1;
+};
+
+/* One animated joint channel inside a GltfAnimation. Each property vector is either empty
+ * (constant at the joint's rest pose, no glTF channel emitted), has 1 keyframe (constant non-rest
+ * pose held for the clip), or has times.size() keyframes. */
+struct GltfAnimationChannel {
+    int32_t joint = -1;
+    std::vector<float> translation; /* 3 per keyframe */
+    std::vector<float> rotation;    /* 4 per keyframe: unit quaternion x, y, z, w */
+    std::vector<float> scale;       /* 3 per keyframe */
+};
+
+/* One animation clip written to glTF's animations array (read-only reference for 3D tools; ignored
+ * on import because the games keep their own motion files). */
+struct GltfAnimation {
+    std::string name;
+    std::vector<float> times; /* seconds, strictly increasing */
+    std::vector<GltfAnimationChannel> channels;
 };
 
 /* What a game says about a model besides its twin. */
@@ -61,7 +84,24 @@ struct ModelGltfDescription {
     /* Per material two picture URIs, the main window's and the reflection window's, relative to
      * the folder of the file and with the characters URIs reserve escaped; empty for none. */
     std::vector<std::string> images;
+    /* Optional animations baked against the joints above (not required on import). */
+    std::vector<GltfAnimation> animations;
 };
+
+/* Inverts an affine 4x4 matrix in glTF column order (lane w of columns 0..2 cleared, m[15] = 1).
+ * Returns false and writes the identity when the upper 3x3 is singular. */
+bool invert_affine_matrix(const float in[16], float out[16]);
+
+/* Builds a GltfAnimation from baked global joint poses.
+ *   joint_indices   indices into joints[] that are driven by the pose array;
+ *   global_poses    frames * joint_indices.size() * 16 floats (frame-major, then joint_indices
+ *                   order, glTF column order).
+ * Converts each joint to local TRS relative to its parent in joints[], enforces quaternion sign
+ * continuity, prunes channels identical to the rest pose, and collapses constant non-rest channels
+ * to a single keyframe. Returns true when at least one animated channel was produced. */
+bool build_gltf_animation(const std::string &name, const std::vector<GltfJoint> &joints,
+                          const std::vector<int32_t> &joint_indices, const std::vector<float> &times,
+                          const std::vector<float> &global_poses, GltfAnimation &out);
 
 /* Writes a twin as glTF: the text, and the buffer that the text names bin_uri. */
 bool write_model_gltf(const ModelTwin &twin, const ModelGltfDescription &description, const std::string &bin_uri,

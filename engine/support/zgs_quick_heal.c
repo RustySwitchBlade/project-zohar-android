@@ -337,11 +337,14 @@ static int run_item_phase(const ZgsQuickHealOps *ops, void *ctx, ZgsQuickHealMem
     if (!ops->list_items || !ops->predict_item_heal || !ops->use_item)
         return 0;
     for (step = 0; step < ZGS_QUICK_HEAL_MAX_STEPS && *total_missing > 0; step++) {
-        int item_count = ops->list_items(ctx, items, ZGS_QUICK_HEAL_MAX_ITEMS);
+        int item_count;
         ItemChoice choice;
         int found = 0;
         int tier;
         int old_missing = *total_missing;
+
+        memset(items, 0, sizeof(items));
+        item_count = ops->list_items(ctx, items, ZGS_QUICK_HEAL_MAX_ITEMS);
 
         if (item_count > ZGS_QUICK_HEAL_MAX_ITEMS)
             item_count = ZGS_QUICK_HEAL_MAX_ITEMS;
@@ -462,4 +465,277 @@ int zgs_quick_heal_run(const ZgsQuickHealOps *ops, void *ctx, int priority, ZgsQ
     if (out)
         *out = result;
     return result.outcome;
+}
+
+static void plan_record_item(ZgsQuickHealPlan *plan, int item_id, int stock_before, int no_consume) {
+    int i;
+    for (i = 0; i < plan->item_count; i++) {
+        if (plan->items[i].item_id == item_id) {
+            plan->items[i].used++;
+            if (no_consume) {
+                plan->items[i].stock_after = plan->items[i].stock_before;
+            } else {
+                plan->items[i].stock_after = plan->items[i].stock_before - plan->items[i].used;
+                if (plan->items[i].stock_after < 0)
+                    plan->items[i].stock_after = 0;
+            }
+            return;
+        }
+    }
+    if (plan->item_count < ZGAME_QUICK_HEAL_PREVIEW_MAX_ITEMS) {
+        ZgsQuickHealPlanItem *entry = &plan->items[plan->item_count++];
+        entry->item_id = item_id;
+        entry->used = 1;
+        entry->stock_before = stock_before;
+        entry->stock_after = no_consume ? stock_before : (stock_before > 0 ? stock_before - 1 : 0);
+    }
+}
+
+static void plan_record_skill(ZgsQuickHealPlan *plan, int caster_id, int skill_id, int ep_cost, int ep_before_initial,
+                              int ep_after_now) {
+    int i;
+    for (i = 0; i < plan->skill_count; i++) {
+        if (plan->skills[i].caster_id == caster_id && plan->skills[i].skill_id == skill_id) {
+            plan->skills[i].casts++;
+            plan->skills[i].ep_cost += ep_cost;
+            plan->skills[i].caster_ep_after = ep_after_now;
+            return;
+        }
+    }
+    if (plan->skill_count < ZGAME_QUICK_HEAL_PREVIEW_MAX_SKILLS) {
+        ZgsQuickHealPlanSkill *entry = &plan->skills[plan->skill_count++];
+        entry->caster_id = caster_id;
+        entry->skill_id = skill_id;
+        entry->casts = 1;
+        entry->ep_cost = ep_cost;
+        entry->caster_ep_before = ep_before_initial;
+        entry->caster_ep_after = ep_after_now;
+    }
+}
+
+static void plan_item_phase(const ZgsQuickHealOps *ops, void *ctx, ZgsQuickHealMember *members, int member_count,
+                            int *missing, int *injured_count, int *most_injured, int *total_missing,
+                            ZgsQuickHealItem *items, const int *initial_stock, int item_count, ZgsQuickHealPlan *plan) {
+    int step;
+
+    if (!ops->list_items || !ops->predict_item_heal || item_count <= 0)
+        return;
+    for (step = 0; step < ZGS_QUICK_HEAL_MAX_STEPS && *total_missing > 0; step++) {
+        ItemChoice choice;
+        int found = 0;
+        int tier;
+        int item_idx = -1;
+        int old_missing = *total_missing;
+        int i, m;
+
+        for (tier = 0; tier <= 1 && !found; tier++) {
+            found = choose_item_for_tier(ops, ctx, members, member_count, missing, *injured_count, *most_injured,
+                                         items, item_count, tier, &choice);
+        }
+        if (!found)
+            break;
+        for (i = 0; i < item_count; i++) {
+            if (items[i].id == choice.item_id) {
+                item_idx = i;
+                break;
+            }
+        }
+        if (item_idx < 0 || items[item_idx].count <= 0)
+            break;
+
+        if (items[item_idx].all_party) {
+            for (m = 0; m < member_count; m++) {
+                int pred;
+                if (missing[m] <= 0)
+                    continue;
+                pred = ops->predict_item_heal(ctx, choice.item_id, members[m].id);
+                if (pred > 0) {
+                    members[m].hp += pred;
+                    if (members[m].hp > members[m].max_hp)
+                        members[m].hp = members[m].max_hp;
+                }
+            }
+        } else {
+            for (m = 0; m < member_count; m++) {
+                if (members[m].id == choice.target_id) {
+                    int pred = ops->predict_item_heal(ctx, choice.item_id, members[m].id);
+                    if (pred > 0) {
+                        members[m].hp += pred;
+                        if (members[m].hp > members[m].max_hp)
+                            members[m].hp = members[m].max_hp;
+                    }
+                    break;
+                }
+            }
+        }
+
+        *total_missing = party_missing(members, member_count, missing, injured_count, most_injured);
+        if (*total_missing >= old_missing)
+            break;
+        if (!items[item_idx].no_consume)
+            items[item_idx].count--;
+        plan->items_used++;
+        plan->hp_restored += old_missing - *total_missing;
+        plan_record_item(plan, choice.item_id, initial_stock[item_idx], items[item_idx].no_consume);
+    }
+}
+
+static void plan_skill_phase(const ZgsQuickHealOps *ops, void *ctx, ZgsQuickHealMember *members,
+                             const ZgsQuickHealMember *orig_members, int member_count, int *missing, int *injured_count,
+                             int *most_injured, int *total_missing, ZgsQuickHealPlan *plan) {
+    ZgsQuickHealSkill skills[ZGS_QUICK_HEAL_MAX_SKILLS];
+    int step;
+
+    if (!ops->list_skills || !ops->predict_skill_heal)
+        return;
+    for (step = 0; step < ZGS_QUICK_HEAL_MAX_STEPS && *total_missing > 0; step++) {
+        int skill_count = ops->list_skills(ctx, members, member_count, skills, ZGS_QUICK_HEAL_MAX_SKILLS);
+        SkillChoice choice;
+        int old_missing = *total_missing;
+        int is_party = 0;
+        int s, m;
+
+        if (skill_count > ZGS_QUICK_HEAL_MAX_SKILLS)
+            skill_count = ZGS_QUICK_HEAL_MAX_SKILLS;
+        if (!choose_skill(ops, ctx, members, member_count, missing, *injured_count, *most_injured, skills, skill_count,
+                          &choice)) {
+            break;
+        }
+        for (s = 0; s < skill_count; s++) {
+            if (skills[s].caster_index == choice.caster_index && skills[s].skill_id == choice.skill_id) {
+                is_party = skills[s].all_party != 0;
+                break;
+            }
+        }
+        if (is_party) {
+            for (m = 0; m < member_count; m++) {
+                int pred;
+                if (missing[m] <= 0)
+                    continue;
+                pred = ops->predict_skill_heal(ctx, choice.caster_id, choice.skill_id, members[m].id);
+                if (pred > 0) {
+                    members[m].hp += pred;
+                    if (members[m].hp > members[m].max_hp)
+                        members[m].hp = members[m].max_hp;
+                }
+            }
+        } else {
+            int m_idx = choice.target_index;
+            if (m_idx >= 0 && m_idx < member_count) {
+                int pred = ops->predict_skill_heal(ctx, choice.caster_id, choice.skill_id, members[m_idx].id);
+                if (pred > 0) {
+                    members[m_idx].hp += pred;
+                    if (members[m_idx].hp > members[m_idx].max_hp)
+                        members[m_idx].hp = members[m_idx].max_hp;
+                }
+            }
+        }
+
+        *total_missing = party_missing(members, member_count, missing, injured_count, most_injured);
+        if (*total_missing >= old_missing)
+            break;
+        if (choice.ep_cost > 0 && members[choice.caster_index].ep >= choice.ep_cost)
+            members[choice.caster_index].ep -= choice.ep_cost;
+        plan->skills_used++;
+        plan->ep_spent += choice.ep_cost;
+        plan->hp_restored += old_missing - *total_missing;
+        plan_record_skill(plan, choice.caster_id, choice.skill_id, choice.ep_cost, orig_members[choice.caster_index].ep,
+                          members[choice.caster_index].ep);
+    }
+}
+
+int zgs_quick_heal_plan(const ZgsQuickHealOps *ops, void *ctx, int priority, ZgsQuickHealPlan *out) {
+    ZgsQuickHealPlan plan;
+    ZgsQuickHealMember orig_members[ZGS_QUICK_HEAL_MAX_MEMBERS];
+    ZgsQuickHealMember sim_members[ZGS_QUICK_HEAL_MAX_MEMBERS];
+    ZgsQuickHealItem sim_items[ZGS_QUICK_HEAL_MAX_ITEMS];
+    int initial_stock[ZGS_QUICK_HEAL_MAX_ITEMS];
+    int missing[ZGS_QUICK_HEAL_MAX_MEMBERS];
+    int member_count;
+    int item_count = 0;
+    int injured_count = 0;
+    int most_injured = -1;
+    int total_missing;
+    int i;
+
+    memset(&plan, 0, sizeof(plan));
+    plan.outcome = ZGAME_QUICK_HEAL_ALREADY_FULL;
+    if (!ops || !ops->read_party) {
+        if (out)
+            *out = plan;
+        return plan.outcome;
+    }
+
+    member_count = ops->read_party(ctx, orig_members, ZGS_QUICK_HEAL_MAX_MEMBERS);
+    if (member_count > ZGS_QUICK_HEAL_MAX_MEMBERS)
+        member_count = ZGS_QUICK_HEAL_MAX_MEMBERS;
+    if (member_count <= 0) {
+        if (out)
+            *out = plan;
+        return plan.outcome;
+    }
+    memcpy(sim_members, orig_members, (size_t)member_count * sizeof(ZgsQuickHealMember));
+    total_missing = party_missing(sim_members, member_count, missing, &injured_count, &most_injured);
+    if (total_missing <= 0) {
+        if (out)
+            *out = plan;
+        return plan.outcome;
+    }
+
+    if (ops->list_items) {
+        memset(sim_items, 0, sizeof(sim_items));
+        item_count = ops->list_items(ctx, sim_items, ZGS_QUICK_HEAL_MAX_ITEMS);
+        if (item_count > ZGS_QUICK_HEAL_MAX_ITEMS)
+            item_count = ZGS_QUICK_HEAL_MAX_ITEMS;
+        for (i = 0; i < item_count; i++)
+            initial_stock[i] = sim_items[i].count;
+    }
+
+    if (priority == ZGAME_QUICK_HEAL_SKILLS_FIRST) {
+        plan_skill_phase(ops, ctx, sim_members, orig_members, member_count, missing, &injured_count, &most_injured,
+                         &total_missing, &plan);
+        if (total_missing > 0) {
+            plan_item_phase(ops, ctx, sim_members, member_count, missing, &injured_count, &most_injured, &total_missing,
+                            sim_items, initial_stock, item_count, &plan);
+        }
+    } else {
+        plan_item_phase(ops, ctx, sim_members, member_count, missing, &injured_count, &most_injured, &total_missing,
+                        sim_items, initial_stock, item_count, &plan);
+        if (total_missing > 0) {
+            plan_skill_phase(ops, ctx, sim_members, orig_members, member_count, missing, &injured_count, &most_injured,
+                             &total_missing, &plan);
+        }
+    }
+
+    /* Update caster_ep_after for every skill entry to reflect the caster's final EP after all casts. */
+    for (i = 0; i < plan.skill_count; i++) {
+        int m;
+        for (m = 0; m < member_count; m++) {
+            if (sim_members[m].id == plan.skills[i].caster_id) {
+                plan.skills[i].caster_ep_after = sim_members[m].ep;
+                break;
+            }
+        }
+    }
+
+    for (i = 0; i < member_count && plan.member_count < ZGAME_QUICK_HEAL_PREVIEW_MAX_MEMBERS; i++) {
+        if (orig_members[i].hp < orig_members[i].max_hp) {
+            ZgsQuickHealPlanMember *entry = &plan.members[plan.member_count++];
+            entry->member_id = orig_members[i].id;
+            entry->hp_before = orig_members[i].hp;
+            entry->hp_after = sim_members[i].hp;
+            entry->max_hp = orig_members[i].max_hp;
+        }
+    }
+
+    if (total_missing <= 0)
+        plan.outcome = ZGAME_QUICK_HEAL_FULL;
+    else if (plan.hp_restored > 0)
+        plan.outcome = ZGAME_QUICK_HEAL_PARTIAL;
+    else
+        plan.outcome = ZGAME_QUICK_HEAL_UNAVAILABLE;
+
+    if (out)
+        *out = plan;
+    return plan.outcome;
 }

@@ -91,6 +91,8 @@ struct ZpkWriter {
     bool failed = false;
     std::string final_path;       /* set for a resumable writer: the name the finished pack gets */
     std::FILE *journal = nullptr; /* one record per complete entry */
+    std::vector<uint8_t> journal_pending;
+    uint64_t journal_flushed_pos = kHeaderSize;
     std::set<std::pair<std::string, uint32_t>> known;
 
     bool write(const void *data, size_t size) {
@@ -133,12 +135,29 @@ struct ZpkWriter {
 /* Journal record: u32 mark, u32 key length, key bytes, u64 size, u32 tag, u32 flags, hash[16],
  * u32 chunk count, chunks (u64 offset, u32 stored), u64 XXH3-64 of everything before it. */
 static const uint32_t kJournalMark = 0x4A4B505Au; /* "ZPKJ" */
+static const uint64_t kJournalFlushBytes = 4u * 1024u * 1024u;
+
+static bool journal_flush(ZpkWriter *w) {
+    if (!w->journal || w->journal_pending.empty())
+        return true;
+    /* The entry's data reaches the disk before the journal says that it is complete. */
+    if (std::fflush(w->file) != 0)
+        return false;
+    const bool ok = std::fwrite(w->journal_pending.data(), 1, w->journal_pending.size(), w->journal) ==
+                        w->journal_pending.size() &&
+                    std::fflush(w->journal) == 0;
+    if (ok) {
+        w->journal_pending.clear();
+        w->journal_flushed_pos = w->position;
+    }
+    return ok;
+}
 
 static bool journal_append(ZpkWriter *w, const WriterEntry &e) {
-    std::vector<uint8_t> record;
+    const size_t start = w->journal_pending.size();
     auto push = [&](const void *data, size_t size) {
         const uint8_t *bytes = static_cast<const uint8_t *>(data);
-        record.insert(record.end(), bytes, bytes + size);
+        w->journal_pending.insert(w->journal_pending.end(), bytes, bytes + size);
     };
     uint8_t number[8];
     put_u32(number, kJournalMark);
@@ -161,12 +180,11 @@ static bool journal_append(ZpkWriter *w, const WriterEntry &e) {
         put_u32(number, c.stored);
         push(number, 4);
     }
-    put_u64(number, XXH3_64bits(record.data(), record.size()));
+    put_u64(number, XXH3_64bits(w->journal_pending.data() + start, w->journal_pending.size() - start));
     push(number, 8);
-    /* The entry's data reaches the disk before the journal says that it is complete. */
-    if (std::fflush(w->file) != 0)
-        return false;
-    return std::fwrite(record.data(), 1, record.size(), w->journal) == record.size() && std::fflush(w->journal) == 0;
+    if (w->position >= w->journal_flushed_pos + kJournalFlushBytes || w->journal_pending.size() >= (256u << 10))
+        return journal_flush(w);
+    return true;
 }
 
 /* Reads the complete records of a journal. Returns the file position after the last entry's data. */
@@ -250,10 +268,13 @@ ZpkWriter *zpk_writer_open_resumable(const char *path, uint32_t kind, const uint
             w->failed = true;
         } else {
             std::vector<WriterEntry> kept = w->entries;
+            w->journal_flushed_pos = w->position;
             for (const WriterEntry &e : kept) {
                 if (!journal_append(w, e))
                     w->failed = true;
             }
+            if (!journal_flush(w))
+                w->failed = true;
         }
     } else {
         w = zpk_writer_create(part.c_str(), kind, identity, compression_level);
@@ -368,12 +389,15 @@ void zpk_writer_abort(ZpkWriter *w) {
 }
 
 void zpk_writer_suspend(ZpkWriter *w) {
+    journal_flush(w);
     writer_free(w);
 }
 
 int zpk_writer_finish(ZpkWriter *w) {
     if (w->open_entry)
         zpk_writer_end(w);
+    if (w->journal && !journal_flush(w))
+        w->failed = true;
     std::vector<size_t> order(w->entries.size());
     for (size_t i = 0; i < order.size(); i++)
         order[i] = i;
@@ -668,6 +692,7 @@ namespace {
 /* zpk_counters */
 std::atomic<uint64_t> g_reads{0}, g_read_bytes{0}, g_chunks_expanded{0}, g_bytes_expanded{0}, g_expand_ns{0},
     g_read_ns{0};
+std::atomic<bool> g_timing_enabled{false};
 
 uint64_t steady_ns() {
     return static_cast<uint64_t>(
@@ -676,15 +701,86 @@ uint64_t steady_ns() {
 }
 
 /* Counts one expanded chunk of the given size that began at the given time. */
-void count_expanded(uint64_t started_ns, size_t bytes) {
+void count_expanded(bool timed, uint64_t started_ns, size_t bytes) {
     g_chunks_expanded.fetch_add(1, std::memory_order_relaxed);
     g_bytes_expanded.fetch_add(bytes, std::memory_order_relaxed);
-    g_expand_ns.fetch_add(steady_ns() - started_ns, std::memory_order_relaxed);
+    if (timed)
+        g_expand_ns.fetch_add(steady_ns() - started_ns, std::memory_order_relaxed);
 }
+
+struct ThreadDCtx {
+    ZSTD_DCtx *ctx = nullptr;
+    ZSTD_DCtx *get() {
+        if (!ctx)
+            ctx = ZSTD_createDCtx();
+        return ctx;
+    }
+    ~ThreadDCtx() {
+        if (ctx)
+            ZSTD_freeDCtx(ctx);
+    }
+};
+
+struct ThreadHashState {
+    XXH3_state_t *state = nullptr;
+    XXH3_state_t *get() {
+        if (!state)
+            state = XXH3_createState();
+        return state;
+    }
+    ~ThreadHashState() {
+        if (state)
+            XXH3_freeState(state);
+    }
+};
+
+/* Per-thread 4-entry LRU chunk cache so interleaved small reads (such as video + audio or
+ * neighboring archive files) expand each chunk once. */
+struct ChunkCache {
+    static constexpr int kSlots = 4;
+    struct Slot {
+        uint64_t generation = 0;
+        uint64_t file_offset = 0;
+        uint64_t lru = 0;
+        std::vector<uint8_t> data;
+    };
+    Slot slots[kSlots];
+    uint64_t clock = 0;
+
+    Slot *find(uint64_t gen, uint64_t off, size_t size) {
+        for (int i = 0; i < kSlots; i++) {
+            if (slots[i].generation == gen && slots[i].file_offset == off && slots[i].data.size() == size) {
+                slots[i].lru = ++clock;
+                return &slots[i];
+            }
+        }
+        return nullptr;
+    }
+
+    Slot *victim() {
+        int best = 0;
+        for (int i = 1; i < kSlots; i++) {
+            if (slots[i].generation == 0) {
+                best = i;
+                break;
+            }
+            if (slots[i].lru < slots[best].lru)
+                best = i;
+        }
+        slots[best].generation = 0;
+        slots[best].lru = ++clock;
+        return &slots[best];
+    }
+};
 
 } // namespace
 
+void zpk_set_timing_enabled(bool enabled) {
+    g_timing_enabled.store(enabled, std::memory_order_relaxed);
+}
+
 void zpk_counters(ZpkCounters *out) {
+    g_timing_enabled.store(true, std::memory_order_relaxed);
     out->reads = g_reads.load(std::memory_order_relaxed);
     out->bytes = g_read_bytes.load(std::memory_order_relaxed);
     out->chunks_expanded = g_chunks_expanded.load(std::memory_order_relaxed);
@@ -698,27 +794,27 @@ int zpk_read(const ZpkPack *pack, uint64_t index, uint64_t offset, void *out, si
         return Z_ERROR_RANGE;
     g_reads.fetch_add(1, std::memory_order_relaxed);
     g_read_bytes.fetch_add(size, std::memory_order_relaxed);
-    /* Counts the time of the read on every way out. */
+    const bool timed = g_timing_enabled.load(std::memory_order_relaxed);
+    /* Counts the time of the read on every way out when timing is enabled. */
     struct Timer {
-        uint64_t started = steady_ns();
-        ~Timer() { g_read_ns.fetch_add(steady_ns() - started, std::memory_order_relaxed); }
-    } timer;
+        bool active;
+        uint64_t started;
+        explicit Timer(bool on) : active(on), started(on ? steady_ns() : 0) {}
+        ~Timer() {
+            if (active)
+                g_read_ns.fetch_add(steady_ns() - started, std::memory_order_relaxed);
+        }
+    } timer(timed);
     const uint8_t *r = pack->record(index);
     uint64_t entry_size = get_u64(r + 16);
     if (offset > entry_size || size > entry_size - offset)
         return Z_ERROR_RANGE;
     const uint8_t *chunks = &pack->index[get_u64(r + 24)];
     uint8_t *dst = static_cast<uint8_t *>(out);
-    /* The last chunk this thread read or expanded for a part of it. A file read in small pieces,
-     * as the game reads many of its files and the movie player its movies, then reads and expands
-     * each chunk once instead of once per piece. */
-    struct LastChunk {
-        uint64_t generation = 0, file_offset = 0;
-        std::vector<uint8_t> data;
-    };
-    thread_local LastChunk last;
+    thread_local ChunkCache cache;
     /* The stored bytes of a compressed chunk, read from the file before they are expanded. */
     thread_local std::vector<uint8_t> stored_bytes;
+    thread_local ThreadDCtx dctx_holder;
     while (size > 0) {
         uint64_t number = offset / ZPK_CHUNK_SIZE;
         size_t in_chunk = static_cast<size_t>(offset % ZPK_CHUNK_SIZE);
@@ -740,14 +836,13 @@ int zpk_read(const ZpkPack *pack, uint64_t index, uint64_t offset, void *out, si
             if (!read_at(pack, file_offset, dst, n))
                 return Z_ERROR_IO;
         } else {
-            const bool cached = !whole && last.generation == pack->generation && last.file_offset == file_offset &&
-                                last.data.size() == chunk_size;
-            if (!cached) {
+            ChunkCache::Slot *slot = whole ? nullptr : cache.find(pack->generation, file_offset, chunk_size);
+            if (!slot) {
                 uint8_t *target = dst;
                 if (!whole) {
-                    last.generation = 0;
-                    last.data.resize(chunk_size);
-                    target = last.data.data();
+                    slot = cache.victim();
+                    slot->data.resize(chunk_size);
+                    target = slot->data.data();
                 }
                 if (raw) {
                     /* Part of a stored chunk: the whole chunk is read once for the pieces that
@@ -758,19 +853,21 @@ int zpk_read(const ZpkPack *pack, uint64_t index, uint64_t offset, void *out, si
                     stored_bytes.resize(stored);
                     if (!read_at(pack, file_offset, stored_bytes.data(), stored))
                         return Z_ERROR_IO;
-                    uint64_t started = steady_ns();
-                    size_t got = ZSTD_decompress(target, chunk_size, stored_bytes.data(), stored);
-                    count_expanded(started, chunk_size);
+                    const uint64_t started = timed ? steady_ns() : 0;
+                    ZSTD_DCtx *dctx = dctx_holder.get();
+                    const size_t got = dctx ? ZSTD_decompressDCtx(dctx, target, chunk_size, stored_bytes.data(), stored)
+                                            : ZSTD_decompress(target, chunk_size, stored_bytes.data(), stored);
+                    count_expanded(timed, started, chunk_size);
                     if (ZSTD_isError(got) || got != chunk_size)
                         return Z_ERROR_CORRUPT;
                 }
                 if (!whole) {
-                    last.generation = pack->generation;
-                    last.file_offset = file_offset;
+                    slot->generation = pack->generation;
+                    slot->file_offset = file_offset;
                 }
             }
             if (!whole)
-                std::memcpy(dst, last.data.data() + in_chunk, n);
+                std::memcpy(dst, slot->data.data() + in_chunk, n);
         }
         dst += n;
         offset += n;
@@ -784,9 +881,14 @@ int zpk_verify_entry(const ZpkPack *pack, uint64_t index) {
     int result = zpk_entry_info(pack, index, &info);
     if (result != Z_OK)
         return result;
-    XXH3_state_t *state = XXH3_createState();
+    thread_local ThreadHashState hash_holder;
+    thread_local std::vector<uint8_t> buffer;
+    XXH3_state_t *state = hash_holder.get();
+    if (!state)
+        return Z_ERROR_OUT_OF_MEMORY;
+    if (buffer.size() < ZPK_CHUNK_SIZE)
+        buffer.resize(ZPK_CHUNK_SIZE);
     XXH3_128bits_reset(state);
-    std::vector<uint8_t> buffer(ZPK_CHUNK_SIZE);
     for (uint64_t offset = 0; offset < info.size && result == Z_OK;) {
         size_t n = static_cast<size_t>(std::min<uint64_t>(buffer.size(), info.size - offset));
         result = zpk_read(pack, index, offset, buffer.data(), n);
@@ -795,7 +897,6 @@ int zpk_verify_entry(const ZpkPack *pack, uint64_t index) {
     }
     XXH128_canonical_t canonical;
     XXH128_canonicalFromHash(&canonical, XXH3_128bits_digest(state));
-    XXH3_freeState(state);
     if (result == Z_OK && std::memcmp(canonical.digest, info.content_hash, 16) != 0)
         result = Z_ERROR_CORRUPT;
     return result;

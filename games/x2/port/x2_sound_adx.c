@@ -4,8 +4,8 @@
  * An ADX file (formats/sound.md) is a big-endian header (0x8000, the offset of the "(c)CRI" mark,
  * encoding 3, 18-byte frames, 4 bits, channels, rate, sample count, high-pass cutoff, version,
  * and in version 4 headers that are long enough the loop fields), then frames of 18 bytes for each
- * channel, left and right alternating, each with a 16-bit scale and 32 four-bit samples, high
- * nibble first, and an end mark 0x8001.
+ * channel, left and right alternating, each with a 16-bit scale header (13-bit scale - 1, or bit
+ * 15 set for an end mark) and 32 four-bit samples, high nibble first, and an end mark 0x8001.
  *
  * A sample is nibble * scale plus a prediction from the two samples before it:
  *   (coefficient[0] * last + coefficient[1] * before) >> 12, limited to 16 bits,
@@ -44,6 +44,8 @@
 #define FED_TRIM_BYTES (64u * 1024u)
 #define FED_MIN_CAPACITY (128u * 1024u)
 #define VOLUME_FLOOR (-960) /* tenths of a decibel: at and below this the output is silent */
+#define ADX_MONO_PAN_NUM 180 /* CRI constant-power center pan for mono ADX streams (180 / 255) */
+#define ADX_MONO_PAN_DEN 255
 #define RESAMPLE_ONE 0x10000u
 
 struct X2SndStream {
@@ -90,11 +92,13 @@ struct X2SndStream {
     uint32_t step;  /* source samples per output frame, 16.16 */
     uint32_t phase; /* 16.16 */
     int16_t previous[2], current[2];
-    bool primed;
+    int primed;
 };
 
 static X2SndStream streams[X2_SND_STREAMS];
 static bool streams_mono;
+
+static void volume_apply(X2SndStream *s);
 
 static int log_channel(void) {
     static int channel = -1;
@@ -171,14 +175,16 @@ int x2_adx_parse(const void *data, size_t size, X2AdxInfo *out) {
 
 int x2_adx_decode_frame(const uint8_t *frame, int frame_bytes, const int16_t coefficient[2], int16_t history[2],
                         int16_t *out) {
-    int scale = x2_snd_be16(frame);
+    uint16_t raw = x2_snd_be16(frame);
+    int scale;
     int count = (frame_bytes - 2) * 2;
     int last = history[0];
     int before = history[1];
     int i;
 
-    if (scale & ADX_SCALE_END_MARK)
+    if (raw & ADX_SCALE_END_MARK)
         return 1;
+    scale = (raw & 0x1FFF) + 1;
     if (count > ADX_FRAME_SAMPLES)
         count = ADX_FRAME_SAMPLES;
     for (i = 0; i < count; i++) {
@@ -271,13 +277,21 @@ static SourceResult output_next(X2SndStream *s, int16_t out[2]) {
 
     if (s->step == RESAMPLE_ONE)
         return source_next(s, out);
-    if (!s->primed) {
-        result = source_next(s, s->current);
+    if (s->primed == 0) {
+        result = source_next(s, s->previous);
         if (result != SOURCE_SAMPLE)
             return result;
-        s->previous[0] = s->current[0];
-        s->previous[1] = s->current[1];
-        s->primed = true;
+        s->primed = 1;
+    }
+    if (s->primed == 1) {
+        result = source_next(s, s->current);
+        if (result == SOURCE_WAIT)
+            return SOURCE_WAIT;
+        if (result == SOURCE_END) {
+            s->current[0] = s->previous[0];
+            s->current[1] = s->previous[1];
+        }
+        s->primed = 2;
     }
     while (s->phase >= RESAMPLE_ONE) {
         int16_t next[2];
@@ -339,7 +353,7 @@ static void decode_reset(X2SndStream *s) {
     s->buffered_frame = UINT32_MAX;
     s->loop_history_saved = false;
     s->phase = 0;
-    s->primed = false;
+    s->primed = 0;
     memcpy(s->history, s->info.history, sizeof(s->history));
     s->step = (uint32_t)(((uint64_t)s->info.rate << 16) / ZA_OUTPUT_RATE);
 }
@@ -352,8 +366,13 @@ static void state_advance(X2SndStream *s) {
         size_t header_bytes = s->available;
         int result;
 
-        if (s->available < ADX_MIN_HEADER || (s->available >= 4 && s->available < (size_t)x2_snd_be16(s->data + 2) + 4))
+        if (s->available < ADX_MIN_HEADER || (s->available >= 4 && s->available < (size_t)x2_snd_be16(s->data + 2) + 4)) {
+            if (fully_read(s)) {
+                zlog_write(log_channel(), ZLOG_ERROR, "stream player %d: the file is not an ADX stream", s->index);
+                s->state = X2_SND_STREAM_ERROR;
+            }
             return;
+        }
         result = x2_adx_parse(s->data, header_bytes, &s->info);
         if (result != Z_OK) {
             zlog_write(log_channel(), ZLOG_ERROR, "stream player %d: the file is not an ADX stream", s->index);
@@ -362,61 +381,116 @@ static void state_advance(X2SndStream *s) {
         }
         s->info_ready = true;
         decode_reset(s);
+        volume_apply(s);
         s->state = X2_SND_STREAM_PREP;
     }
     if (fully_read(s) || s->available >= s->info.data_offset + (s->fed ? FED_PREROLL_BYTES : PREROLL_BYTES))
         s->state = X2_SND_STREAM_PLAYING;
 }
 
-/* Collects a finished read and starts the next one. Called without the lock. */
+/* Collects a finished read and starts the next one. Called without the lock; never holds
+ * the bank mutex across ZFS poll, release, open, read, or close. */
 static void stream_read(X2SndStream *s) {
     int64_t done = 0;
-    int status;
+    ZfsJob *job;
+    ZfsFile *file;
+    uint8_t *owned;
+    size_t available;
+    size_t size;
+    int state;
+    ZfsFile *file_to_close = NULL;
 
-    if (s->job != NULL) {
-        status = zfs_job_poll(s->job, &done);
+    x2_snd_lock();
+    if (!s->taken) {
+        x2_snd_unlock();
+        return;
+    }
+    job = s->job;
+    file = s->file;
+    owned = s->owned;
+    available = s->available;
+    size = s->size;
+    state = s->state;
+    x2_snd_unlock();
+
+    if (job != NULL) {
+        int status = zfs_job_poll(job, &done);
+
         if (status == 0)
             return;
-        zfs_job_release(s->job);
-        s->job = NULL;
+        zfs_job_release(job);
         x2_snd_lock();
+        if (s->job == job)
+            s->job = NULL;
         if (status < 0) {
             zlog_write(log_channel(), ZLOG_ERROR, "stream player %d: a read failed with error %d", s->index, status);
             s->state = X2_SND_STREAM_ERROR;
-        } else {
+        } else if (s->taken && s->state != X2_SND_STREAM_STOP && s->state != X2_SND_STREAM_ERROR) {
             s->available = s->job_offset + s->job_bytes;
             state_advance(s);
         }
+        job = s->job;
+        file = s->file;
+        owned = s->owned;
+        available = s->available;
+        size = s->size;
+        state = s->state;
         x2_snd_unlock();
-        if (status < 0)
-            return;
     }
-    if (s->file != NULL && s->available < s->size && s->state != X2_SND_STREAM_ERROR &&
-        s->state != X2_SND_STREAM_STOP) {
-        size_t bytes = s->size - s->available;
 
-        if (bytes > READ_CHUNK_BYTES)
-            bytes = READ_CHUNK_BYTES;
-        s->job_offset = s->available;
-        s->job_bytes = bytes;
-        s->job = zfs_read_async(s->file, (int64_t)s->job_offset, s->owned + s->job_offset, (int64_t)bytes);
-        if (s->job == NULL) {
+    if (file != NULL && job == NULL) {
+        if (available < size && state != X2_SND_STREAM_ERROR && state != X2_SND_STREAM_STOP) {
+            size_t bytes = size - available;
+            size_t offset = available;
+            ZfsJob *next_job;
+
+            if (bytes > READ_CHUNK_BYTES)
+                bytes = READ_CHUNK_BYTES;
+            next_job = zfs_read_async(file, (int64_t)offset, owned + offset, (int64_t)bytes);
             x2_snd_lock();
-            s->state = X2_SND_STREAM_ERROR;
+            if (next_job == NULL) {
+                if (s->taken)
+                    s->state = X2_SND_STREAM_ERROR;
+                if (s->file == file) {
+                    file_to_close = s->file;
+                    s->file = NULL;
+                }
+            } else if (s->taken && s->file == file && s->owned == owned && s->job == NULL &&
+                       s->state != X2_SND_STREAM_STOP && s->state != X2_SND_STREAM_ERROR) {
+                s->job_offset = offset;
+                s->job_bytes = bytes;
+                s->job = next_job;
+                next_job = NULL;
+            }
+            x2_snd_unlock();
+            if (next_job != NULL) {
+                zfs_job_cancel(next_job);
+                zfs_job_release(next_job);
+            }
+        } else {
+            x2_snd_lock();
+            if (s->file == file) {
+                file_to_close = s->file;
+                s->file = NULL;
+            }
             x2_snd_unlock();
         }
     }
-    if (s->file != NULL && s->job == NULL && s->available >= s->size) {
-        zfs_close(s->file);
-        s->file = NULL;
-    }
+
+    if (file_to_close != NULL)
+        zfs_close(file_to_close);
 }
 
 void x2_snd_streams_update(void) {
     int i;
 
     for (i = 0; i < X2_SND_STREAMS; i++) {
-        if (streams[i].taken)
+        bool taken;
+
+        x2_snd_lock();
+        taken = streams[i].taken;
+        x2_snd_unlock();
+        if (taken)
             stream_read(&streams[i]);
     }
 }
@@ -434,6 +508,8 @@ static void volume_apply(X2SndStream *s) {
         level = 0;
     else
         level = (int32_t)lrint(ZA_PCM_VOLUME_UNITY * pow(10.0, s->attenuation / 200.0));
+    if (s->info_ready && s->info.channels == 1)
+        level = (int32_t)((int64_t)level * ADX_MONO_PAN_NUM / ADX_MONO_PAN_DEN);
     za_pcm_stream_set_volume(x2_snd.bank, s->index, level, level);
 }
 
@@ -442,6 +518,7 @@ X2SndStream *x2_snd_stream_create(void) {
 
     if (x2_snd.bank == NULL)
         return NULL;
+    x2_snd_lock();
     for (i = 0; i < X2_SND_STREAMS; i++) {
         X2SndStream *s = &streams[i];
 
@@ -455,8 +532,10 @@ X2SndStream *x2_snd_stream_create(void) {
         volume_apply(s);
         za_pcm_stream_set_group(x2_snd.bank, i, ZA_GROUP_NONE);
         za_pcm_stream_set_pull(x2_snd.bank, i, stream_pull, s);
+        x2_snd_unlock();
         return s;
     }
+    x2_snd_unlock();
     return NULL;
 }
 
@@ -470,9 +549,13 @@ void x2_snd_stream_stop(X2SndStream *s) {
     ZfsFile *file;
     uint8_t *owned;
 
-    if (s == NULL || !s->taken)
+    if (s == NULL)
         return;
     x2_snd_lock();
+    if (!s->taken) {
+        x2_snd_unlock();
+        return;
+    }
     job = s->job;
     file = s->file;
     owned = s->owned;
@@ -490,6 +573,7 @@ void x2_snd_stream_stop(X2SndStream *s) {
     memset(&s->info, 0, sizeof(s->info));
     s->state = X2_SND_STREAM_STOP;
     decode_reset(s);
+    volume_apply(s);
     x2_snd_unlock();
     /* The read may still write into the buffer until it is released. */
     if (job != NULL) {
@@ -503,12 +587,21 @@ void x2_snd_stream_stop(X2SndStream *s) {
 }
 
 void x2_snd_stream_destroy(X2SndStream *s) {
-    if (s == NULL || !s->taken)
+    bool taken;
+
+    if (s == NULL)
+        return;
+    x2_snd_lock();
+    taken = s->taken;
+    x2_snd_unlock();
+    if (!taken)
         return;
     x2_snd_stream_stop(s);
+    x2_snd_lock();
     if (x2_snd.bank != NULL)
         za_pcm_stream_set_pull(x2_snd.bank, s->index, NULL, NULL);
     s->taken = false;
+    x2_snd_unlock();
 }
 
 void x2_snd_stream_destroy_all(void) {
@@ -520,39 +613,62 @@ void x2_snd_stream_destroy_all(void) {
 
 void x2_snd_streams_shutdown(void) {
     x2_snd_stream_destroy_all();
+    x2_snd_lock();
     streams_mono = false;
+    x2_snd_unlock();
 }
 
 void x2_snd_stream_set_loop(X2SndStream *s, int loop) {
     if (s == NULL)
         return;
     x2_snd_lock();
-    s->loop = loop != 0;
+    if (s->taken)
+        s->loop = loop != 0;
     x2_snd_unlock();
 }
 
 int x2_snd_stream_start_memory(X2SndStream *s, const void *adx, size_t size) {
-    if (s == NULL || !s->taken || adx == NULL)
+    int result;
+    bool taken;
+
+    if (s == NULL || adx == NULL)
+        return Z_ERROR_INVALID_ARGUMENT;
+    x2_snd_lock();
+    taken = s->taken;
+    x2_snd_unlock();
+    if (!taken)
         return Z_ERROR_INVALID_ARGUMENT;
     x2_snd_stream_stop(s);
     x2_snd_lock();
+    if (!s->taken) {
+        x2_snd_unlock();
+        return Z_ERROR_INVALID_ARGUMENT;
+    }
     s->data = adx;
     s->size = size;
     s->available = size;
     s->state = X2_SND_STREAM_DECINFO;
     state_advance(s);
-    if (s->state == X2_SND_STREAM_DECINFO)
-        s->state = X2_SND_STREAM_ERROR; /* the whole file is there and its header is not */
+    result = s->state == X2_SND_STREAM_ERROR ? Z_ERROR_FORMAT : Z_OK;
     x2_snd_unlock();
-    return s->state == X2_SND_STREAM_ERROR ? Z_ERROR_FORMAT : Z_OK;
+    return result;
 }
 
 int x2_snd_stream_start_file(X2SndStream *s, const char *path) {
     ZfsFile *file;
     int64_t bytes;
     uint8_t *buffer;
+    ZfsJob *old_job;
+    ZfsFile *old_file;
+    uint8_t *old_owned;
+    bool taken;
 
-    if (s == NULL || !s->taken)
+    if (s == NULL)
+        return Z_ERROR_INVALID_ARGUMENT;
+    x2_snd_lock();
+    taken = s->taken;
+    x2_snd_unlock();
+    if (!taken)
         return Z_ERROR_INVALID_ARGUMENT;
     x2_snd_stream_stop(s);
     file = x2_snd_open_file(path);
@@ -565,27 +681,64 @@ int x2_snd_stream_start_file(X2SndStream *s, const char *path) {
         if (file != NULL)
             zfs_close(file);
         x2_snd_lock();
-        s->state = X2_SND_STREAM_ERROR;
+        if (s->taken)
+            s->state = X2_SND_STREAM_ERROR;
         x2_snd_unlock();
         return file == NULL ? Z_ERROR_NOT_FOUND : Z_ERROR_OUT_OF_MEMORY;
     }
     x2_snd_lock();
+    if (!s->taken) {
+        x2_snd_unlock();
+        zfs_close(file);
+        zmem_free(buffer);
+        return Z_ERROR_INVALID_ARGUMENT;
+    }
+    old_job = s->job;
+    old_file = s->file;
+    old_owned = s->owned;
+    s->job = NULL;
     s->file = file;
     s->owned = buffer;
     s->data = buffer;
     s->size = (size_t)bytes;
     s->available = 0;
+    s->fed = false;
+    s->fed_base = 0;
+    s->fed_capacity = 0;
+    s->pcm = false;
+    s->info_ready = false;
+    memset(&s->info, 0, sizeof(s->info));
+    decode_reset(s);
     s->state = X2_SND_STREAM_DECINFO;
     x2_snd_unlock();
+    if (old_job != NULL) {
+        zfs_job_cancel(old_job);
+        zfs_job_release(old_job);
+    }
+    if (old_file != NULL)
+        zfs_close(old_file);
+    if (old_owned != NULL)
+        zmem_free(old_owned);
     stream_read(s);
     return Z_OK;
 }
 
 int x2_snd_stream_start_fed(X2SndStream *s) {
-    if (s == NULL || !s->taken)
+    bool taken;
+
+    if (s == NULL)
+        return Z_ERROR_INVALID_ARGUMENT;
+    x2_snd_lock();
+    taken = s->taken;
+    x2_snd_unlock();
+    if (!taken)
         return Z_ERROR_INVALID_ARGUMENT;
     x2_snd_stream_stop(s);
     x2_snd_lock();
+    if (!s->taken) {
+        x2_snd_unlock();
+        return Z_ERROR_INVALID_ARGUMENT;
+    }
     s->fed = true;
     s->size = SIZE_MAX;
     s->state = X2_SND_STREAM_DECINFO;
@@ -594,10 +747,21 @@ int x2_snd_stream_start_fed(X2SndStream *s) {
 }
 
 int x2_snd_stream_start_pcm(X2SndStream *s) {
-    if (s == NULL || !s->taken)
+    bool taken;
+
+    if (s == NULL)
+        return Z_ERROR_INVALID_ARGUMENT;
+    x2_snd_lock();
+    taken = s->taken;
+    x2_snd_unlock();
+    if (!taken)
         return Z_ERROR_INVALID_ARGUMENT;
     x2_snd_stream_stop(s);
     x2_snd_lock();
+    if (!s->taken) {
+        x2_snd_unlock();
+        return Z_ERROR_INVALID_ARGUMENT;
+    }
     s->fed = true;
     s->pcm = true;
     s->size = SIZE_MAX;
@@ -606,6 +770,7 @@ int x2_snd_stream_start_pcm(X2SndStream *s) {
     s->info.samples = UINT32_MAX;
     s->info_ready = true;
     decode_reset(s);
+    volume_apply(s);
     s->state = X2_SND_STREAM_PREP;
     x2_snd_unlock();
     return Z_OK;
@@ -624,11 +789,17 @@ int x2_snd_stream_feed(X2SndStream *s, const void *bytes, size_t count) {
     size_t used;
     int result = Z_OK;
 
-    if (s == NULL || !s->taken || !s->fed || (bytes == NULL && count != 0))
+    if (s == NULL || (bytes == NULL && count != 0))
         return Z_ERROR_INVALID_ARGUMENT;
-    if (count == 0)
-        return Z_OK;
     x2_snd_lock();
+    if (!s->taken || !s->fed) {
+        x2_snd_unlock();
+        return Z_ERROR_INVALID_ARGUMENT;
+    }
+    if (count == 0) {
+        x2_snd_unlock();
+        return Z_OK;
+    }
     if (s->state == X2_SND_STREAM_STOP || s->state == X2_SND_STREAM_ERROR || s->size != SIZE_MAX) {
         x2_snd_unlock();
         return Z_ERROR_INVALID_ARGUMENT;
@@ -675,16 +846,18 @@ int x2_snd_stream_feed(X2SndStream *s, const void *bytes, size_t count) {
 }
 
 void x2_snd_stream_feed_end(X2SndStream *s) {
-    if (s == NULL || !s->taken || !s->fed)
+    if (s == NULL)
         return;
     x2_snd_lock();
+    if (!s->taken || !s->fed) {
+        x2_snd_unlock();
+        return;
+    }
     if (s->size == SIZE_MAX) {
         s->size = s->available;
         if (s->pcm)
             s->info.samples = (uint32_t)(s->available / 4);
         state_advance(s);
-        if (s->state == X2_SND_STREAM_DECINFO)
-            s->state = X2_SND_STREAM_ERROR; /* the header never came */
     }
     x2_snd_unlock();
 }
@@ -693,12 +866,14 @@ size_t x2_snd_stream_fed_pending(X2SndStream *s) {
     size_t pending = 0;
     size_t consumed;
 
-    if (s == NULL || !s->taken || !s->fed)
+    if (s == NULL)
         return 0;
     x2_snd_lock();
-    consumed = fed_consumed(s);
-    if (s->available > consumed)
-        pending = s->available - consumed;
+    if (s->taken && s->fed) {
+        consumed = fed_consumed(s);
+        if (s->available > consumed)
+            pending = s->available - consumed;
+    }
     x2_snd_unlock();
     return pending;
 }
@@ -707,14 +882,21 @@ void x2_snd_stream_pause(X2SndStream *s, int pause) {
     if (s == NULL)
         return;
     x2_snd_lock();
-    s->paused = pause != 0;
+    if (s->taken)
+        s->paused = pause != 0;
     x2_snd_unlock();
 }
 
 int x2_snd_stream_status(X2SndStream *s) {
     int state;
+    bool taken;
 
-    if (s == NULL || !s->taken)
+    if (s == NULL)
+        return X2_SND_STREAM_STOP;
+    x2_snd_lock();
+    taken = s->taken;
+    x2_snd_unlock();
+    if (!taken)
         return X2_SND_STREAM_STOP;
     stream_read(s);
     x2_snd_lock();
@@ -724,22 +906,25 @@ int x2_snd_stream_status(X2SndStream *s) {
 }
 
 int x2_snd_stream_loop_count(X2SndStream *s) {
-    int loops;
+    int loops = 0;
 
-    if (s == NULL || !s->taken)
+    if (s == NULL)
         return 0;
     x2_snd_lock();
-    loops = s->loops;
+    if (s->taken)
+        loops = s->loops;
     x2_snd_unlock();
     return loops;
 }
 
 void x2_snd_stream_set_volume(X2SndStream *s, int attenuation) {
-    if (s == NULL || !s->taken)
+    if (s == NULL)
         return;
     x2_snd_lock();
-    s->attenuation = attenuation;
-    volume_apply(s);
+    if (s->taken) {
+        s->attenuation = attenuation;
+        volume_apply(s);
+    }
     x2_snd_unlock();
 }
 

@@ -9,10 +9,18 @@ add_library(zohar_app_headers INTERFACE)
 target_include_directories(zohar_app_headers INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/convert
+    ${CMAKE_CURRENT_SOURCE_DIR}/achievements
     ${CMAKE_CURRENT_SOURCE_DIR}/debug
     ${CMAKE_CURRENT_SOURCE_DIR}/launcher
     ${CMAKE_CURRENT_SOURCE_DIR}/mods
-    ${CMAKE_CURRENT_SOURCE_DIR}/settings)
+    ${CMAKE_CURRENT_SOURCE_DIR}/settings
+    ${CMAKE_CURRENT_SOURCE_DIR}/update)
+
+# The part of the launcher's update check that needs no network (update/update_core.h): the versions and
+# the address of the latest release. Shared by the program and its test.
+add_library(zohar_update_core STATIC update/update_core.cpp)
+target_include_directories(zohar_update_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/update)
+target_link_libraries(zohar_update_core PRIVATE zohar_warnings)
 
 # The steps that convert any game's disc through its converter (conversion.h), shared by the
 # launcher, zconv and the tests. It knows no game: the converters are given to it.
@@ -50,6 +58,11 @@ endif()
 target_sources(zohar PRIVATE
     main.cpp
     session.cpp
+    achievements/achievement_account.cpp
+    achievements/achievement_lists.cpp
+    achievements/achievement_popup.cpp
+    achievements/achievements.cpp
+    achievements/achievements_module.cpp
     debug/camera_shots.cpp
     debug/debug_wiring.cpp
     debug/detector_wiring.cpp
@@ -67,6 +80,7 @@ target_sources(zohar PRIVATE
     launcher/launcher_settings.cpp
     launcher/path_pick.cpp
     launcher/save_files.cpp
+    launcher/saves_pick.cpp
     launcher/settings_rows.cpp
     launcher/ui_art.cpp
     launcher/ui_glow.cpp
@@ -74,7 +88,9 @@ target_sources(zohar PRIVATE
     mods/mods.cpp
     mods/mods_rows.cpp
     settings/audio_options.cpp
+    settings/achievement_options.cpp
     settings/autosave.cpp
+    settings/data_folder.cpp
     settings/display.cpp
     settings/field_options.cpp
     settings/input_options.cpp
@@ -82,9 +98,39 @@ target_sources(zohar PRIVATE
     settings/settings_autosave.cpp
     settings/speed_control.cpp
     settings/texture_dump.cpp
-    settings/ui_strings.cpp)
+    settings/ui_strings.cpp
+    settings/update_options.cpp
+    update/update.cpp
+    update/update_http.cpp)
+# The achievements module (achievements/zach.h): RetroAchievements' rcheevos and the HTTPS requests,
+# the one part of the program that talks to RetroAchievements. A shared library beside the program, which
+# loads it only while the player has achievements on. The program's own one request is the opt-in update
+# check (update/update_http.h): WinHTTP on Windows, the system's libcurl loaded while it runs elsewhere.
+find_package(Threads REQUIRED)
+add_library(zohar_achievements SHARED achievements/module/zach_module.cpp ${ZOHAR_RCHEEVOS_SOURCES})
+set_target_properties(zohar_achievements PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME zohar-achievements
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden)
+target_compile_definitions(zohar_achievements PRIVATE ZACH_BUILD RC_SHARED)
+target_include_directories(zohar_achievements PRIVATE achievements)
+target_include_directories(zohar_achievements SYSTEM PRIVATE "${ZOHAR_RCHEEVOS_INCLUDE}")
+if(WIN32)
+    target_link_libraries(zohar_achievements PRIVATE winhttp advapi32)
+else()
+    target_link_libraries(zohar_achievements PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+endif()
+
 # A program with windows of its own: Windows opens no console beside it. It starts at main all the
 # same, and writes to the terminal it was started from (zp_attach_console).
+# The update check's one request (update/update_http.h): WinHTTP on Windows, libcurl loaded by name elsewhere.
+if(WIN32)
+    target_link_libraries(zohar PRIVATE winhttp)
+else()
+    target_link_libraries(zohar PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 if(WIN32)
     set_target_properties(zohar PROPERTIES WIN32_EXECUTABLE ON)
     target_link_options(zohar PRIVATE "LINKER:/ENTRY:mainCRTStartup")
@@ -92,7 +138,7 @@ endif()
 zohar_add_windows_resources(zohar
     DESCRIPTION "Project Zohar"
     ICON "${CMAKE_CURRENT_SOURCE_DIR}/package/zohar.ico")
-target_link_libraries(zohar PRIVATE zohar_app_headers zohar_utf8 zohar_app_convert zohar_x1_saves zohar_lang zohar_base zohar_imgui zohar_rmlui zohar_stb zohar_xxhash zohar_warnings)
+target_link_libraries(zohar PRIVATE zohar_app_headers zohar_utf8 zohar_app_convert zohar_x1_saves zohar_lang zohar_base zohar_imgui zohar_rmlui zohar_stb zohar_xxhash zohar_update_core zohar_warnings)
 
 # The About section of the launcher shows the program's version and, for each third-party
 # component, the version it is pinned at and the license and notice texts the release carries for
@@ -159,6 +205,11 @@ if(ZOHAR_DXC_DLL)
     add_custom_command(TARGET zohar POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ZOHAR_DXC_DLL}" $<TARGET_FILE_DIR:zohar>)
 endif()
+if(TARGET zohar_dxc_cache)
+    add_dependencies(zohar zohar_dxc_cache)
+    add_custom_command(TARGET zohar POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:zohar_dxc_cache> $<TARGET_FILE_DIR:zohar>)
+endif()
 # The interface language files go beside the program, in the folder where it looks for them.
 add_custom_command(TARGET zohar POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/lang $<TARGET_FILE_DIR:zohar>/lang
@@ -169,3 +220,6 @@ add_custom_target(zohar_ui ALL
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/ui $<TARGET_FILE_DIR:zohar>/ui
     VERBATIM)
 add_dependencies(zohar zohar_ui)
+# The program finds the module's functions by name: it needs rcheevos' headers, never its code.
+target_include_directories(zohar SYSTEM PRIVATE "${ZOHAR_RCHEEVOS_INCLUDE}")
+add_dependencies(zohar zohar_achievements)

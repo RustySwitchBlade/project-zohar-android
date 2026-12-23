@@ -42,6 +42,10 @@ void x2_effect_view_set_screen(const float scale[4], const float offset[4], floa
 /* The scissor rectangle of the active camera's window (in picture pixels, x, y, width, height) when
  * enabled is non-zero; 0 disables scissoring. */
 void x2_effect_view_set_scissor(int enable, int x, int y, int width, int height);
+/* Marks draws as already widened to the picture's aspect ratio (e.g. via the unshrunk camera-locked
+ * volume matrix or ZR_ANCHOR_FILL) so effect_cover does not scale them a second time. Cleared on
+ * each x2_effect_view_set_screen call. */
+void x2_effect_view_set_widened(int widened);
 const float *x2_effect_view_clip(void);
 const float *x2_effect_view_scale(void);
 const float *x2_effect_view_offset(void);
@@ -93,5 +97,7 @@ int x2_effect_state(ZrState *state, uint64_t tex0, uint64_t test, uint64_t alpha
 enum { X2_EFFECT_STRIP = 0, X2_EFFECT_FAN = 1, X2_EFFECT_LINE_STRIP = 2, X2_EFFECT_TRIANGLES = 3 };
 /* Draws primitives into the frame being built, in the effects layer. */
 void x2_effect_draw(const ZrState *state, int kind, const Zr2dVertex *vertices, int count);
+/* Draws batched triangles directly in the effects layer without fullscreen cover scaling. */
+void x2_effect_draw_triangles_raw(const ZrState *state, const Zr2dVertex *vertices, int count);
 
 #endif

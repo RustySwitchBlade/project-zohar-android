@@ -44,18 +44,6 @@ extern float x1_MMathCalcLengthXZ(const Vector4 *vector);
 /* The arc tangent of the main program (src/main/srs.c). */
 extern float x1_srsAtan2(float deltaX, float deltaZ);
 
-/*
- * The weapon-coordinate record fields read by MEfCalcWeaponCoord: its actor
- * and coordinate selector, followed by a local point. The leading bytes remain
- * unmodeled.
- */
-struct MEfWeaponCoord {
-    unsigned char unmodeled_00[8];
-    Actor *x1_actor;
-    u32 coordinate;
-    Vector4 local_position;
-};
-
 /* The warning logger of the main program and this file's overflow message. */
 extern void x1_MOutputDebugStringWarn(const char *format, ...);
 extern const char x1_efMEfCheckWorkSizeTheSizeOfHasOverflowedText[];

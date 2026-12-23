@@ -14,6 +14,7 @@
 #include "ov02/boost_gauge.h"
 #include "ov02/calc_hit.h"
 #include "x3_battle_tools.h"
+#include "x3_cheats.h"
 #include "shared.h"
 #include "ov02/robo.h"
 #include "ov02/battle_unit_slots.h"
@@ -29,10 +30,22 @@
 #define COMBAT_KIND_BREAK_GAIN 9
 #define COMBAT_KIND_BREAK_LOSS 10
 
+static inline int x3_cheat_is_party_unit(const BattleUnit *unit) {
+    return unit != 0 && unit->stats != 0 && unit->stats->lookupKey > 0 && unit->stats->lookupKey < BATTLE_UNIT_COUNT;
+}
+
+static inline int x3_cheat_is_enemy_unit(const BattleUnit *unit) {
+    return unit != 0 && unit->stats != 0 && unit->stats->lookupKey >= BATTLE_UNIT_COUNT;
+}
+
 /* Adds amount to the Break gauge of the unit, clamped to 0..maxBreak (nothing while motion flag 0x800 or status 0x2000
  * of row 1 is set); a full gauge sets the broken status (bit 1 of row 0). */
 void x3_calcBreak(BattleUnit *unit, s32 amount) {
     s32 breakValue;
+
+    if (amount > 0 && x3_cheat_no_break() && x3_cheat_is_party_unit(unit)) {
+        return;
+    }
 
     if (unit->stats->motionFlags & 0x800) {
         return;
@@ -512,6 +525,32 @@ void x3_calcHitDmg(BattleCombatant *attacker, CombatTarget *target) {
         return;
     }
     damage = x3_calcDmg(attacker, target);
+    {
+        u8 kind = (u8)(target->kindWord & 0xFF);
+        if (x3_cheat_no_damage() && x3_cheat_is_party_unit(target->unit) &&
+            (kind == COMBAT_KIND_HP_DAMAGE || kind == COMBAT_KIND_HP_DRAIN) && damage > 0) {
+            damage = 0;
+            target->altResult = 0;
+            target->unk_1C = 0;
+        }
+        if (x3_cheat_infinite_ep() && x3_cheat_is_party_unit(target->unit) &&
+            (kind == COMBAT_KIND_EP_DAMAGE || kind == COMBAT_KIND_EP_DRAIN) && damage > 0) {
+            damage = 0;
+            target->altResult = 0;
+        }
+        if (x3_cheat_no_break() && x3_cheat_is_party_unit(target->unit) && kind == COMBAT_KIND_BREAK_GAIN &&
+            damage > 0) {
+            damage = 0;
+        }
+        if (x3_cheat_one_hit_kill() && x3_cheat_is_party_unit(attacker->unit) &&
+            x3_cheat_is_enemy_unit(target->unit) && !(target->unit->targetingFlags & BATTLE_UNIT_UNTARGETABLE) &&
+            target->unit->stats->hp > 0 && (kind == COMBAT_KIND_HP_DAMAGE || kind == COMBAT_KIND_HP_DRAIN) &&
+            damage > 0) {
+            if (damage < target->unit->stats->hp) {
+                damage = target->unit->stats->hp;
+            }
+        }
+    }
     target->accumulated += damage;
     target->stepCount++;
     target->kindWord &= ~0x1000;
@@ -720,7 +759,7 @@ s32 x3_calcDmg(BattleCombatant *attacker, CombatTarget *target) {
         case 3: damage = -damage; break;
         case 4: damage += damage / 2; break;
         }
-        if (x3_calcCritRoll(attacker, target, damageTypeFlags) != 0) {
+        if ((!x3_cheat_always_crit() || damage > 0) && x3_calcCritRoll(attacker, target, damageTypeFlags) != 0) {
             damage *= 2;
             target->kindWord |= 0x100;
         } else {
@@ -864,6 +903,9 @@ s32 x3_calcCritRoll(BattleCombatant *attacker, CombatTarget *target, s32 damageT
     }
     if ((target->kindWord >> 8) & 2) {
         return 0;
+    }
+    if (x3_cheat_always_crit() && x3_cheat_is_party_unit(attacker->unit) && x3_cheat_is_enemy_unit(target->unit)) {
+        return 1;
     }
     attackerCritRate = attacker->unit->stats->critRate;
     defenderCritRate = target->unit->stats->critRate;

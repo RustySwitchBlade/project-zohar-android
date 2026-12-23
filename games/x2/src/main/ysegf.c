@@ -23,7 +23,9 @@
 #include "main/res_get_path.h"
 #include "main/step_loop.h"
 #include "main/xgl_render.h"
+#include "x2_frame.h"
 #include "main/xgl_thread.h"
+#include "x2_picture.h"
 #include "x2_text.h"
 
 /* Scene states: the rows of ysegfStateTable (0 = list page, 1 = detail page). */
@@ -175,6 +177,10 @@ static YsegfSceneState ysegfStateTable[2];
 static int ysegfEntryPos[YSEGF_ENTRY_COUNT];
 static struct FontTrack ysegfListTrack;
 static MsgRange ysegfMenu;
+/* PORT: size of iwase\img\door\doorimg.dat and mask of door member twins registered via
+ * x2_picture_set_load, released when the scene leaves. */
+static int ysegfDoorImageSize;
+static unsigned int ysegfDoorLoadedMask;
 
 static TextWindow textWindow;
 extern const unsigned char x2_ysegfItemTagFormat[];
@@ -272,6 +278,8 @@ void x2_ysegfInit(void) {
     x2_ysegfItemAlpha = 0;
     x2_ysegfDoorImage = 0;
     x2_ysegfDoorAlpha = 0;
+    ysegfDoorImageSize = 0;
+    ysegfDoorLoadedMask = 0;
     x2_ysegfItemImage = x2_ysegfAllocFileBuffer(x2_ysegfItemImageName);
     x2_ysegfReadFile(&x2_ysegfItemAlpha, x2_ysegfItemAlphaImageName, 1, 0);
     x2_ysegfReadFile(&x2_ysegfDoorImage, x2_ysegfDoorImageName, 1, 0);
@@ -290,10 +298,36 @@ void x2_ysegfInit(void) {
     }
     do {
     } while (x2_xglCdServiceIfPending() != 0);
+    ysegfDoorImageSize = x2_xglCdGetFileSize((const char *)x2_ysegfDoorImageName);
 }
 
 /* Releases the scene buffers and clears the four image pointers. */
 void x2_ysegfReleaseBuffers(void) {
+    /* PORT: release packed door member twins and scene texture sets before rewinding the CD buffer. */
+    if (x2_ysegfDoorImage != 0) {
+        if (ysegfDoorImageSize > 0) {
+            x2_picture_set_release_range(x2_ysegfDoorImage, (size_t)ysegfDoorImageSize);
+        } else if (ysegfDoorLoadedMask != 0) {
+            int i;
+            for (i = 0; i < YSEGF_ENTRY_COUNT; i++) {
+                if ((ysegfDoorLoadedMask & (1u << i)) != 0) {
+                    int *entry = (int *)x2_ysegfDoorImage + i;
+                    x2_picture_set_release((unsigned char *)x2_ysegfDoorImage + entry[1]);
+                }
+            }
+        }
+    }
+    if (x2_ysegfItemImage != 0) {
+        x2_picture_set_release(x2_ysegfItemImage);
+    }
+    if (x2_ysegfItemAlpha != 0) {
+        x2_picture_set_release(x2_ysegfItemAlpha);
+    }
+    if (x2_ysegfDoorAlpha != 0) {
+        x2_picture_set_release(x2_ysegfDoorAlpha);
+    }
+    ysegfDoorLoadedMask = 0;
+    ysegfDoorImageSize = 0;
     x2_xglCdBufferRewind();
     x2_ysegfItemImage = 0;
     x2_ysegfItemAlpha = 0;
@@ -434,6 +468,16 @@ void x2_ysegfDrawTreasureCard(int x, int y, int index, int selected, int alpha) 
     if (addressOn != 0) {
         doorEntry = (int *)x2_ysegfDoorImage + index;
         doorTexture = (XglTextureTransSet *)((unsigned char *)x2_ysegfDoorImage + doorEntry[1]);
+        /* PORT: doorimg.dat packs standalone XTX members at offsets[index]; register each member's
+         * twin under iwase\img\door\doorimg.dat#<index> on first draw. */
+        if ((unsigned int)index < YSEGF_ENTRY_COUNT && (ysegfDoorLoadedMask & (1u << index)) == 0) {
+            char doorPath[64];
+
+            snprintf(doorPath, sizeof(doorPath), "%s#%d", (const char *)x2_ysegfDoorImageName, index);
+            if (x2_picture_set_load(doorTexture, doorPath) >= 0) {
+                ysegfDoorLoadedMask |= 1u << index;
+            }
+        }
         x2_xglPacketTextureTrans(x2_ysegfDoorAlpha);
         x2_renderSpriteClutAlpha(frameX, y + 0x17, 0x4C, 0x41, 0x20, alpha);
         x2_xglPacketTextureTrans(doorTexture);
@@ -468,6 +512,9 @@ void x2_ysegfDrawTreasureList(void) {
     int alpha;
     int slideX;
     struct FontPair *listOrigin;
+    /* PORT: the list slides in from and out to the right edge of the picture: stretch its travel to the wider
+     * picture's edge so cards do not pop in or clip at x = 0x200 (matching save_screen.c). */
+    const int extend = x2_frame_picture_extend() > 0 ? x2_frame_picture_extend() : 0;
 
     x2_menuDrawCell(0x24C, 0x40, 0x22, 1);
     x2_menuDrawCellSized(0x24C, 0x1D3, -0x80, 1, 0x240, 0x81);
@@ -475,6 +522,7 @@ void x2_ysegfDrawTreasureList(void) {
     listOrigin = &ysegfListTrack.current_pair;
     entrySlide = ysegfEntryPos;
     for (row = 0; row < YSEGF_ENTRY_COUNT; row++) {
+        int slide;
         y = listOrigin->y + row * YSEGF_ROW_HEIGHT + 0x34;
         slideX = entrySlide[row];
         rawSlide = slideX;
@@ -482,7 +530,11 @@ void x2_ysegfDrawTreasureList(void) {
             slideX = 30;
         }
         x = listOrigin->x + slideX;
-        if (x < 0x200 && rawSlide < 0x1F0) {
+        slide = x - 30;
+        if (extend > 0 && slide > 0) {
+            x = 30 + slide * (0x200 + extend - 30) / (0x200 - 30);
+        }
+        if (x < 0x200 + extend && rawSlide < 0x1F0) {
             alpha = 0x7F - ((rawSlide >> 2) & 0x7F);
             if (rawSlide >= 31) {
                 x2_fontObjSetOpacity(alpha);

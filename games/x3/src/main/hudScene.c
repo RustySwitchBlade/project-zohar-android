@@ -483,6 +483,8 @@ void x3_sceneDrawLayers(XglPacket *packet) {
     if (x3_slotGetWordA(2) != 0) {
         x3_breakGlowDraw(2);
     }
+    /* PORT: slot 3 is the enemy target reticle (drawn under ZR_ANCHOR_CENTRE above), not a right-anchored party panel. */
+    x3_frame_anchor_set(ZR_ANCHOR_CENTRE);
     if (x3_slotGetWordA(3) != 0) {
         x3_breakGlowDraw(3);
     }

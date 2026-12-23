@@ -172,28 +172,6 @@ typedef struct EndouBattleMessageParams {
     const char *text;
 } EndouBattleMessageParams;
 
-typedef struct EndouBattleAnalysisParams {
-    int x;
-    int y;
-    int style;
-    const char *name;
-    short hp;
-    short max_hp;
-    unsigned short conditions;
-    u8 unmodeled_16[2];
-    int technique_points;
-    int ether_points;
-    int skill_points;
-    int experience;
-    x1_s64 money;
-    unsigned short common_drop;
-    unsigned short rare_drop;
-    /* The texts the window shows for a drop without a catalog entry. The original's caller
-     * did not set them (they lay past its record on the stack). */
-    const char *common_drop_text;
-    const char *rare_drop_text;
-} EndouBattleAnalysisParams;
-
 typedef struct EndouBattleRewardParams {
     int x;
     int y;
@@ -548,10 +526,9 @@ void x1_eSpriteMain(ESpriteMainData *sprite);
 void x1_eSpriteSet(ESprite *sprite, short spriteId);
 void x1_xglStudioGetCamera(StudioCamera **camera_out, int camera_index);
 extern void x1_eBattleWinOpen(EndouBattleWindowParams *params);
-extern int x1_eBattleWinMain(EndouBattleWindowParams *params);
+extern void x1_eBattleWinMain(EndouBattleWindowParams *params);
 extern void x1_eBattleWinOpen2(EndouBattleRewardParams *params);
 extern int x1_eBattleWinMain2(void);
-extern void x1_eBattleWinOpen3(EndouBattleAnalysisParams *params);
 extern int x1_eBattleWinMain3(void);
 extern void x1_eBattleWinOpen4(EndouBattleMessageParams *params);
 extern int x1_eBattleWinMain4(void);
@@ -1775,7 +1752,7 @@ void x1_ModelTest(void) {
 void x1_BattleWindowTest(void) {
     EndouBattleWindowParams window;
     EndouBattleMessageParams message;
-    EndouBattleAnalysisParams analysis;
+    BattleWinAnalysisParams analysis;
     EndouBattleRewardParams reward;
 
     window.x = 16;
@@ -1805,22 +1782,23 @@ void x1_BattleWindowTest(void) {
                 x1_eBattleWinClose4();
             x1_eBattleWinMain4();
             if ((PAD1.pressed & PAD_TRIANGLE) != 0) {
+                memset(&analysis, 0, sizeof(analysis));
                 analysis.x = 64;
                 analysis.experience = 0x2107a;
                 analysis.y = 256;
-                analysis.conditions = 0x208;
-                analysis.hp = 100;
+                analysis.weakness_flags = 0x208;
+                analysis.current_hp = 100;
                 analysis.max_hp = 200;
-                analysis.technique_points = 495;
+                analysis.tech_points = 495;
                 analysis.ether_points = 689;
                 analysis.skill_points = 800;
                 analysis.money = 0xdac0;
-                analysis.common_drop = 5;
-                analysis.rare_drop = 10;
+                analysis.item = 5;
+                analysis.rare_item = 10;
                 analysis.style = 0x00fffff0;
                 analysis.name = x1_condorPasaName;
-                analysis.common_drop_text = 0;
-                analysis.rare_drop_text = 0;
+                analysis.item_text = 0;
+                analysis.rare_item_text = 0;
                 x1_eBattleWinOpen3(&analysis);
             }
             if ((PAD1.pressed & PAD_SQUARE) != 0)

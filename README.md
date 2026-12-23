@@ -2,7 +2,7 @@
 
 > **This is an unofficial Android fork.** It adds an Android (arm64) version to [Project Zohar](https://github.com/OpokXeno/project-zohar), a PC port. The original project supports PC only, so please don't report Android problems there.
 >
-> - Work in progress, based on version 0.1.1 of the original. What works, what doesn't and how to build it: [android/README.md](android/README.md).
+> - Work in progress, based on version 0.4.2 of the original. What works, what doesn't and how to build it: [android/README.md](android/README.md).
 > - Early test versions of the app are under [Releases](https://github.com/kikataylorbrown-lgtm/project-zohar-android/releases).
 > - As in the original, **no game data is included**. You need your own disc, converted on a computer first.
 >
@@ -31,7 +31,7 @@ All enhancements are off by default, so out of the box the games look and play l
 - Quick Heal to restore the party's HP with a single button press.
 - Fast forward and an automatic battle speed multiplier.
 - Separate volume sliders for master, music, sound effects, voices, and movies, plus live audio device switching.
-- PS2 save import and export in the launcher (`.mcd`, `.mc2`, `.bin` memory card images, folder memory cards, `.psu`, and `.max`).
+- PS2 save import and export in the launcher (`.ps2`, `.mcd`, `.mc2`, `.bin` memory card images, folder memory cards, `.psu`, and `.max`).
 - Automatic PlayStation or Xbox button prompts, Keyboard, mouse, and gamepad remapping with per-game profiles, button combos, hold/toggle/turbo modes, and stick calibration.
 
 ### Modding and tools

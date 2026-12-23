@@ -10,6 +10,15 @@
 #include "x1_original_defect.h"
 #include "zohar/zlog.h"
 #include "x1_run_report.h"
+#include "x1_cheats.h"
+
+static inline int x1_cheat_is_party(const BattleUnit *u) {
+    return u != 0 && u->work != 0 && !(u->work->flags & ACTOR_FLAG_ENEMY);
+}
+
+static inline int x1_cheat_is_enemy(const BattleUnit *u) {
+    return u != 0 && u->work != 0 && (u->work->flags & ACTOR_FLAG_ENEMY);
+}
 
 /* calcCfEncount's own callees: calcPartyStat is defined below in this TU. */
 extern void x1_calcPartyStat(int, int);
@@ -328,11 +337,17 @@ int x1_calcHpDmg(BattleUnit *src, BattleUnit *dst, int packedHit, int amount) {
     case 4: ret = x1_calcEp(dst, amount); break;
     case 7:
     case 8:
+        if (x1_cheat_no_damage() && x1_cheat_is_party(dst)) {
+            amount = 0;
+        }
         ret = x1_calcHp(dst, -amount);
         x1_calcHp(src, amount);
         break;
     case 9:
     case 10:
+        if (x1_cheat_infinite_ep() && x1_cheat_is_party(dst)) {
+            amount = 0;
+        }
         ret = x1_calcEp(dst, -amount);
         x1_calcEp(src, amount);
         break;
@@ -1279,6 +1294,9 @@ int x1_calcHp(BattleUnit *unit, int delta) {
             printf(x1_calcPLMUTEKIText);
             return 1;
         }
+        if (delta < 0 && x1_cheat_no_damage()) {
+            return x1_calcUPGet(unit)->currentHp != 0;
+        }
     } else if (x1_enMutekiGet() != 0) {
         printf(x1_calcENMUTEKIText);
         return 1;
@@ -1297,6 +1315,9 @@ int x1_calcHp(BattleUnit *unit, int delta) {
 int x1_calcEp(BattleUnit *unit, int delta) {
     int ep;
 
+    if (delta < 0 && x1_cheat_infinite_ep() && x1_cheat_is_party(unit)) {
+        return 1;
+    }
     ep = x1_calcUPGet(unit)->currentEp;
     ep += delta;
     if (ep < 0) {
@@ -1372,6 +1393,14 @@ int x1_calcBp2Tid(BattleUnit *unit, int tecId) {
 int x1_calcBc(BattleUnit *unit, int delta) {
     int bc;
 
+    if (x1_cheat_max_boost() && x1_cheat_is_party(unit)) {
+        CalcUnitParam *up = x1_calcUPGet(unit);
+        if (delta < 0 || up->bcValue < up->bcLimit) {
+            up->bcValue = up->bcLimit;
+            up->bpGauge = 0;
+        }
+        return 1;
+    }
     bc = x1_calcUPGet(unit)->bcValue;
     bc += delta;
     if (bc < 0) {
@@ -1409,7 +1438,7 @@ int x1_calcBoostChk(BattleUnit *unit, int mode) {
         if ((x1_calcUPGet(unit)->flags & CALC_UNIT_FLAG_IS_AGWS) && x1_calcAccEquChk(unit, 0x83) == 0) {
             return 0;
         }
-        if (mode == 1 && x1_calcUPGet(unit)->bcValue <= 0) {
+        if (mode == 1 && x1_calcUPGet(unit)->bcValue <= 0 && !(x1_cheat_max_boost() && x1_cheat_is_party(unit))) {
             return 0;
         }
         if (x1_calcStatGet(unit, 1, 4) == 0) {
@@ -1508,6 +1537,16 @@ void x1_calcTurnStart(BattleUnit *unit) {
 
     apForSelect = ap;
     x1_calcAp(unit, x1_calcStatGet(unit, 7, 0x20) ? apForSelect + 1 : ap);
+    if (x1_cheat_is_party(unit)) {
+        CalcUnitParam *up = x1_calcUPGet(unit);
+        if (x1_cheat_max_ap()) {
+            up->dblActKind = 6;
+        }
+        if (x1_cheat_max_boost()) {
+            up->bcValue = up->bcLimit;
+            up->bpGauge = 0;
+        }
+    }
     x1_run_report_battle_note(X1_BATTLE_NOTE_TURN, x1_calcUPGet(unit)->charaId, x1_calcUPGet(unit)->dblActKind,
                               x1_calcUPGet(unit)->currentHp, x1_calcUPGet(unit)->currentEp);
 
@@ -1635,6 +1674,32 @@ int x1_calcHitDmg(BattleUnit *user, TgtCmd *cmd, CalcHitInfo *hit) {
         }
     }
     mode = hit->result;
+    if (x1_cheat_is_party(cmd->target)) {
+        if (x1_cheat_no_damage() && (mode == 1 || mode == 7 || mode == 8)) {
+            hit->damage = 0;
+            hit->ichigekiHit = 0;
+            hit->result &= ~0x100;
+            if (x1_calcBattleChk(cmd->target) != 0 &&
+                !(x1_calcUPGet(cmd->target)->flags & CALC_UNIT_FLAG_NO_HIT_RESULT_1)) {
+                hit->result |= 0x200;
+            }
+        }
+        if (x1_cheat_infinite_ep() && (mode == 3 || mode == 9 || mode == 10)) {
+            hit->damage = 0;
+        }
+    }
+    if (x1_cheat_one_hit_kill() && x1_cheat_is_party(user) && x1_cheat_is_enemy(cmd->target) &&
+        x1_enMutekiGet() == 0) {
+        if ((mode == 1 || mode == 7 || mode == 8) && hit->damage > 0) {
+            CalcUnitParam *up = x1_calcUPGet(cmd->target);
+            if (!(up->flags & 0x80) && up->currentHp > 0) {
+                if (hit->damage < up->currentHp) {
+                    hit->damage = up->currentHp;
+                }
+                hit->ichigekiHit = 1;
+            }
+        }
+    }
     if (!(user->work->flags & ACTOR_FLAG_ENEMY) && x1_plIchigekiGet() != 0) {
         if (mode < 2) {
             CalcUnitParam *up;
@@ -2567,6 +2632,9 @@ int x1_calcCrit(BattleUnit *self, TgtCmd *arg, int *out, int *dmg) {
         x1_calcStatReset(arg->target, 4, 0x10, 0);
     }
     rate += x1_calcSkill(self, 0x4000, 0x8000);
+    if (x1_cheat_always_crit() && x1_cheat_is_party(self) && x1_cheat_is_enemy(arg->target)) {
+        rate = 100;
+    }
     if (rate > 100) {
         rate = 100;
     }
@@ -3290,7 +3358,8 @@ int x1_calcWpnEnableChk(BattleUnit *unit, int slot) {
     if (wpn->apCost > up->dblActKind) {
         return 0;
     }
-    if (x1_calcTakeEpGet(unit, wpn->tecId) > up->currentEp) {
+    if (!(x1_cheat_infinite_ep() && x1_cheat_is_party(unit)) &&
+        x1_calcTakeEpGet(unit, wpn->tecId) > up->currentEp) {
         return 0;
     }
     return 1;
@@ -3305,7 +3374,7 @@ int x1_calcWpnUse(BattleUnit *unit, int slot) {
         }
         up = x1_calcUPGet(unit);
         if (x1_calcAttWpnChk(up->weaponId[slot]) != 0) {
-            if (up->wpnSlotValue[slot] != 0xFF) {
+            if (up->wpnSlotValue[slot] != 0xFF && !(x1_cheat_no_item_consume() && x1_cheat_is_party(unit))) {
                 up->wpnSlotValue[slot]--;
             }
             if (up->wpnSlotValue[slot] < 0) {
@@ -3492,7 +3561,8 @@ int x1_calcEthEnableChk(BattleUnit *unit, int etherId) {
     if (!x1_calcTgtUnitTbl(unit, calcTecView(calcEthStatus(etherId)->tecId)->attr, 0)) {
         return 0;
     }
-    if (x1_calcUPGet(unit)->currentEp < x1_calcTakeEpGet(unit, calcEthStatus(etherId)->tecId)) {
+    if (!(x1_cheat_infinite_ep() && x1_cheat_is_party(unit)) &&
+        x1_calcUPGet(unit)->currentEp < x1_calcTakeEpGet(unit, calcEthStatus(etherId)->tecId)) {
         return 0;
     }
     if (etherId == 3 && (x1_cfEventGet() & 8)) {
@@ -3748,6 +3818,9 @@ int x1_calcStatSetChk(BattleUnit *unit, int category, int flag, int force) {
             return 0;
         }
     } else if (category >= 4 && category <= 6) {
+        return 0;
+    }
+    if (x1_cheat_no_damage() && category == 1 && (flag & 0x100) && x1_cheat_is_party(unit)) {
         return 0;
     }
     if (force != 0) {
@@ -4033,6 +4106,49 @@ int x1_calcResult(int *results) {
     short hpBefore;
     short epBefore;
     monsGain = x1_monsGainPtrGet();
+    {
+        int m_exp = x1_cheat_exp_mult();
+        int m_tp = x1_cheat_tp_mult();
+        int m_ep = x1_cheat_ep_pts_mult();
+        int m_sp = x1_cheat_sp_mult();
+        int m_gold = x1_cheat_gold_mult();
+
+        if (m_exp > 1 && monsGain->exp > 0) {
+            int64_t v = (int64_t)monsGain->exp * m_exp;
+            if (v > 29999997) {
+                v = 29999997;
+            }
+            monsGain->exp = (int)v;
+        }
+        if (m_tp > 1 && monsGain->tp > 0) {
+            int64_t v = (int64_t)monsGain->tp * m_tp;
+            if (v > 29997) {
+                v = 29997;
+            }
+            monsGain->tp = (int)v;
+        }
+        if (m_ep > 1 && monsGain->ep > 0) {
+            int64_t v = (int64_t)monsGain->ep * m_ep;
+            if (v > 29997) {
+                v = 29997;
+            }
+            monsGain->ep = (int)v;
+        }
+        if (m_sp > 1 && monsGain->sp > 0) {
+            int64_t v = (int64_t)monsGain->sp * m_sp;
+            if (v > 29997) {
+                v = 29997;
+            }
+            monsGain->sp = (int)v;
+        }
+        if (m_gold > 1 && monsGain->money > 0) {
+            int64_t v = (int64_t)monsGain->money * m_gold;
+            if (v > 999999999) {
+                v = 999999999;
+            }
+            monsGain->money = (int)v;
+        }
+    }
     unitCount = x1_unitTblGet(0, &units);
     aliveCount = 0;
     for (unitIdx = 0; unitIdx < unitCount; unitIdx++) {
@@ -4136,7 +4252,11 @@ void x1_calcResultSub(BattleUnit *unit, CalcReward *total, int memberCount, Calc
     gain = total->exp / memberCount;
     bonus = x1_calcSkill(unit, 0x1000, SKILL_REWARD_EXP);
     if (bonus > 0) {
-        gain += gain * bonus / 100;
+        long long boosted = (long long)gain + (long long)gain * bonus / 100;
+        gain = boosted > 9999999 ? 9999999 : (int)boosted;
+    }
+    if (gain > 9999999) {
+        gain = 9999999;
     }
     pl->exp += gain;
     if (pl->exp > 9999999) {
@@ -4147,7 +4267,11 @@ void x1_calcResultSub(BattleUnit *unit, CalcReward *total, int memberCount, Calc
     gain = total->techPoint / memberCount;
     bonus = x1_calcSkill(unit, 0x1000, SKILL_REWARD_TECH_POINT);
     if (bonus > 0) {
-        gain += gain * bonus / 100;
+        long long boosted = (long long)gain + (long long)gain * bonus / 100;
+        gain = boosted > 9999 ? 9999 : (int)boosted;
+    }
+    if (gain > 9999) {
+        gain = 9999;
     }
     pl->techPoint += gain;
     if (pl->techPoint > 9999) {
@@ -4158,7 +4282,11 @@ void x1_calcResultSub(BattleUnit *unit, CalcReward *total, int memberCount, Calc
     gain = total->etherPoint / memberCount;
     bonus = x1_calcSkill(unit, 0x1000, SKILL_REWARD_ETHER_POINT);
     if (bonus > 0) {
-        gain += gain * bonus / 100;
+        long long boosted = (long long)gain + (long long)gain * bonus / 100;
+        gain = boosted > 9999 ? 9999 : (int)boosted;
+    }
+    if (gain > 9999) {
+        gain = 9999;
     }
     pl->etherPoint += gain;
     if (pl->etherPoint > 9999) {
@@ -4169,7 +4297,11 @@ void x1_calcResultSub(BattleUnit *unit, CalcReward *total, int memberCount, Calc
     gain = total->skillPoint / memberCount;
     bonus = x1_calcSkill(unit, 0x1000, SKILL_REWARD_SKILL_POINT);
     if (bonus > 0) {
-        gain += gain * bonus / 100;
+        long long boosted = (long long)gain + (long long)gain * bonus / 100;
+        gain = boosted > 9999 ? 9999 : (int)boosted;
+    }
+    if (gain > 9999) {
+        gain = 9999;
     }
     pl->skillPoint += gain;
     if (pl->skillPoint > 9999) {
@@ -4217,20 +4349,28 @@ int x1_calcLvUp(int cid, int exp, char *res) {
         goto ret0;
     while (org->level < 99) {
         org->level++;
-        /* The experience table is 99 little-endian words, one per level. */
-        table = x1_dataExpTblGet();
-        memcpy(&expGain, table + org->level * 4, sizeof(expGain));
-        pl->expToNext += expGain;
+        /* The experience table is 99 little-endian words (levels 0..98); do not read past it at 99. */
+        if (org->level < 99) {
+            table = x1_dataExpTblGet();
+            memcpy(&expGain, table + org->level * 4, sizeof(expGain));
+            pl->expToNext += expGain;
+        } else {
+            pl->expToNext = 0;
+        }
         x1_run_report_battle_note(X1_BATTLE_NOTE_LEVEL, cid, org->level, exp, pl->expToNext);
         spec = (unsigned short *)x1_dataSpecTblGet(cid) + 1;
         for (i = 0; i < 8; i++, spec += 2) {
             id = spec[-1];
             if (id != 0 && x1_dataSpecLearnGet(cid, id) == 0 && spec[0] != 0 && org->level >= spec[0]) {
                 x1_dataSpecLearnSet(cid, id);
-                cnt = (int *)(res + 0x38);
-                n = *cnt;
-                ((int *)(res + 0x20))[n] = id;
-                *cnt = n + 1;
+                if (res != 0) {
+                    cnt = (int *)(res + 0x38);
+                    n = *cnt;
+                    if (n >= 0 && n < 6) {
+                        ((int *)(res + 0x20))[n] = id;
+                        *cnt = n + 1;
+                    }
+                }
                 printf("** Spec Learn: (%d) %d\n", cid, id);
             }
         }
@@ -4363,7 +4503,11 @@ void x1_calcPartyStat(int side, int mode) {
         if (unit != 0) {
             switch (mode) {
             case 0: x1_calcUPGet(unit)->waitCount = 0; break;
-            case 1: x1_calcUPGet(unit)->bcValue++; break;
+            case 1:
+                if (x1_calcUPGet(unit)->bcValue < x1_calcUPGet(unit)->bcLimit) {
+                    x1_calcUPGet(unit)->bcValue++;
+                }
+                break;
             }
         }
     }

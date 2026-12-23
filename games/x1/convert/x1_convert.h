@@ -17,6 +17,9 @@ namespace x1 {
 
 /* Bumped when the converter's output changes for the same disc. */
 const int kConverterVersion = 1;
+/* Bumped when the render pack's twins change for the same main pack without changing the
+ * binary twin format versions, so existing render packs rebuild automatically. */
+const int kRenderPackVersion = 2;
 
 /* The label of the program the module's code was made from. */
 extern const char kProgram[];

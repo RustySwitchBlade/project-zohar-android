@@ -317,7 +317,7 @@ void x1_SsdEnvxKeyoff(SsdChannel *channel) {
         SsdVoice *next = voice->next;
 
         if (voice->allocation.envx == 0)
-            x1_SsdUnlinkChannelVoice(channel->voices);
+            x1_SsdUnlinkChannelVoice(voice);
         voice = next;
     }
 }

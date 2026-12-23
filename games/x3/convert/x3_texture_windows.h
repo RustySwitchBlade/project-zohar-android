@@ -22,7 +22,7 @@
 namespace x3 {
 
 /* Raised with every change of the table, so that the render packs built before it are built again. */
-const int kTextureWindowsRevision = 4;
+const int kTextureWindowsRevision = 5;
 
 /* Appends the windows of the sheet at path (a game path, with its separators as the pack has
  * them) to the list. */

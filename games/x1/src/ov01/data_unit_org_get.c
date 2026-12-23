@@ -1113,9 +1113,11 @@ static int dataPackName(char *name, size_t size, const char *path, const char *d
 }
 
 /*
- * The files whose bytes the members of each character pack (data\\yamamoto\\pc\\NAME.bin
- * with five members) are: member 0 and 1 are the body model and its texture set, member 3
- * the face model. A costume pack holds the costume's body with the character's one face, so
+ * The files whose bytes the members of each character pack (data\\yamamoto\\pc\\NAME.bin,
+ * with five members for party characters or three for special summon models) are: member 0
+ * and 1 are the body model and its texture set, and member 3 (when present and face is
+ * non-null) is the face model. A costume pack holds the costume's body with the character's
+ * one face, and a special summon pack holds a model from another directory with no face, so
  * the names do not follow the pack's name. Read from the retail data by comparing bytes.
  */
 typedef struct PcPackTwinFiles {
@@ -1138,6 +1140,13 @@ static const PcPackTwinFiles pcPackTwinFiles[] = {
     {"momom", "data\\char\\pc\\", "momo3", "momo_face"},
     {"shion", "data\\char\\pc\\", "shion", "shion_face"},
     {"shionm", "data\\char\\pc\\", "shion3", "shion_face"},
+    {"skj_jr", "data\\enemy\\boss\\", "boss_029", 0},
+    {"skj_kosmos1", "data\\weapon\\pc\\", "sat", 0},
+    {"skj_momo1", "data\\robo\\etc\\", "ukunB", 0},
+    {"skj_shion1", "data\\robo\\etc\\", "gr_head", 0},
+    {"skj_shion2", "data\\robo\\etc\\", "gr_hand", 0},
+    {"skj_shion3", "data\\robo\\etc\\", "gr_leg", 0},
+    {"skj_shion4", "data\\robo\\etc\\", "gr_final", 0},
     {"virgil", "data\\char\\npc\\", "virgil4", "virgil1_face"},
     {"ziggy", "data\\char\\pc\\", "ziggy", "ziggy_face"},
 };
@@ -1153,11 +1162,48 @@ static const PcPackTwinFiles *pcPackTwinFilesFind(const char *pack) {
     return 0;
 }
 
+/*
+ * Weapon packs (data\\yamamoto\\wpn\\NAME.bin) whose packed model and texture set match
+ * standalone files in data\\weapon\\pc\\ under a different stem than the pack's own name.
+ * Read from the retail data by comparing bytes (jr_gun06 and jr_gun07 differ from jr_hg06
+ * and jr_hg07 only in header metadata bytes outside the model twin content key).
+ */
+typedef struct WpnPackTwinFile {
+    const char *pack;
+    const char *weapon;
+} WpnPackTwinFile;
+
+static const WpnPackTwinFile wpnPackTwinFiles[] = {
+    {"jr_gun06", "jr_hg06"},
+    {"jr_gun07", "jr_hg07"},
+    {"kos_bw03", "kos_bw02"},
+    {"kos_bw04", "kos_bw03"},
+    {"kos_bw05", "kos_bw04"},
+};
+
+static const char *wpnPackTwinName(const char *pack) {
+    size_t i;
+
+    for (i = 0; i < sizeof(wpnPackTwinFiles) / sizeof(wpnPackTwinFiles[0]); i++) {
+        if (strcmp(wpnPackTwinFiles[i].pack, pack) == 0) {
+            return wpnPackTwinFiles[i].weapon;
+        }
+    }
+    return pack;
+}
+
 static void dataTwinRegisterMember(const char *dir, const char *name, const char *suffix, const void *data) {
     char path[96];
 
     snprintf(path, sizeof(path), "%s%s%s", dir, name, suffix);
     x1_nml_twin_register_file(path, data);
+}
+
+static int dataTwinMemberExists(const char *path, int member) {
+    char entry[128];
+
+    snprintf(entry, sizeof(entry), "twin:%s#%d", path, member);
+    return x1_xglCdGetFileSize(entry) == 16;
 }
 
 extern const char x1_unitOrgDataYamamotoPcText[24];
@@ -1167,12 +1213,13 @@ extern char x1_unitOrgDataYamamotoMapText[24];
 /*
  * Registers the twins of a battle file that was read to data. Model and texture set files
  * have twins under their own path. A party member's pack (pc\NAME.bin) holds the model,
- * the texture set, the joints, the face model and the face joints of the character, the
- * same bytes as the files of the character directory that pcPackTwinFiles names; a weapon pack
- * (wpn\NAME.bin) holds data\weapon\pc\NAME.lex, .xtx and .jnt. Both are registered under
- * those paths, at the places of the members in the pack. A stage (map\mapNNN.bin) holds
- * the stage model and its texture set as members 0 and 1, whose twins are those of the
- * stage path ("twin:<path>#0" and "#1").
+ * the texture set, the joints, and for party characters the face model and face joints, the
+ * same bytes as the files that pcPackTwinFiles names; a weapon pack (wpn\NAME.bin) holds
+ * the weapon's .lex, .xtx and .jnt, matched by its own converted member twin when present
+ * (e.g. mmo_rd15.bin#0/#1) or otherwise by data\weapon\pc\<stem>.{lex,xtx} via
+ * wpnPackTwinName. Both are registered at the places of the members in the pack. A stage
+ * (map\mapNNN.bin) holds the stage model and its texture set as members 0 and 1, whose
+ * twins are those of the stage path ("twin:<path>#0" and "#1").
  */
 static void dataTwinRegister(const char *path, const void *data) {
     const unsigned char *bytes = data;
@@ -1193,13 +1240,23 @@ static void dataTwinRegister(const char *path, const void *data) {
             dataTwinRegisterMember(files->directory, files->body, ".lex", bytes + offsets[2]);
             dataTwinRegisterMember(files->directory, files->body, ".xtx", bytes + offsets[3]);
         }
-        if (offsets[0] >= 4) {
+        if (offsets[0] >= 4 && files->face != 0) {
             dataTwinRegisterMember(files->directory, files->face, ".lex", bytes + offsets[5]);
         }
     } else if (dataPackName(name, sizeof(name), path, x1_unitOrgDataYamamotoWpnText)) {
+        const char *twinName = wpnPackTwinName(name);
+
         memcpy(offsets, bytes, 5 * sizeof(int));
-        dataTwinRegisterMember("data\\weapon\\pc\\", name, ".lex", bytes + offsets[2]);
-        dataTwinRegisterMember("data\\weapon\\pc\\", name, ".xtx", bytes + offsets[3]);
+        if (dataTwinMemberExists(path, 0)) {
+            x1_nml_twin_register_member(path, 0, ".lex", bytes + offsets[2]);
+        } else {
+            dataTwinRegisterMember("data\\weapon\\pc\\", twinName, ".lex", bytes + offsets[2]);
+        }
+        if (dataTwinMemberExists(path, 1)) {
+            x1_nml_twin_register_member(path, 1, ".xtx", bytes + offsets[3]);
+        } else {
+            dataTwinRegisterMember("data\\weapon\\pc\\", twinName, ".xtx", bytes + offsets[3]);
+        }
     } else if (dataPackName(name, sizeof(name), path, x1_unitOrgDataYamamotoMapText)) {
         /* The header: part count, file size, model offset, texture set offset, camera block. */
         memcpy(offsets, bytes, 5 * sizeof(int));
@@ -1222,6 +1279,13 @@ void x1_dataNBreadCB(int result) {
     }
     if (result == 4) {
         if (dataReadQueuePop(&read)) {
+            int size = x1_xglCdGetFileSize(read.path);
+
+            /* PORT: the file has overwritten what an earlier battle read to this memory, often at other
+             * addresses. The twins of those files go now, or their pictures would stay for the session. */
+            if (size > 0) {
+                x1_nml_twin_release_range(read.data, (size_t)size);
+            }
             dataTwinRegister(read.path, read.data);
         }
         if (--cdReqNum == 0) {
@@ -4003,3 +4067,11 @@ const char x1_unitOrgDataUnitFileLoad2SubMdlPackText[40] = "** dataUnitFileLoad2
 const char x1_unitOrgDataUnitFileLoad2SubWpnPackText[40] = "** dataUnitFileLoad2Sub: Wpn Pack\n";
 
 const char x1_unitOrgMTDIdFrameText[32] = "** MTD id=%d frame=%d **\n";
+
+/* For the achievements (port/x1_achievements.c): the records of the party (0) and of the enemies (1),
+ * how many there are and how far apart they lie here. */
+const void *x1_achUnitRecords(int enemies, int *count, unsigned int *stride) {
+    *count = enemies ? 5 : 7;
+    *stride = sizeof(BattleUnitSlot);
+    return enemies ? enemyData : playerData;
+}

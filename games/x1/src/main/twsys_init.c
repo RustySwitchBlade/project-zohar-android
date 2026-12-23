@@ -217,6 +217,17 @@ static TwsysShown twsysShown[TWSYS_SLOT_COUNT];
 /* The part of the logic frame since the last update that the picture shows: 1 at the
  * original rate. */
 static float twsysReached = 1.0f;
+static int twsysSlotFlushed = 0;
+
+/* PORT: whether field.fast_text is enabled for the running session. */
+static int x1_fastTextOn(void) {
+    const ZGameRunArgs *session = x1_frame_session();
+    return session != 0 && session->fast_text_on != 0 && session->fast_text_on(session->service_user);
+}
+
+static void twinArmWaitState(TComponent *window);
+static void twinFlushCF(TComponent *window);
+static void tmenuFlushReveal(TMenu *menu);
 
 /* A new component in the slot: nothing is drawn between values of the one before. */
 static void twsysShownForget(int slotIndex) {
@@ -328,6 +339,7 @@ void x1_TWSYS_update(void) {
 
                 record->fixFrom = mask != 0 ? mask->mask.fix : 0;
                 record->offsetFrom = (short)component->textVerticalOffset;
+                twsysSlotFlushed = 0;
                 switch (kind) {
                 case TCOMP_KIND_MENU: x1_TMENU_updateDefault(component); break;
                 case TCOMP_KIND_SLIDER: x1_TSLIDER_updateDefault(component); break;
@@ -335,7 +347,8 @@ void x1_TWSYS_update(void) {
                 case TCOMP_KIND_TEXT_FIELD: x1_TWIN_update2(component); break;
                 case TCOMP_KIND_TEXT_SCENE: x1_TWIN_update2(component); break;
                 }
-                record->valid = (component->flags & TCOMP_FLAG_ACTIVE) != 0 && twsysMask(&table[slotIndex]) == mask;
+                record->valid =
+                    !twsysSlotFlushed && (component->flags & TCOMP_FLAG_ACTIVE) != 0 && twsysMask(&table[slotIndex]) == mask;
                 record->shown = 0;
                 if (record->valid) {
                     record->fixTo = mask != 0 ? mask->mask.fix : 0;
@@ -374,33 +387,70 @@ void x1_TWSYS_piece(void) {
     for (slotIndex = 0; slotIndex < TWSYS_SLOT_COUNT; slotIndex++) {
         TComponent *component = &table[slotIndex].component;
         unsigned int group = (component->kindAndGroup >> 4) & 3;
+        unsigned int kind = component->kindAndGroup & TCOMP_KIND_MASK;
 
         if ((groupStatus[group] & TWSYS_GROUP_UPDATE_OFF) || !(component->flags & TCOMP_FLAG_ACTIVE)) {
             continue;
         }
-        if ((component->flags & (TCOMP_FLAG_WAIT | TCOMP_FLAG_RUN)) != (TCOMP_FLAG_WAIT | TCOMP_FLAG_RUN)) {
+        if (!(component->flags & TCOMP_FLAG_RUN)) {
             continue;
         }
-        switch (component->kindAndGroup & TCOMP_KIND_MASK) {
+        switch (kind) {
         case TCOMP_KIND_MENU:
-            if (component->state == TCOMP_STATE_INPUT) {
-                TMenu *menu = (TMenu *)component;
-                int oldSelection = menu->selectedItem;
-                unsigned int decided = tmenuDecide(menu, pad);
+            if (component->flags & TCOMP_FLAG_WAIT) {
+                if (component->state == TCOMP_STATE_INPUT) {
+                    TMenu *menu = (TMenu *)component;
+                    int oldSelection = menu->selectedItem;
+                    unsigned int taken = tmenuDecide(menu, pad);
 
-                takenDirections |= decided;
-                if (decided == 0) {
-                    takenDirections |= tmenuMove(menu, pad, oldSelection);
+                    if (taken == 0) {
+                        taken = tmenuMove(menu, pad, oldSelection);
+                    }
+                    takenPressed |= taken;
+                    takenDirections |= taken;
+                } else if (component->state == TCOMP_STATE_REVEAL && x1_fastTextOn() &&
+                           ((TMenu *)component)->queryQueue.tail > 0 && (pad->pressed & PAD_CIRCLE)) {
+                    tmenuFlushReveal((TMenu *)component);
+                    twsysShownForget(slotIndex);
+                    takenPressed |= PAD_CIRCLE;
+                    takenDirections |= PAD_CIRCLE;
                 }
             }
             break;
         case TCOMP_KIND_SLIDER:
-            if (component->state == TCOMP_STATE_INPUT) {
-                takenPressed |= x1_TSLIDER_decide(component, pad);
-                takenPressed |= x1_TSLIDER_move(component, pad);
+            if ((component->flags & TCOMP_FLAG_WAIT) && component->state == TCOMP_STATE_INPUT) {
+                unsigned int taken = x1_TSLIDER_decide(component, pad);
+
+                taken |= x1_TSLIDER_move(component, pad);
+                takenPressed |= taken;
+                takenDirections |= taken;
             }
             break;
-        default: takenPressed |= twinPress(component, pad->pressed); break;
+        case TCOMP_KIND_TEXT_SCENE:
+            if (component->flags & TCOMP_FLAG_WAIT) {
+                unsigned int taken = twinPress(component, pad->pressed);
+
+                takenPressed |= taken;
+                takenDirections |= taken;
+            }
+            break;
+        default:
+            if (x1_fastTextOn() && (pad->pressed & PAD_CIRCLE) &&
+                (((component->flags & (TCOMP_FLAG_OPEN | TCOMP_FLAG_WAIT)) == TCOMP_FLAG_OPEN &&
+                  component->state == TCOMP_STATE_IDLE && component->queue.tail > 0) ||
+                 ((component->flags & TCOMP_FLAG_WAIT) && component->state == TCOMP_STATE_SCROLL_LINE))) {
+                twinFlushCF(component);
+                twinArmWaitState(component);
+                twsysShownForget(slotIndex);
+                takenPressed |= PAD_CIRCLE;
+                takenDirections |= PAD_CIRCLE;
+            } else if (component->flags & TCOMP_FLAG_WAIT) {
+                unsigned int taken = twinPress(component, pad->pressed);
+
+                takenPressed |= taken;
+                takenDirections |= taken;
+            }
+            break;
         }
     }
     x1_StepPadTaken(0, takenPressed, takenDirections);
@@ -1051,6 +1101,83 @@ static unsigned int twinPress(TComponent *window, unsigned int pressed) {
     }
 }
 
+/* Arms TCOMP_FLAG_WAIT and initial waitFrames for the window's current state. */
+static void twinArmWaitState(TComponent *window) {
+    switch (window->state) {
+    case TCOMP_STATE_IDLE: break;
+    case TCOMP_STATE_OPENING:
+    case TCOMP_STATE_WAIT_RESULT:
+    case TCOMP_STATE_CLEAR_TEXT:
+    case TCOMP_STATE_WAIT_CLEAR:
+    case TCOMP_STATE_WAIT_SCENE:
+    case TCOMP_STATE_WAIT_SCROLL:
+        window->waitFrames = 0;
+        window->flags |= TCOMP_FLAG_WAIT;
+        break;
+    case TCOMP_STATE_WAIT_FRAMES: window->flags |= TCOMP_FLAG_WAIT; break;
+    case TCOMP_STATE_CLOSING:
+        window->waitFrames = TCOMP_CLOSE_FRAMES;
+        window->flags |= TCOMP_FLAG_WAIT;
+        break;
+    case TCOMP_STATE_SCROLL_LINE:
+        window->flags |= TCOMP_FLAG_WAIT;
+        window->waitFrames = 0;
+        break;
+    }
+}
+
+/* Completes one TCOMP_STATE_SCROLL_LINE step immediately (line advance or rolling buffer shift). */
+static void twinAdvanceLineImmediate(TComponent *window) {
+    if (window->currentLineIndex >= window->line_count - 1) {
+        char *firstLine = window->lineBufferPointers[0];
+        int index;
+
+        for (index = 0; index < window->line_count - 1; index++) {
+            window->lineWidths[index] = window->lineWidths[index + 1];
+            window->lineBufferPointers[index] = window->lineBufferPointers[index + 1];
+        }
+        firstLine[0] = '\0';
+        window->state = TCOMP_STATE_IDLE;
+        window->lineBufferPointers[window->currentLineIndex] = firstLine;
+        window->flags &= ~TCOMP_FLAG_WAIT;
+        window->lineCharacterOffset = 0;
+        window->textVerticalOffset = 0;
+        if (window->currentPage >= window->line_count - 1) {
+            window->currentPage = 0;
+        } else {
+            window->currentPage++;
+        }
+    } else {
+        window->currentLineIndex++;
+        window->currentPage++;
+        window->flags &= ~TCOMP_FLAG_WAIT;
+        window->state = TCOMP_STATE_IDLE;
+        window->lineCharacterOffset = 0;
+    }
+}
+
+/* PORT: finishes revealing the current page of a field-conversation window on Confirm press,
+ * stopping cleanly at page-full, waitkey, timed wait, clear, close, or empty queue. */
+static void twinFlushCF(TComponent *window) {
+    int step;
+
+    if (window->state == TCOMP_STATE_SCROLL_LINE) {
+        twinAdvanceLineImmediate(window);
+    }
+    for (step = 0; step < 1024; step++) {
+        if (window->state != TCOMP_STATE_IDLE || window->queue.tail <= 0) {
+            break;
+        }
+        if ((window->flags & (TCOMP_FLAG_OPEN | TCOMP_FLAG_WAIT)) != TCOMP_FLAG_OPEN) {
+            break;
+        }
+        x1_TWIN_popCF(window);
+        if (window->state == TCOMP_STATE_SCROLL_LINE) {
+            twinAdvanceLineImmediate(window);
+        }
+    }
+}
+
 /*
  * Advances one text window for a frame: fades its mask in, pops queued text
  * for its kind, and steps its wait and scroll state machine.
@@ -1084,32 +1211,21 @@ void x1_TWIN_update2(TComponent *component) {
     /* Pop queued text for this window's kind. */
     switch (window->kindAndGroup & TCOMP_KIND_MASK) {
     case TCOMP_KIND_TEXT_FIELD:
-    default: x1_TWIN_popCF(window); break;
+    default:
+        if (x1_fastTextOn() &&
+            (flags & (TCOMP_FLAG_OPEN | TCOMP_FLAG_WAIT | TCOMP_FLAG_RUN)) == (TCOMP_FLAG_OPEN | TCOMP_FLAG_RUN) &&
+            window->state == TCOMP_STATE_IDLE && window->queue.tail > 0 && (x1_StepPad(0)->pressed & PAD_CIRCLE)) {
+            twinFlushCF(window);
+            twsysSlotFlushed = 1;
+        } else {
+            x1_TWIN_popCF(window);
+        }
+        break;
     case TCOMP_KIND_TEXT_SCENE: x1_TWIN_popScene(window); break;
     }
     /* Not waiting: pick the wait state that the current state implies. */
     if (!(flags & TCOMP_FLAG_WAIT)) {
-        switch (window->state) {
-        case TCOMP_STATE_IDLE: break;
-        case TCOMP_STATE_OPENING:
-        case TCOMP_STATE_WAIT_RESULT:
-        case TCOMP_STATE_CLEAR_TEXT:
-        case TCOMP_STATE_WAIT_CLEAR:
-        case TCOMP_STATE_WAIT_SCENE:
-        case TCOMP_STATE_WAIT_SCROLL:
-            window->waitFrames = 0;
-            window->flags |= TCOMP_FLAG_WAIT;
-            break;
-        case TCOMP_STATE_WAIT_FRAMES: window->flags |= TCOMP_FLAG_WAIT; break;
-        case TCOMP_STATE_CLOSING:
-            window->waitFrames = TCOMP_CLOSE_FRAMES;
-            window->flags |= TCOMP_FLAG_WAIT;
-            break;
-        case TCOMP_STATE_SCROLL_LINE:
-            window->flags |= TCOMP_FLAG_WAIT;
-            window->waitFrames = 0;
-            break;
-        }
+        twinArmWaitState(window);
         return;
     }
     if (!(flags & TCOMP_FLAG_RUN)) {
@@ -1156,6 +1272,13 @@ void x1_TWIN_update2(TComponent *component) {
         break;
     /* Scroll: on the last line, shift every line up once the timer finishes. */
     case TCOMP_STATE_SCROLL_LINE:
+        if (x1_fastTextOn() && (window->kindAndGroup & TCOMP_KIND_MASK) != TCOMP_KIND_TEXT_SCENE &&
+            (x1_StepPad(0)->pressed & PAD_CIRCLE)) {
+            twinFlushCF(window);
+            twinArmWaitState(window);
+            twsysSlotFlushed = 1;
+            break;
+        }
         if (window->currentLineIndex >= window->line_count - 1) {
             window->textVerticalOffset = (int)((float)window->waitFrames * -6.0f);
             window->waitFrames++;
@@ -1683,6 +1806,55 @@ static unsigned int tmenuMove(TMenu *menu, const XglPadRecord *pad, int oldSelec
     return taken;
 }
 
+/* PORT: finishes revealing a menu's query text on Confirm press, stopping at any timed wait. */
+static void tmenuFlushReveal(TMenu *menu) {
+    int step;
+    int code;
+    EwMaskWidget *mask;
+    EwLabelWidget *queryLabel;
+    EwLabelWidget *itemLabel;
+    EwWidget *widget;
+
+    for (step = 0; step < 1024; step++) {
+        if (menu->queryQueue.tail <= 0 || menu->queryQueue.head >= menu->queryQueue.tail) {
+            break;
+        }
+        if (menu->currentQueryLine >= TMENU_QUERY_LINES) {
+            break;
+        }
+        menu->queryCharacterOffset += x1_MSG_queuePop(
+            &menu->queryQueue, (unsigned char *)menu->queryLines[menu->currentQueryLine] + menu->queryCharacterOffset,
+            1);
+        code = menu->queryQueue.last;
+        if (code >= MSG_CTRL_WAITKEY) {
+            if (code == MSG_CTRL_WAIT) {
+                menu->state = TCOMP_STATE_WAIT_FRAMES;
+                menu->waitFrames = menu->queryQueue.label.value;
+                return;
+            }
+        } else if (menu->queryQueue.width >= menu->width || code == '\n') {
+            menu->queryCharacterOffset = 0;
+            menu->currentQueryLine++;
+            x1_MSG_queueReset(&menu->queryQueue, 10);
+        }
+    }
+    x1_MSG_queueReset(&menu->queryQueue, 0);
+    queryLabel = (EwLabelWidget *)menu->widgets[TMENU_WIDGET_ITEMS];
+    itemLabel = (EwLabelWidget *)menu->widgets[TMENU_WIDGET_QUERY];
+    queryLabel->colorScale = EW_COLOR_SCALE_NEUTRAL;
+    itemLabel->colorScale = EW_COLOR_SCALE_NEUTRAL;
+    mask = (EwMaskWidget *)menu->widgets[TMENU_WIDGET_MASK];
+    mask->mask.fix = EW_MASK_FIX_NONE;
+    widget = (EwWidget *)mask;
+    widget->drawValue = EW_ORDER_MASK;
+    widget->x = (int)(menu->x + 16.0f);
+    widget->y = (int)(menu->y + 16.0f);
+    widget->width = menu->width;
+    widget->height = menu->height;
+    menu->flags &= ~TCOMP_FLAG_WAIT;
+    menu->state = TCOMP_STATE_INPUT;
+}
+
 /*
  * Advances a menu by one frame: runs its opening, reveal, wait and closing
  * states, and moves the item selection from pad input while it is in input.
@@ -1801,6 +1973,11 @@ void x1_TMENU_updateDefault(TComponent *component) {
         break;
     /* Reveal: fade the mask in and print the query one character at a time. */
     case TCOMP_STATE_REVEAL:
+        if (x1_fastTextOn() && menu->queryQueue.tail > 0 && (x1_StepPad(0)->pressed & PAD_CIRCLE)) {
+            tmenuFlushReveal(menu);
+            twsysSlotFlushed = 1;
+            break;
+        }
         if (menu->waitFrames < 8) {
             alpha = (int)(128.0f - ((float)menu->waitFrames * 0.125f) * 128.0f);
         } else {
@@ -1966,4 +2143,13 @@ void x1_TMENU_drawDefault(TComponent *component) {
     widget->y = y;
     x1_EW_sprtSetCursorUV((EwSpriteWidget *)widget, 0, menu->frameCounter);
     widget->flags |= EW_FLAG_VISIBLE;
+}
+
+/* For the achievements (port/x1_achievements.c): how far the first window has read into its text.
+ * Does not make the table where there is none yet. */
+const void *x1_achWindowTextTail(void) {
+    const TComponentSlot *table = tcomponent && x1_script_ptr_ok(tcomponent, sizeof(TComponentSlot))
+                                      ? tcomponent
+                                      : tcomponentOutsideRange;
+    return &table[0].component.queue.tail;
 }

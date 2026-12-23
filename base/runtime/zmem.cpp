@@ -3,6 +3,7 @@
 #include "zohar/zlog.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -94,6 +95,21 @@ struct ZmemLinear {
     std::vector<Chunk> chunks;
     size_t initial = 0;
     size_t total_before_last = 0; /* bytes used in the chunks before the last one */
+    /* Per-allocator fast lock (strictly ordered below g.mutex) so bump allocations and marks
+     * never contend on the global allocator mutex while space fits in the active chunk. */
+    mutable std::atomic_flag fast_lock = ATOMIC_FLAG_INIT;
+    uint8_t *fast_base = nullptr;
+    size_t fast_size = 0;
+    size_t fast_used = 0;
+};
+
+struct LinearLock {
+    std::atomic_flag &flag;
+    explicit LinearLock(std::atomic_flag &f) : flag(f) {
+        while (flag.test_and_set(std::memory_order_acquire)) {
+        }
+    }
+    ~LinearLock() { flag.clear(std::memory_order_release); }
 };
 
 namespace {
@@ -217,6 +233,9 @@ void add_free(uint32_t offset, uint32_t size) {
                 if (advise_end > advise_start) {
 #ifdef _WIN32
                     VirtualAlloc(g.base + advise_start, advise_end - advise_start, MEM_RESET, PAGE_READWRITE);
+#elif defined(MADV_FREE)
+                    if (madvise(g.base + advise_start, advise_end - advise_start, MADV_FREE) != 0)
+                        madvise(g.base + advise_start, advise_end - advise_start, MADV_DONTNEED);
 #else
                     madvise(g.base + advise_start, advise_end - advise_start, MADV_DONTNEED);
 #endif
@@ -522,17 +541,35 @@ ZmemLinear *zmem_linear_create(ZmemScope *scope, size_t initial, const char *tag
 }
 
 void *zmem_linear_alloc(ZmemLinear *l, size_t size, size_t align) {
-    std::lock_guard<std::mutex> lock(g.mutex);
     if (align == 0)
         align = kGranule;
     if ((align & (align - 1)) != 0 || align > 4096)
         return nullptr;
+    /* Fast bump path without touching global g.mutex when space fits in the current chunk. */
+    {
+        LinearLock fast(l->fast_lock);
+        if (l->fast_base) {
+            const uintptr_t start = (reinterpret_cast<uintptr_t>(l->fast_base) + l->fast_used + align - 1) & ~(align - 1);
+            const size_t offset = start - reinterpret_cast<uintptr_t>(l->fast_base);
+            if (size <= l->fast_size && kLinearGuard <= l->fast_size - size &&
+                offset <= l->fast_size - size - kLinearGuard) {
+                l->fast_used = offset + size + kLinearGuard;
+                ZMEM_UNPOISON(l->fast_base + offset, size);
+                return l->fast_base + offset;
+            }
+        }
+    }
+    /* Slow path: acquire g.mutex then l->fast_lock (consistent lock order) to grow a chunk. */
+    std::lock_guard<std::mutex> lock(g.mutex);
+    LinearLock fast(l->fast_lock);
     if (!l->chunks.empty()) {
         ZmemLinear::Chunk &chunk = l->chunks.back();
-        uintptr_t start = (reinterpret_cast<uintptr_t>(chunk.base) + chunk.used + align - 1) & ~(align - 1);
-        size_t offset = start - reinterpret_cast<uintptr_t>(chunk.base);
-        if (offset + size + kLinearGuard <= chunk.size) {
+        chunk.used = l->fast_used;
+        const uintptr_t start = (reinterpret_cast<uintptr_t>(chunk.base) + chunk.used + align - 1) & ~(align - 1);
+        const size_t offset = start - reinterpret_cast<uintptr_t>(chunk.base);
+        if (size <= chunk.size && kLinearGuard <= chunk.size - size && offset <= chunk.size - size - kLinearGuard) {
             chunk.used = offset + size + kLinearGuard;
+            l->fast_used = chunk.used;
             ZMEM_UNPOISON(chunk.base + offset, size);
             return chunk.base + offset;
         }
@@ -554,16 +591,33 @@ void *zmem_linear_alloc(ZmemLinear *l, size_t size, size_t align) {
     /* The unused part of a chunk stays poisoned until it is handed out. */
     ZMEM_POISON(chunk.base, chunk_size);
     ZMEM_UNPOISON(chunk.base + offset, size);
+    l->fast_base = chunk.base;
+    l->fast_size = chunk.size;
+    l->fast_used = chunk.used;
     return chunk.base + offset;
 }
 
 size_t zmem_linear_mark(const ZmemLinear *l) {
-    std::lock_guard<std::mutex> lock(g.mutex);
-    return l->chunks.empty() ? 0 : l->total_before_last + l->chunks.back().used;
+    LinearLock fast(l->fast_lock);
+    return l->fast_base ? l->total_before_last + l->fast_used : 0;
 }
 
 void zmem_linear_reset(ZmemLinear *l, size_t mark) {
     std::lock_guard<std::mutex> lock(g.mutex);
+    LinearLock fast(l->fast_lock);
+    if (!l->chunks.empty())
+        l->chunks.back().used = l->fast_used;
+    auto sync_fast = [&]() {
+        if (l->chunks.empty()) {
+            l->fast_base = nullptr;
+            l->fast_size = 0;
+            l->fast_used = 0;
+        } else {
+            l->fast_base = l->chunks.back().base;
+            l->fast_size = l->chunks.back().size;
+            l->fast_used = l->chunks.back().used;
+        }
+    };
     /* A reset to the start of an allocator that outgrew its first chunk gives every chunk back and
      * takes one chunk of the whole size at the next allocation, so that memory filled again and again
      * (the records of each frame) does not take, clear and free a chunk on every round. */
@@ -575,6 +629,7 @@ void zmem_linear_reset(ZmemLinear *l, size_t mark) {
         l->total_before_last = 0;
         while (l->initial < total)
             l->initial *= 2;
+        sync_fast();
         return;
     }
     /* Drop whole chunks that start at or after the mark, then cut the chunk that holds it. */
@@ -588,6 +643,7 @@ void zmem_linear_reset(ZmemLinear *l, size_t mark) {
             std::memset(chunk.base + keep, 0, chunk.used - keep);
             ZMEM_POISON(chunk.base + keep, chunk.used - keep);
             chunk.used = keep;
+            sync_fast();
             return;
         }
         free_block_locked(static_cast<uint32_t>(chunk.base - g.base));
@@ -595,6 +651,7 @@ void zmem_linear_reset(ZmemLinear *l, size_t mark) {
         l->total_before_last -= l->chunks.empty() ? 0 : l->chunks.back().used;
     }
     l->total_before_last = 0;
+    sync_fast();
 }
 
 size_t zmem_block_size(const void *p) {

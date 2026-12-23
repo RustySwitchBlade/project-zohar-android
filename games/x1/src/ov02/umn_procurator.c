@@ -357,9 +357,15 @@ void x1_UmnProcuratorManzai2(MenuModelUnit *task, void *argument) {
     short target_x;
     short target_y;
 
-    /* A draw run (main/step_loop.h) moves nothing of the model. */
-    if (x1_StepDrawRun)
+    /* A draw run (main/step_loop.h) changes no state; keep any active subwindow slide smooth. */
+    if (x1_StepDrawRun) {
+        if (task->active != 0 && task->subWindow != 0) {
+            sub = (UmnSubWindow *)task->subWindow;
+            x1_StepShownAgain(&sub->x);
+            x1_StepShownAgain(&sub->y);
+        }
         return;
+    }
 
     if (task->active == 0)
         return;
@@ -488,7 +494,7 @@ void x1_UmnProcuratorManzai2(MenuModelUnit *task, void *argument) {
             target_y = (short)sub->height;
             break;
         }
-        if (sub->x == target_x && sub->y == target_y) {
+        if (x1_StepShownLogical(&sub->x) == target_x && x1_StepShownLogical(&sub->y) == target_y) {
             if (task->extFuncFlag == UMN_MANZAI_MODEL_CLOSE) {
                 x1_UmnManzaiFlag &= ~UMN_MANZAI_SON_SHOWN;
                 task->extFuncFlag = UMN_MANZAI_MODEL_DONE;
@@ -553,9 +559,15 @@ void x1_UmnProcuratorManzai(MenuModelUnit *task, void *argument) {
     short x;
     short y;
 
-    /* A draw run (main/step_loop.h) moves nothing of the model. */
-    if (x1_StepDrawRun)
+    /* A draw run (main/step_loop.h) changes no state; keep any active subwindow slide smooth. */
+    if (x1_StepDrawRun) {
+        if (task->active != 0 && task->subWindow != 0) {
+            window = (UmnSubWindowView *)task->subWindow;
+            x1_StepShownAgain(&window->width);
+            x1_StepShownAgain(&window->height);
+        }
         return;
+    }
 
     if (task->active == 0)
         return;
@@ -659,7 +671,7 @@ void x1_UmnProcuratorManzai(MenuModelUnit *task, void *argument) {
             y = window->y;
             break;
         }
-        if (window->width == x && window->height == y) {
+        if (x1_StepShownLogical(&window->width) == x && x1_StepShownLogical(&window->height) == y) {
             if (task->extFuncFlag == UMN_MANZAI_MODEL_CLOSE) {
                 x1_UmnManzaiFlag &= ~UMN_MANZAI_UKN_SHOWN;
                 task->extFuncFlag = UMN_MANZAI_MODEL_DONE;

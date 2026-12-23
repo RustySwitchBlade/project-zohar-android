@@ -21,6 +21,8 @@
 #include "main/xglDebugFile.h"
 #include "main/xgl_2.h"
 #include "main/xgl_matrix_stack.h"
+#include "main/gs_packet_setup.h"
+#include "main/xgl_render.h"
 #include "main/xgl_thread.h"
 #include "main/Packet.h"
 #include "zohar/zstep.h"
@@ -108,6 +110,9 @@ typedef struct FaceCutInStepSnap {
 } FaceCutInStepSnap;
 
 static FaceCutInStepSnap sFaceCutInStep[FACE_CUT_IN_COUNT];
+static u8 sFaceCutInDirty[FACE_CUT_IN_COUNT];
+static ZrImage *sFaceCutInImage[FACE_CUT_IN_COUNT];
+static uint64_t sFaceCutInGen[FACE_CUT_IN_COUNT];
 
 /* Read-only tables of this TU (read by asm functions and by the C ones below), in address order. */
 const FaceCutInPlacement x3_gFaceCutInPlacements[3] = {
@@ -179,6 +184,9 @@ static void x3_faceCutInVoiceTapSet(X3SndStreamTap tap) {
 void x3_faceCutInsInit(void) {
     memset(&gFaceCutIns, 0, sizeof(FaceCutInTable));
     memset(sFaceCutInStep, 0, sizeof(sFaceCutInStep));
+    sFaceCutInDirty[0] = sFaceCutInDirty[1] = 1;
+    sFaceCutInImage[0] = sFaceCutInImage[1] = 0;
+    sFaceCutInGen[0] = sFaceCutInGen[1] = 0;
     gFaceCutIns.cutIns[0].jpegBytes = x3_memWindowAt(X3_WIN_FACE_FILE_0);
     gFaceCutIns.cutIns[1].jpegBytes = x3_memWindowAt(X3_WIN_FACE_FILE_1);
     gFaceCutIns.cutIns[0].decodedBuffer = x3_memWindowAt(X3_WIN_FACE_DECODE_0);
@@ -209,6 +217,9 @@ void x3_faceCutInJpegReadDone(void *argument) {
     decodeControl.decodedBuffer = cutIn->decodedBuffer;
     decodeControl.jpegBytes = jpegBytes;
     x3_xglJpegDecode(&decodeControl);
+    if ((u32)fileRequest->callbackParam < FACE_CUT_IN_COUNT) {
+        sFaceCutInDirty[fileRequest->callbackParam] = 1;
+    }
     x3_seVoiceStartDefault(0x27);
 }
 
@@ -365,16 +376,22 @@ void x3_captionPlayIndex(s32 index);
 void x3_xglFontPrint(int x, int y, unsigned int color, const char *text);
 void x3_xglMatrixStackScale(const Vector4 *vector);
 
-/* The image of the decoded picture of a cut-in, filled from its decode buffer (the original sent the picture to
- * texture memory before each draw). */
+/* The image of the decoded picture of a cut-in, filled once when decoded (dirty flag) rather than every frame. */
 static ZrImage *faceCutInImage(FaceCutInRecord *cutIn) {
     static u8 rgba[FACE_PICTURE_WIDTH * FACE_PICTURE_HEIGHT * 4];
     ZrImage *image;
+    uint64_t gen;
+    s32 slot = (s32)(cutIn - gFaceCutIns.cutIns);
     s32 pixel;
 
     image = x3_picture_image(cutIn->decodedBuffer, FACE_PICTURE_WIDTH, FACE_PICTURE_HEIGHT);
     if (image == 0) {
         return 0;
+    }
+    gen = x3_picture_image_generation(cutIn->decodedBuffer);
+    if (slot >= 0 && slot < FACE_CUT_IN_COUNT && !sFaceCutInDirty[slot] && sFaceCutInImage[slot] == image &&
+        gen != 0 && sFaceCutInGen[slot] == gen) {
+        return image;
     }
     for (pixel = 0; pixel < FACE_PICTURE_WIDTH * FACE_PICTURE_HEIGHT; pixel++) {
         rgba[pixel * 4 + 0] = cutIn->decodedBuffer[pixel * 4 + 0];
@@ -383,6 +400,11 @@ static ZrImage *faceCutInImage(FaceCutInRecord *cutIn) {
         rgba[pixel * 4 + 3] = FACE_PICTURE_ALPHA;
     }
     zr_image_update(image, rgba);
+    if (slot >= 0 && slot < FACE_CUT_IN_COUNT) {
+        sFaceCutInDirty[slot] = 0;
+        sFaceCutInImage[slot] = image;
+        sFaceCutInGen[slot] = gen;
+    }
     return image;
 }
 
@@ -406,7 +428,13 @@ void x3_faceCutInsDraw(XglPacket *packet) {
     savedAnchor = x3_frame_anchor();
     cutInTable = &gFaceCutIns;
     camera = x3_xglStudioGetCamera2(0);
-    if (!x3_StepDrawRun && cutInTable->startConfirmState == 3) {
+    /* PORT: the battle HUD hooks (x3_sceneDrawLayers / x3_sceneDispatchFrame, slot 10) run again on
+     * draw runs and flush the font queue before xglRenderMove's X3_KEEP_FONT capture, so captions
+     * queued here (slot 9) are not in X3_KEEP_FONT and must be queued on draw runs too (with
+     * x3_captionStepText keeping its cursor frozen while x3_StepDrawRun is set). When no slot-10
+     * hook is installed, xglRenderMove keeps and replays the caption via X3_KEEP_FONT instead. */
+    if (cutInTable->startConfirmState == 3 &&
+        (!x3_StepDrawRun || x3_gRenderStateBlock.finalPacketCallbacks[X3_RENDER_HOOK_GAME_LOOP] != 0)) {
         x3_frame_anchor_set(ZR_ANCHOR_CENTRE);
         x3_xglFontPrint(0, 0, 0xFFFFFF, x3_gCaptionControlCodes);
         x3_captionPlayIndex(cutInTable->unk_128);

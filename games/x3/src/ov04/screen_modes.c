@@ -67,6 +67,7 @@
 #define SOUND_TEST_ENTRY 0x30B
 #define SOUND_TEST_TRACKS 53
 #define SOUND_TEST_MUSIC_TRACKS 43
+#define SOUND_TEST_PRIMARY_TRACKS 22
 
 /* Clears the screen mode and the countdown, and resets the background grid. */
 void x3_screenModeClear(void) {
@@ -242,7 +243,8 @@ void x3_titleScreenOpen(void) {
 }
 
 extern s16 x3_gWaveColorPatterns[][3];
-extern s16 x3_gSoundTestTracks[][2];
+extern s16 x3_gSoundTestTracks[22][2];
+extern s16 x3_gVoiceTrackPairs[64];
 
 /* One frame of the title screen (screen 3): runs the countdown, colours and waves the button records, steps the lifts
  * (boardLiftsUpdate), announces unlocks, pulses the record of each pressed button, runs the sound test and checks the
@@ -405,10 +407,25 @@ void x3_titleScreenUpdate(void) {
         }
         if (x3_gScreenModeControlStorage.menuCursor < SOUND_TEST_MUSIC_TRACKS) {
             if (x3_PadData[0].heldAndPressed & PAD_PRESSED(PAD_CIRCLE | PAD_CROSS)) {
-                x3_soundIdVoicesReset(x3_gScreenModeControlStorage.soundTestHandle);
-                x3_gScreenModeControlStorage.soundTestHandle =
-                    x3_voicePlay(-1, x3_gSoundTestTracks[x3_gScreenModeControlStorage.menuCursor][0],
-                                 x3_gSoundTestTracks[x3_gScreenModeControlStorage.menuCursor][1]);
+                s32 cursor = x3_gScreenModeControlStorage.menuCursor;
+
+                /* PORT: read x3_gSoundTestTracks (0..21) and x3_gVoiceTrackPairs (22..42) directly
+                 * instead of indexing past x3_gSoundTestTracks across compiler padding. */
+                if (cursor >= 0) {
+                    s16 bank;
+                    s16 track;
+
+                    if (cursor < SOUND_TEST_PRIMARY_TRACKS) {
+                        bank = x3_gSoundTestTracks[cursor][0];
+                        track = x3_gSoundTestTracks[cursor][1];
+                    } else {
+                        s32 pairIndex = cursor - SOUND_TEST_PRIMARY_TRACKS;
+                        bank = x3_gVoiceTrackPairs[pairIndex * 2];
+                        track = x3_gVoiceTrackPairs[pairIndex * 2 + 1];
+                    }
+                    x3_soundIdVoicesReset(x3_gScreenModeControlStorage.soundTestHandle);
+                    x3_gScreenModeControlStorage.soundTestHandle = x3_voicePlay(-1, bank, track);
+                }
             }
             if (x3_PadData[0].heldAndPressed & PAD_PRESSED(PAD_TRIANGLE | PAD_SQUARE)) {
                 x3_soundIdVoicesReset(x3_gScreenModeControlStorage.soundTestHandle);

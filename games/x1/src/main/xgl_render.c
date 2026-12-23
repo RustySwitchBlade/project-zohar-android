@@ -100,7 +100,7 @@ extern void x1_xglStudioPictureWidth(int before, int now);
 extern int x1_nmlModelIsBackBufferRequest(void);
 static void xglRenderMove(void);
 extern void x1_xglSendSePacket(void);
-extern int x1_nmlModelSendPacketChangeSignal(void);
+extern void x1_nmlModelSendPacketChangeSignal(void);
 extern void x1_sefDrawEffect3D(void);
 extern void x1_xglFontFlush(void);
 
@@ -217,7 +217,7 @@ static void xglRenderSyncMove(void) {
 
     /* A frame shorter than a logic frame lasts its share of the two fields, or what it took
      * when nothing fixes the rate. A logic frame is counted when one began in it. */
-    if (span.num != span.den) {
+    if (span.num != span.den || span.den == 1000000u) {
         if (zstep_measured()) {
             x1_xglStepElapsed(zrt_clock_mark_span(RENDER_VSYNC_PER_FRAME, span.ticks != 0));
         } else {
@@ -249,10 +249,14 @@ static void xglRenderSyncMove(void) {
      * then for the count, so every frame began on an even field: a frame that overran by one
      * field lasted four fields, not three. A late frame that ended on an odd field waits one
      * field more, which lengthens the same frame (zrt_clock_frame_count does not count it).
-     * This only happens in a real-time run: a step run is never late. */
-    while (late & 1) {
-        zrt_clock_wait_field(&late);
-        x1_VSyncCount += 1 + late;
+     * This only happens in a real-time run: a step run is never late.
+     * In ZRT_CLOCK_AUDIO mode the frame clock is locked to the movie's audio stream, so waiting
+     * for an extra interlaced field would turn a tiny overrun into a permanent slip behind audio. */
+    if (zrt_clock_mode() != ZRT_CLOCK_AUDIO && zrt_clock_speed() <= ZRT_SPEED_NORMAL) {
+        while (late & 1) {
+            zrt_clock_wait_field(&late);
+            x1_VSyncCount += 1 + late;
+        }
     }
 
     if (x1_VSyncCount >= RENDER_VSYNC_LATE) {

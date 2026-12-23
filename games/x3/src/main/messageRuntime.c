@@ -490,10 +490,6 @@ typedef struct NextWindowSettings {
 
 static NextWindowSettings sNextWindow;
 
-/* The layout mode of the next message window. It is never set, so the window keeps the origin the aux block or the
- * defaults give it. */
-static s8 sMessageWindowKind;
-
 /* Clears the next-window settings. */
 void x3_nextWindowClear(void) {
     memset(&sNextWindow, 0, sizeof(sNextWindow));
@@ -732,7 +728,7 @@ void x3_messageWindowTextSetup(TextStep *textStep, char *textSource, s32 textMod
     x3_stepStateFetchOffset(&offset[0], &offset[1], textStep);
     if (sNextWindow.enabledC != 0) {
         x3_stepStateSetOrigin(textStep, sNextWindow.valueC, sNextWindow.valueD);
-    } else if (sMessageWindowKind != 0) {
+    } else if (gMessageBlock.playFlag != 0) {
         x3_messageWindowOriginCentre(origin, offset);
         x3_stepStateSetOrigin(textStep, origin[0], origin[1]);
     }
@@ -1037,8 +1033,17 @@ s32 x3_eventMessageStart(s32 channel, s32 faceKey, char *voiceName, char *textSo
             }
         }
     }
-    if (x3_messageModeGet() != 0 && (voiceName == 0 || x3_soundSlotStatus(1) == 5)) {
-        layer->textFlags |= 4;
+    if (x3_messageModeGet() != 0) {
+        if (voiceName == 0) {
+            layer->textFlags |= 4;
+        } else if (gMessageBlock.soundState != 0) {
+            /* PORT: also advance on stream ERROR (6), STOP (0), or unopened slot (< 0) so a
+             * failed ADX open/decode cannot stall field voiced cutscene auto-advance forever. */
+            s32 voiceStatus = x3_soundSlotStatus(1);
+            if (voiceStatus == 5 || voiceStatus == 6 || voiceStatus <= 0) {
+                layer->textFlags |= 4;
+            }
+        }
     }
     if ((layer->statusBits & 4) && layerEntry->shown != 0) {
         x3_faceEntrySetEnabled(layerEntry, 0);
@@ -1386,10 +1391,10 @@ s32 x3_gameStateIsPlace(void) {
     return x3_stateBlockGet()->committedRecord.sceneKind == 3;
 }
 
-/* Maps the source origin to the screen origin for the layout mode in sMessageWindowKind: mode 1 maps X only and
- * sets Y to 50, mode 2 maps both axes. */
+/* Maps the source origin to the screen origin for the layout mode in gMessageBlock.playFlag: mode 1 (thought window)
+ * maps X only and sets Y to 50, mode 2 (system window) maps both axes. */
 void x3_messageWindowOriginCentre(f32 *originOut, f32 *originIn) {
-    switch (sMessageWindowKind) {
+    switch (gMessageBlock.playFlag) {
     case 1:
         originOut[0] = dptofp(dpsub(256.0, dpmul(fptodp(originIn[0]), 0.5)));
         originOut[1] = 50.0f;

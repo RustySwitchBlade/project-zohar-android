@@ -85,5 +85,7 @@ int x1_tyaUmlDispParamReset(TyaUmlDispParam *parameter, int mode);
 void x1_tyaUmlDispInit2(u8 *work_buffer);
 /* The same with the loader's own work area. */
 void x1_tyaUmlDispInit(void);
+/* Releases all cached decoded UML pages, the cached database keyword list and GPU images. */
+void x1_tyaUmlDispCacheClear(void);
 
 #endif /* INCLUDE_OV02_TYA_UML_H */

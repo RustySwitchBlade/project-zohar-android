@@ -5,7 +5,9 @@
 #include "ov02/batNativesMapLook.h"
 #include "ov02/scene_load.h"
 #include "ov02/battleMapRecord.h"
+#include "ov02/boost_gauge.h"
 #include "x3_battle_tools.h"
+#include "x3_cheats.h"
 #include "x3_frame.h"
 #include "shared.h"
 #include "main/gameLoop.h"
@@ -113,6 +115,13 @@ void x3_battleSceneLoop(void) {
             x3_sceneFrameUpdate();
             /* PORT: the battle tools' frame (Boost stock switch, effect probe). */
             x3_battle_tools_frame();
+            if (x3_cheat_max_boost()) {
+                struct BoostGauge *gauge = x3_boostGaugeAt(0);
+                if (gauge != 0) {
+                    gauge->stock = gauge->maxStock;
+                    gauge->progress = 0;
+                }
+            }
             if (x3_battleSceneIsDone() != 0) {
                 break;
             }

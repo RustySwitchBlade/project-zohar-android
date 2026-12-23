@@ -27,6 +27,8 @@ void zr_gpu_styled_textures(ZrGpuStyled *s, WGPUCommandEncoder encoder, const Zr
 void zr_gpu_styled_rest(ZrGpuStyled *s);
 /* The same, and the buffers of the triangles. */
 void zr_gpu_styled_trim(ZrGpuStyled *s);
+/* Drops any cached bind group referencing a texture view about to be destroyed. */
+void zr_gpu_styled_forget_texture(ZrGpuStyled *s, WGPUTextureView view);
 
 /* From zr_gpu.cpp: the graphics library's objects of a texture. */
 WGPUTexture zr_gpu_texture_object(ZrGpuTexture *t);

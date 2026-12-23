@@ -15,6 +15,7 @@
 #include "ov02/battle_stat_flags.h"
 #include "ov02/battle_unit_slots.h"
 #include "ov02/calc.h"
+#include <stdint.h>
 
 
 /* The growth stats: each is an index of ExpRecord.growth, applied by growthApply to the BattleStats field named here.
@@ -366,8 +367,8 @@ s32 x3_expAdd(s32 key, s32 gain) {
     s32 levelsGained;
     s32 level;
     s32 expStep;
-    s32 newPoints;
-    s32 newExpToNext;
+    int64_t totalExp;
+    int64_t remainingToNext;
     ExpRecord *expRecord;
     BattleStats *battleEntry;
 
@@ -375,13 +376,17 @@ s32 x3_expAdd(s32 key, s32 gain) {
     expRecord = x3_expRecordGet(key);
     battleEntry = x3_battleEntrySlot(key);
     if (battleEntry->expLevel >= EXP_LEVEL_LIMIT) {
+        expRecord->expToNext = 0;
         return 0;
     }
-    newPoints = expRecord->exp + gain;
-    newExpToNext = expRecord->expToNext - gain;
-    expRecord->exp = newPoints;
-    expRecord->expToNext = newExpToNext;
-    if (newExpToNext > 0) {
+    totalExp = (int64_t)expRecord->exp + (int64_t)gain;
+    if (totalExp > 999999999) {
+        totalExp = 999999999;
+    }
+    remainingToNext = (int64_t)expRecord->expToNext - (int64_t)gain;
+    expRecord->exp = (s32)totalExp;
+    if (remainingToNext > 0) {
+        expRecord->expToNext = (s32)remainingToNext;
         return 0;
     }
     do {
@@ -389,12 +394,17 @@ s32 x3_expAdd(s32 key, s32 gain) {
         levelsGained++;
         level++;
         battleEntry->expLevel = level;
-        expStep = ((PackedExpWord *)x3_battleExpNeededGet((signed char)level))->expForLevel;
-        expRecord->expToNext = expRecord->expToNext + expStep;
         x3_growthApply(key);
         /* kept: the original calls unitGetValueById here and drops the result */
         x3_unitGetValueById(key);
-    } while (expRecord->expToNext <= 0);
+        if (battleEntry->expLevel >= EXP_LEVEL_LIMIT) {
+            expRecord->expToNext = 0;
+            break;
+        }
+        expStep = ((PackedExpWord *)x3_battleExpNeededGet((signed char)level))->expForLevel;
+        remainingToNext += (int64_t)expStep;
+        expRecord->expToNext = (s32)remainingToNext;
+    } while (remainingToNext <= 0);
     return levelsGained;
 }
 

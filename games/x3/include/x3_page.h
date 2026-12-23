@@ -134,5 +134,8 @@ void x3_pageDrawFill(const X3PageDraw *draw, int x0, int y0, int x1, int y1, uin
 /* A list of primitives (X3_DRAW_ kinds) whose vertices are in the units of x3_draw.h (the origin
  * taken away), in the state of draw. The region clamp is not applied to them. */
 void x3_pageDrawPrimitives(const X3PageDraw *draw, int kind, const X3DrawVertex *vertices, int count);
+/* Same as x3_pageDrawPrimitives, using a state already initialised by x3_pageDrawBegin (no re-capture). */
+void x3_pageDrawPrimitivesState(const X3PageDraw *draw, const ZrState *state, int kind, const X3DrawVertex *vertices,
+                                int count);
 
 #endif

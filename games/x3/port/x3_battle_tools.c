@@ -6,6 +6,7 @@
 #include "x3_battle_pilot.h"
 #include "x3_battle_report.h"
 #include "x3_boot.h"
+#include "x3_cheats.h"
 #include "x3_debug_data.h"
 #include "x3_debug_tools.h"
 #include "x3_detectors.h"
@@ -820,9 +821,12 @@ static int set_side_hp(int side, int tool) {
         /* calcHp itself, so that the hook sees the change; the switches do not hold a tool's change. */
         {
             const int saved = tools.invincible;
+            const bool saved_cheat = x3_cheat_no_damage();
 
             tools.invincible = X3_INVINCIBLE_NONE;
+            x3_cheat_set_no_damage(false);
             x3_calcHp(units[i], -units[i]->stats->hp);
+            x3_cheat_set_no_damage(saved_cheat);
             tools.invincible = saved;
         }
         x3_battle_report_tool(x3_battle_tools_unit_number(units[i]), tool, 0);
@@ -858,8 +862,14 @@ int x3_battle_tools_set_hp(int slot, int hp, char *out, size_t size) {
     if (hp > unit->stats->maxHp)
         hp = unit->stats->maxHp;
     saved = tools.invincible;
-    tools.invincible = X3_INVINCIBLE_NONE;
-    x3_calcHp(unit, hp - unit->stats->hp);
+    {
+        const bool saved_cheat = x3_cheat_no_damage();
+
+        tools.invincible = X3_INVINCIBLE_NONE;
+        x3_cheat_set_no_damage(false);
+        x3_calcHp(unit, hp - unit->stats->hp);
+        x3_cheat_set_no_damage(saved_cheat);
+    }
     tools.invincible = saved;
     x3_battle_report_tool(x3_battle_tools_unit_number(unit), X3_BATTLE_TOOL_SET_HP, hp);
     say(out, size, "x3.debug.battle.hp_set", slot, unit->stats->hp);

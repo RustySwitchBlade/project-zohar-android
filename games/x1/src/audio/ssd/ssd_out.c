@@ -53,7 +53,7 @@ void x1_ssd_SsdSetOutputMode(int mode) {
 /* Sets the master volume: applied at once when frames is 0, otherwise faded over frames. */
 void x1_ssd_SsdSetSpuVolume(int volume, int frames) {
     int difference;
-    x1_SsdWork.master_fade.target = volume;
+    x1_SsdWork.master_fade.target = volume << 16;
     if (frames == 0) {
         x1_SsdWork.master_fade.current.value = volume << 16;
         x1_SsdWork.master_fade.remaining = 0;
@@ -65,6 +65,9 @@ void x1_ssd_SsdSetSpuVolume(int volume, int frames) {
         if (difference) {
             x1_SsdWork.master_fade.remaining = frames;
             x1_SsdWork.master_fade.step = (difference / frames) << 8;
+        } else {
+            x1_SsdWork.master_fade.remaining = 0;
+            x1_SsdWork.master_fade.step = 0;
         }
     }
 }
@@ -72,7 +75,7 @@ void x1_ssd_SsdSetSpuVolume(int volume, int frames) {
 /* Sets the CD volume: applied at once when frames is 0, otherwise faded over frames. */
 void x1_ssd_SsdSetCDVolume(int volume, int frames) {
     int difference;
-    x1_SsdWork.cd_fade.target = volume;
+    x1_SsdWork.cd_fade.target = volume << 16;
     if (frames == 0) {
         x1_SsdWork.cd_fade.current.value = volume << 16;
         x1_SsdWork.cd_fade.remaining = 0;
@@ -85,6 +88,9 @@ void x1_ssd_SsdSetCDVolume(int volume, int frames) {
         if (difference) {
             x1_SsdWork.cd_fade.remaining = frames;
             x1_SsdWork.cd_fade.step = (difference / frames) << 8;
+        } else {
+            x1_SsdWork.cd_fade.remaining = 0;
+            x1_SsdWork.cd_fade.step = 0;
         }
     }
 }
@@ -135,8 +141,16 @@ int x1_ssd_SsdSetReverbParameter(int mode, int depth, int delay, int feedback) {
     if (mode == SSD_REVERB_MODE_SKIP)
         return 0;
     changed = 0;
-    core = mode >> 8;
-    mode &= 0xff;
+    if (mode == SSD_REVERB_MODE_NONE) {
+        core = 0;
+    } else {
+        core = mode >> 8;
+        mode = (signed char)(mode & 0xff);
+        if (mode == SSD_REVERB_MODE_SKIP)
+            return 0;
+    }
+    if (core < 0 || core >= SSD_CORE_COUNT)
+        return 0;
     reverb = &x1_SsdWork.cores.reverb[core];
     if (mode == SSD_REVERB_MODE_OFF) {
         feedback = 0;
@@ -174,6 +188,8 @@ int x1_ssd_SsdSetReverbParameter(int mode, int depth, int delay, int feedback) {
 /* Writes the stored reverb settings of core to the hardware. */
 void x1_SsdEnableReverbParam(int core) {
     X1SoundReverb attributes;
+    if (core < 0 || core >= SSD_CORE_COUNT)
+        return;
     attributes.mode = x1_SsdWork.cores.reverb[core].mode;
     attributes.depth_left = x1_SsdWork.cores.reverb[core].volume.left;
     attributes.depth_right = x1_SsdWork.cores.reverb[core].volume.right;
@@ -192,23 +208,29 @@ void x1_SsdCheckWideMode(void) {
     x1_SsdWork.output_flags |= SSD_OUTPUT_MASTER_VOLUME;
 }
 
-/* Writes volume to the left and right fields of output, negating one side in surround modes. */
+/* Writes volume to the left and right fields of output, negating one side in surround modes.
+ * Core master volumes (reverb == 0) are masked to 15 bits so negative values encode fixed
+ * inverted phase rather than triggering SPU2 volume sweep mode. */
 void x1_SsdSetVolumeRec(int volume, SsdStereoVolume *output, int reverb) {
     unsigned int mode;
-    output->right = volume;
-    output->left = volume;
+    int left = volume;
+    int right = volume;
     mode = x1_SsdWork.output_mode;
     if (mode >= SSD_OUTPUT_SURROUND) {
         if (mode == SSD_OUTPUT_SURROUND && reverb == 1) {
-            output->right = -volume;
-            return;
+            right = -volume;
+        } else if (mode == SSD_OUTPUT_SURROUND || reverb != 0) {
+            left = -volume;
+        } else {
+            right = -volume;
         }
-        if (mode == SSD_OUTPUT_SURROUND || reverb != 0) {
-            output->left = -volume;
-            return;
-        }
-        output->right = -volume;
     }
+    if (reverb == 0) {
+        left &= 0x7fff;
+        right &= 0x7fff;
+    }
+    output->left = (short)left;
+    output->right = (short)right;
 }
 
 /* Does nothing. */

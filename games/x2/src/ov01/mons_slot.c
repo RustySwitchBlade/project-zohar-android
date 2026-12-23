@@ -78,7 +78,7 @@ struct MonsSlot *x2_monsSlotNew(void) {
  * first. Called by eventPairEnd.
  */
 void x2_monsSlotRelease(struct MonsSlot *slot) {
-    x2_monsSlotRecordRelease();
+    x2_monsSlotRecordRelease(slot);
     x2_XenoActorRelease(slot->actor);
     x2_monsSlotRemove(slot);
 }

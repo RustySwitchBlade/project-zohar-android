@@ -140,6 +140,8 @@ The game sees the console's pad. A gamepad drives it by the position of its butt
 
 Every binding can be changed in the launcher's settings or on the settings page in a game. A layout is a named control profile, which can be chosen for all games or for one game, and each gamepad model can have settings of its own inside it. [Running the program](running.md#input-and-remapping) explains the profiles.
 
+When more than one gamepad is connected (such as a docked Steam Deck with an external controller), the program follows the system or Steam controller order to assign Pad 1 and Pad 2 automatically; if Pad 1's gamepad disconnects, pressing a button on another connected gamepad claims Pad 1. You can also pin a specific gamepad model to a pad in Settings.
+
 A few keys belong to the program, not to the game. They can be changed under Program controls in the same places:
 
 | Key | What it does |
@@ -155,7 +157,7 @@ The settings page and the launcher show the same settings. Every setting starts 
 
 The game saves into slots of the program, numbered 0 to 98 as the folders of the console's memory card were. They live in `data/x1/saves/` and need no memory card. Beside them the program keeps an automatic save, which every game's save and load screens list first ([Running the program](running.md#saves)).
 
-Saves made on the console can come along. In the launcher, open Settings, Saves, Import and export saves, which lists each game once its data is ready. It imports every save of that game from a memory card image, a folder that holds save folders, a `.psu` file or a `.max` file into the slots of the same numbers. It checks each save as the game's own save screen does before it lets a save load, and asks before it replaces occupied slots. Choosing a save exports it as a `.psu` file or into a card image. For Episode I, `zconv saves import <source> --game x1 --data-dir <user folder>` and `zconv saves export` do the same from a terminal. [Saves of Episode I](../x1/saves.md) and [of Episode II](../x2/saves.md) describe the slots and the formats.
+Saves made on the console can come along. In the launcher, open Settings, Saves, Import and export saves, which lists each game once its data is ready. It imports every save of that game from a memory card image, a folder that holds save folders, a `.psu` file or a `.max` file into the slots of the same numbers. It checks each save as the game's own save screen does before it lets a save load, and asks before it replaces occupied slots. Export memory card puts all saves of the game into one card image, and choosing a save exports it alone, as a `.psu` file or into a card image. For Episode I, `zconv saves import <source> --game x1 --data-dir <user folder>` and `zconv saves export` do the same from a terminal. [Saves of Episode I](../x1/saves.md) and [of Episode II](../x2/saves.md) describe the slots and the formats.
 
 ## When something goes wrong
 

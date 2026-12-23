@@ -25,7 +25,8 @@ enum SettingsRowKind {
     SETTINGS_ROW_LINK,      /* opens a page of its own, or asks something of the launcher */
     SETTINGS_ROW_ITEM,      /* the same with a text at its end: a save and its date */
     SETTINGS_ROW_PATH,      /* a file or folder in a box: choosing the row selects one, the reset clears it */
-    SETTINGS_ROW_TEXT       /* a line that cannot be chosen */
+    SETTINGS_ROW_TEXT,      /* a line that cannot be chosen */
+    SETTINGS_ROW_ACHIEVEMENT /* an achievement: its picture, its name and what it says; locked until unlocked */
 };
 
 /* What a row asks of the launcher when it is chosen. */
@@ -40,7 +41,11 @@ enum SettingsLink {
     SETTINGS_LINK_DEFAULT,     /* the page's control, the device's bindings or the program's controls as they came */
     SETTINGS_LINK_IMPORT,   /* import saves into the row's game */
     SETTINGS_LINK_EXPORT,   /* export the row's save */
-    SETTINGS_LINK_LICENSES  /* open the row's folder of licenses */
+    SETTINGS_LINK_EXPORT_ALL, /* export every save of the row's game into a card image */
+    SETTINGS_LINK_LICENSES, /* open the row's folder of licenses */
+    SETTINGS_LINK_ACCOUNT,  /* sign in to RetroAchievements, or out */
+    SETTINGS_LINK_PORTABLE,  /* toggle portable.txt beside the executable */
+    SETTINGS_LINK_CHECK_UPDATES /* ask GitHub now whether a newer release is out (update.h) */
 };
 
 /* A list of rows: a category, or a page that one of its rows opens and that Back leaves. */
@@ -84,6 +89,9 @@ struct SettingsRow {
     int slot = 0;                      /* the save's slot, the pad, or the place of a key or button among its control's */
     std::string folder;                /* the folder of a component's licenses, below licenses/ */
     std::string about;                 /* the text beside the list, for a row without an option */
+    bool locked = false;               /* an achievement not unlocked yet */
+    std::string note;                  /* the line under an achievement: when it was unlocked, how rare it is */
+    std::string picture;               /* an achievement's picture file */
 };
 
 /* The saves of a game. ready: its data are there, and with them the saves' folder. */
@@ -115,11 +123,17 @@ struct SettingsRows {
     bool devices_read = false;
     bool in_game = false; /* shown over a running game: a change that waits says so */
     std::string running_game; /* id of the running game when in_game is true */
+    std::vector<std::string> achievement_games; /* ids of the games whose achievements unlock */
+    bool lists_fetching = false;                /* the achievement lists are on their way */
 };
 
 /* The categories in their order: the ids, null past the last. */
 const char *settings_rows_category(int index);
-std::string settings_rows_category_title(int index);
+std::string settings_rows_category_title(const SettingsRows &s, int index);
+/* The first of the Achievements screen's tabs: a tab for each game's list, then its settings. */
+int settings_rows_achievements(void);
+bool settings_rows_achievement_list(int index);
+bool settings_rows_category_present(const SettingsRows &s, int index);
 /* The rows of a category. Reads the displays again. */
 std::vector<SettingsRow> settings_rows_list(SettingsRows *s, int category);
 /* The rows of a page, a category among them. Reads the saves again. */
@@ -151,6 +165,12 @@ bool settings_row_long(const SettingsRow &row);
 int settings_row_step(SettingsRows *s, const SettingsRow &row, int direction);
 /* Back to the default, this row alone. */
 void settings_row_reset(SettingsRows *s, const SettingsRow &row);
+/* Which side of a two-column binding row settings_row_clear clears. */
+enum SettingsClearScope { SETTINGS_CLEAR_ALL = 0, SETTINGS_CLEAR_KEYBOARD = 1, SETTINGS_CLEAR_GAMEPAD = 2 };
+/* Whether the row is a binding row that currently has at least one key or button mapped. */
+bool settings_row_can_clear(SettingsRows *s, const SettingsRow &row);
+/* Unbinds the keys and/or gamepad buttons of a binding row, leaving it empty. */
+void settings_row_clear(SettingsRows *s, const SettingsRow &row, int scope = SETTINGS_CLEAR_ALL);
 
 /* The connected gamepads, a line each: the list of the page of the controls changes with them. */
 std::vector<std::string> settings_gamepads(SettingsRows *s);

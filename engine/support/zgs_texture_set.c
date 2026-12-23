@@ -16,26 +16,34 @@
 #define TWIN_PATH_PREFIX "twin:"
 #define TWIN_KEY_SIZE 16
 
-#define SET_SLOTS 32
+#define SET_SLOTS 64
 #define SET_PATH_BYTES 64
+#define LOOKUP_CACHE_SIZE 64
 
 typedef struct TextureSetImage {
     int width, height;
     unsigned int base_block, buffer_width, pixel_format, palette_block;
     size_t offset;         /* of the pixels in the twin */
-    unsigned char *pixels; /* read at the open, freed once the image is made */
+    unsigned char *pixels; /* read at first use, freed once the image is made */
     ZrImage *image;
     ZrContext *context; /* the context the image belongs to */
 } TextureSetImage;
 
-/* The set reads the pixels of each image from the twin when it opens, in the load of the file, and
- * frees them once the image is made, at its first use: the pixels are on the card from then on.
- * An image never used keeps its pixels. The twin stays open as a file for the rare image that must
- * be made again (an image of a context that was destroyed), whose pixels are read again then. */
+typedef struct TextureLookupSlot {
+    unsigned int base_block, buffer_width, pixel_format, palette_block;
+    unsigned int index; /* 1-based image index, 0 when empty */
+    unsigned char match_palette;
+} TextureLookupSlot;
+
+/* The set validates the twin's header and records when it opens and reads an image's pixels
+ * lazily on its first use, freeing them once the image is uploaded to the card. The twin stays
+ * open as a file for lazy reads and for the rare image that must be made again after a context
+ * is destroyed. */
 struct ZgsTextureSet {
     ZfsFile *twin;
     char path[SET_PATH_BYTES]; /* the game path, for the dump of the images */
     unsigned int count;
+    TextureLookupSlot cache[LOOKUP_CACHE_SIZE];
     TextureSetImage images[];
 };
 
@@ -147,11 +155,6 @@ ZgsTextureSet *zgs_texture_set_open(ZfsSystem *files, const char *game_path) {
         image->offset = offset;
     }
     free(records);
-    for (i = 0; i < count; i++)
-        if (!(set->images[i].pixels = read_pixels(set, &set->images[i]))) {
-            zgs_texture_set_close(set, 0);
-            return 0;
-        }
     return set;
 }
 
@@ -159,70 +162,105 @@ int zgs_texture_set_count(const ZgsTextureSet *set) {
     return set ? (int)set->count : 0;
 }
 
+static unsigned int lookup_slot_index(unsigned int base_block, unsigned int buffer_width, unsigned int pixel_format,
+                                      unsigned char match_palette, unsigned int palette_block) {
+    unsigned int h = base_block * 2654435761u;
+    h ^= buffer_width * 2246822519u;
+    h ^= pixel_format * 3266489917u;
+    h ^= (unsigned int)match_palette * 668265263u;
+    h ^= palette_block * 374761393u;
+    h ^= h >> 16;
+    return h & (LOOKUP_CACHE_SIZE - 1u);
+}
+
+static int find_image_index(ZgsTextureSet *set, unsigned int base_block, unsigned int buffer_width,
+                            unsigned int pixel_format, int match_palette, unsigned int palette_block,
+                            unsigned int *out_index) {
+    unsigned char mp = match_palette ? 1u : 0u;
+    unsigned int pb = mp ? palette_block : 0u;
+    TextureLookupSlot *slot = &set->cache[lookup_slot_index(base_block, buffer_width, pixel_format, mp, pb)];
+    unsigned int i;
+
+    if (slot->index != 0 && slot->base_block == base_block && slot->buffer_width == buffer_width &&
+        slot->pixel_format == pixel_format && slot->match_palette == mp && slot->palette_block == pb) {
+        *out_index = slot->index - 1u;
+        return 1;
+    }
+    for (i = 0; i < set->count; i++) {
+        const TextureSetImage *image = &set->images[i];
+        if (image->base_block != base_block || image->buffer_width != buffer_width ||
+            image->pixel_format != pixel_format || (mp && image->palette_block != pb))
+            continue;
+        slot->base_block = base_block;
+        slot->buffer_width = buffer_width;
+        slot->pixel_format = pixel_format;
+        slot->palette_block = pb;
+        slot->match_palette = mp;
+        slot->index = i + 1u;
+        *out_index = i;
+        return 1;
+    }
+    return 0;
+}
+
 ZrImage *zgs_texture_set_image(ZgsTextureSet *set, ZrContext *context, unsigned int base_block,
                                unsigned int buffer_width, unsigned int pixel_format, int match_palette,
                                unsigned int palette_block, int *width, int *height) {
     unsigned int i;
+    TextureSetImage *image;
 
     if (!set || !context)
         return 0;
-    for (i = 0; i < set->count; i++) {
-        TextureSetImage *image = &set->images[i];
-        if (image->base_block != base_block || image->buffer_width != buffer_width ||
-            image->pixel_format != pixel_format || (match_palette && image->palette_block != palette_block))
-            continue;
-        /* An image of a context that was destroyed went with it. */
-        if (image->image && image->context != context)
-            image->image = 0;
-        if (!image->image) {
-            if (!image->pixels && !(image->pixels = read_pixels(set, image)))
-                return 0;
-            image->image = zr_image_create(context, image->width, image->height);
-            if (!image->image)
-                return 0;
-            char window[96];
-            ZrTwinImage twin;
+    if (!find_image_index(set, base_block, buffer_width, pixel_format, match_palette, palette_block, &i))
+        return 0;
+    image = &set->images[i];
+    /* An image of a context that was destroyed went with it. */
+    if (image->image && image->context != context)
+        image->image = 0;
+    if (!image->image) {
+        if (!image->pixels && !(image->pixels = read_pixels(set, image)))
+            return 0;
+        image->image = zr_image_create(context, image->width, image->height);
+        if (!image->image)
+            return 0;
+        char window[96];
+        ZrTwinImage twin;
 
-            image->context = context;
-            snprintf(window, sizeof(window), "base 0x%X width %u format 0x%02X palette 0x%X", image->base_block,
-                     image->buffer_width, image->pixel_format, image->palette_block);
-            twin.path = set->path;
-            twin.index = (int)i;
-            twin.window = window;
-            zr_image_update_twin(image->image, image->pixels, &twin);
-            free(image->pixels);
-            image->pixels = 0;
-        }
-        if (width)
-            *width = image->width;
-        if (height)
-            *height = image->height;
-        return image->image;
+        image->context = context;
+        snprintf(window, sizeof(window), "base 0x%X width %u format 0x%02X palette 0x%X", image->base_block,
+                 image->buffer_width, image->pixel_format, image->palette_block);
+        twin.path = set->path;
+        twin.index = (int)i;
+        twin.window = window;
+        zr_image_update_twin(image->image, image->pixels, &twin);
+        free(image->pixels);
+        image->pixels = 0;
     }
-    return 0;
+    if (width)
+        *width = image->width;
+    if (height)
+        *height = image->height;
+    return image->image;
 }
 
 unsigned char *zgs_texture_set_pixels(ZgsTextureSet *set, unsigned int base_block, unsigned int buffer_width,
                                       unsigned int pixel_format, int match_palette, unsigned int palette_block,
                                       int *index, int *width, int *height) {
     unsigned int i;
+    const TextureSetImage *image;
 
     if (!set)
         return 0;
-    for (i = 0; i < set->count; i++) {
-        const TextureSetImage *image = &set->images[i];
-        if (image->base_block != base_block || image->buffer_width != buffer_width ||
-            image->pixel_format != pixel_format || (match_palette && image->palette_block != palette_block))
-            continue;
-        if (index)
-            *index = (int)i;
-        if (width)
-            *width = image->width;
-        if (height)
-            *height = image->height;
-        return read_pixels(set, image);
-    }
-    return 0;
+    if (!find_image_index(set, base_block, buffer_width, pixel_format, match_palette, palette_block, &i))
+        return 0;
+    image = &set->images[i];
+    if (index)
+        *index = (int)i;
+    if (width)
+        *width = image->width;
+    if (height)
+        *height = image->height;
+    return read_pixels(set, image);
 }
 
 const char *zgs_texture_set_path(const ZgsTextureSet *set) {

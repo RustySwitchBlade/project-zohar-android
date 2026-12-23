@@ -70,6 +70,7 @@ typedef struct ZpkCounters {
     uint64_t read_ns;
 } ZpkCounters;
 void zpk_counters(ZpkCounters *out);
+void zpk_set_timing_enabled(bool enabled);
 void zpk_close(ZpkPack *pack);
 uint32_t zpk_kind(const ZpkPack *pack);
 void zpk_identity(const ZpkPack *pack, uint8_t out[16]);

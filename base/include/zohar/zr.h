@@ -333,6 +333,10 @@ void zr_context_set_overlay(ZrContext *c, const ZrGpuUiList *list);
  * none. Copied, and waits for the submitted frames, as zr_context_set_overlay does; their textures
  * follow the same rule. */
 void zr_context_set_interface(ZrContext *c, const ZrGpuStyledList *list);
+/* Presents the current overlay over a black window before the first game frame (e.g. during
+ * start-up shader compilation). Waits for submitted frames first. Nothing happens in a context
+ * without a window or while the window is hidden. */
+void zr_context_present_overlay(ZrContext *c);
 /* Shows the picture on screen again with the overlay set last, while the game submits no frame
  * (a paused game whose overlay still changes). Waits for the submitted frames first. Nothing
  * happens before the first picture or in a context without a window. */
@@ -346,6 +350,11 @@ void zr_context_set_present_min_interval(ZrContext *c, uint64_t interval_ns);
  * but none is presented: a system that shows nothing of a window hands no picture back, and
  * presenting to it only piles pictures up. On by default. Any thread. */
 void zr_context_set_window_shown(ZrContext *c, bool shown);
+/* Whether the window has input focus. While unfocused at normal speed, if the OS or driver
+ * throttles presentation (e.g. background frame-rate cap or composed flip), intermediate
+ * presents are skipped adaptively so the game and FMV clock stay at full speed. On by default.
+ * Any thread. */
+void zr_context_set_window_focused(ZrContext *c, bool focused);
 /* Skips GPU drawing and presenting for frames before the given frame count while still applying
  * texture uploads and releases, so hidden capture runs can reach a later frame quickly. Any thread. */
 void zr_context_set_skip_draw_until(ZrContext *c, uint64_t frame);
@@ -577,6 +586,16 @@ enum {
     ZR_DOF_COUNT = 3
 };
 
+/* Optional scaling filter for movie draws (video.fmv_filter). Original keeps each game's own
+ * sampling (bilinear in Episode I, nearest in Episodes II and III). */
+enum {
+    ZR_FMV_FILTER_ORIGINAL = 0,
+    ZR_FMV_FILTER_BILINEAR = 1,
+    ZR_FMV_FILTER_BICUBIC = 2,
+    ZR_FMV_FILTER_LANCZOS = 3,
+    ZR_FMV_FILTER_COUNT = 4
+};
+
 typedef struct ZrPictureOptions {
     int dither;
     int occlusion;
@@ -595,6 +614,7 @@ typedef struct ZrPictureOptions {
     int materials;
     int dof;
     int lens_flare;
+    int fmv_filter; /* ZR_FMV_FILTER_ */
 } ZrPictureOptions;
 
 /* The kinds of anti-aliasing (video.antialiasing).
@@ -629,6 +649,28 @@ typedef struct ZrAntialiasingLevel {
 void zr_antialiasing_level(int level, ZrAntialiasingLevel *out);
 void zr_context_set_picture_options(ZrContext *c, const ZrPictureOptions *options);
 void zr_context_picture_options(ZrContext *c, ZrPictureOptions *out);
+/* Builds the device's draw programs and active picture/effect/post-processing programs that the
+ * frames can need with the lighting, the shadows and the picture's options set so far
+ * (zr_gpu_warm_draw_programs plus the active occlusion, glow, anti-aliasing, tone mapping,
+ * cinematic, bounce, contact-shadow and reflection passes), on a device where warm-up is enabled
+ * (zr_gpu_warm_up_pays), so that the frames of the game do not wait for them.
+ * reflections and glow say that the game's frames ask for the reflections (zr_frame_reflections)
+ * and give glowing parts (zr_frame_glow), as the game's picture additions tell. With the
+ * reflections' option on, the programs of the scene's passes are built for both sets of extra
+ * outputs of such a game, without the reflections' (a frame none of whose surfaces reflects) and
+ * with them; the glow's option counts for the output it reads only in a game that gives glowing
+ * parts. Waits for the submitted frames. From the game thread, at a moment it waits anyway (the
+ * session calls it at start-up, after the display settings and before its first turn). The
+ * programs are built in the float mode of game code (zrt_float_mode_enter), whatever the caller's:
+ * the frames of a game build theirs in it, and a program built under another rounding draws single
+ * pixels a level apart. between and user as for zr_gpu_warm_draw_programs; between is called in
+ * the caller's float environment. Returns the number of draw programs built. A program left out,
+ * or needed after a later change of a setting, is built by its first draw. */
+int zr_context_warm_draw_programs(ZrContext *c, bool reflections, bool glow, bool (*between)(void *user), void *user);
+/* Progress callback for zr_context_warm_programs: called before the first build (done = 0) and as
+ * programs finish (0 <= done <= total). Returning false stops the warm-up early. */
+typedef bool (*ZrWarmProgressFn)(int done, int total, void *user);
+int zr_context_warm_programs(ZrContext *c, bool reflections, bool glow, ZrWarmProgressFn progress, void *user);
 /* The glow of a frame: the game drew the parts that glow into the capture slot's page, and the glow
  * of them is drawn here, over the picture: with options.glow, the light they throw on the surfaces
  * around them and their bloom, made by the render services. True when the services draw it, and the
@@ -715,9 +757,14 @@ ZrImage *zr_image_create_levels(ZrContext *c, int width, int height, int levels)
  * replaces its texture with one of that many levels. The image's level 0 must stay what it was. */
 void zr_image_update_levels(ZrImage *image, int levels, const void *rgba_pixels);
 void zr_image_destroy(ZrImage *image);
+/* Marks an image as carrying decoded movie frames so video.fmv_filter applies when it is drawn. */
+void zr_image_set_movie(ZrImage *image, bool movie);
 /* The image's own size, the one it was made with: a replacement stored larger (zr_image_update_twin)
  * does not change it, and every texture coordinate is computed for it. */
 void zr_image_size(const ZrImage *image, int *width, int *height);
+/* The integer scale factor of the image's active replacement (zr_image_update_twin), or 1 when
+ * using the image's original pixels or a 1x replacement (and 1 for a null image). */
+int zr_image_scale(const ZrImage *image);
 
 /* ---- Image replacement (docs/base/texture-replacement.md) ----
  *
@@ -770,20 +817,20 @@ int zr_image_write_png_as_is(const char *path, int width, int height, const void
 int zr_image_read_png(const void *png, size_t size, int *width, int *height, int *channels, bool *sixteen,
                       uint8_t **rgba);
 void zr_image_free_png(uint8_t *rgba);
-/* Whether a PNG held in memory may replace a picture of width by height pixels, by the rule
- * zr_image_update_twin applies: 8-bit RGBA, the picture's size times one whole factor on both
- * sides, no side above 8192. Z_OK with the factor in *scale (when not null), or Z_ERROR_FORMAT with
- * the reason in why. */
-int zr_image_check_replacement(const void *png, size_t size, int width, int height, int *scale, char *why,
+/* Whether a PNG or DDS held in memory may replace a picture of width by height pixels, by the rule
+ * zr_image_update_twin applies: 8-bit RGBA PNG or supported color DDS (BC1/BC2/BC3/BC7/RGBA8/BGRA8/
+ * RGBX8/BGRX8/RGB8/BGR8), the picture's size times one whole factor on both sides, no side above
+ * 8192. Z_OK with the factor in *scale (when not null), or Z_ERROR_FORMAT with the reason in why. */
+int zr_image_check_replacement(const void *data, size_t size, int width, int height, int *scale, char *why,
                                size_t why_size);
-/* Checks whether png (size bytes) is accepted as a companion PBR data map (_n, _r, _m, _orm, _h)
- * for a picture of width x height: 8-bit 1- to 4-channel PNG, whole integer scale on both sides,
- * at most 8192 a side. */
-int zr_image_check_companion(const void *png, size_t size, int width, int height, int *scale, char *why,
+/* Checks whether data (size bytes) is accepted as a companion PBR data map (_n, _r, _m, _orm, _h)
+ * for a picture of width x height: 8-bit 1- to 4-channel PNG or supported 2D UNORM DDS (including
+ * BC1/BC2/BC3/BC4/BC5/BC7), whole integer scale on both sides, at most 8192 a side. */
+int zr_image_check_companion(const void *data, size_t size, int width, int height, int *scale, char *why,
                              size_t why_size);
 /* The file system the context's images look their replacements up in (null for none). It is asked
  * once, here, whether a mount above the game's packs (ZFS_OVERRIDE_PRIORITY and up) holds a .png
- * file: without one no picture is looked up and an update of a twin's image costs what
+ * or .dds file: without one no picture is looked up and an update of a twin's image costs what
  * zr_image_update costs. The file system must outlive the context. Mount the mods before. */
 void zr_context_set_image_files(ZrContext *c, ZfsSystem *files);
 /* A folder that receives every picture given to zr_image_update_twin from now on, in the layout of
@@ -804,6 +851,14 @@ bool zr_context_images_named(ZrContext *c);
  * file and why, and the image keeps its pixels. twin says where the picture comes from (null as a
  * null path). A later zr_image_update of the image stores the given pixels at the own size again. */
 void zr_image_update_twin(ZrImage *image, const void *rgba, const ZrTwinImage *twin);
+/* zr_image_update_twin for a grid atlas (columns x rows cells of cell_width x cell_height) whose
+ * GPU image adds a clamped edge border of `border` texels on each side of every cell (so the GPU
+ * image's own size is columns * (cell_width + 2 * border) by rows * (cell_height + 2 * border)).
+ * Replacements and dumps use the unpadded grid size (columns * cell_width by rows * cell_height);
+ * both the original unpadded_rgba and any scaled replacement are padded cell-by-cell with their
+ * clamped edges before upload so linear filtering never bleeds across neighbouring cells. */
+void zr_image_update_twin_padded(ZrImage *image, const void *unpadded_rgba, int columns, int rows, int cell_width,
+                                 int cell_height, int border, const ZrTwinImage *twin);
 
 ZOHAR_EXTERN_C_END
 

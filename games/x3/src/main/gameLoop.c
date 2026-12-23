@@ -24,6 +24,7 @@
 #include "main/seft.h"
 #include "x3_overlay.h"
 #include "x3_memory.h"
+#include "x3_cheats.h"
 #include "main/poolBlock.h"
 #include "zohar/zlog.h"
 #include "main/xgl_render.h"
@@ -38,6 +39,7 @@
 #include "main/playerController.h"
 #include "x3_step_audit.h"
 #include "x3_frame.h"
+#include "x3_minimap.h"
 /* slotSetupMode0 arguments used under LOOP_FLAG_SLOT_SETUP. */
 #define GAME_LOOP_SLOT_INDEX 0xA0
 #define GAME_LOOP_SLOT_SETUP_VALUE 0x22
@@ -155,6 +157,7 @@ static void gameFieldDrawRun(void) {
     x3_mapUnitPartsStepShow(x3_StepShown);
     x3_elevatorStepShow(x3_StepShown);
     x3_XenoActorDisp();
+    x3_minimap_queue();
     x3_xglSleepFrame();
     x3_StepDrawRun = 0;
 }
@@ -358,6 +361,7 @@ void x3_gameLoopSceneDisplay(void) {
     x3_pxyProfileBegin(x3_gProfileActorDispLabel);
     x3_XenoActorDisp();
     loopBlock->actorDispMs = x3_pxyProfileEndMs(x3_gProfileActorDispLabel);
+    x3_minimap_queue();
 }
 
 /* Profile overlay: when LOOP_SUBFLAG_SHOW_PROFILE is set, prints the phase timings of GameLoopBlock, one line each. */
@@ -574,7 +578,8 @@ s32 x3_soundWaitAndInitSlots(void) {
     soundSlotIndex = 0;
     x3_soundSlotsReset();
     do {
-        while ((statusOrSource = x3_soundSlotStatus(soundSlotIndex)) != 0) {
+        /* PORT: treat an unopened slot (-1) or stream error (6) as idle so the loop cannot deadlock. */
+        while ((statusOrSource = x3_soundSlotStatus(soundSlotIndex)) > 0 && statusOrSource != 6) {
             x3_xglSleep();
         }
         soundSlotIndex += 1;
@@ -649,6 +654,9 @@ s32 x3_playerEnemyContact(void) {
     RgDispModel *playerUnit;
     RgDispModel *contactUnit;
 
+    if (x3_cheat_no_encounters()) {
+        return 0;
+    }
     playerUnit = x3_RgDispModelFindByKey(0);
     if (playerUnit == 0) {
         return 0;

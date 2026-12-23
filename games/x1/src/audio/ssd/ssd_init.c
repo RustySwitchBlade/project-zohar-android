@@ -55,7 +55,7 @@ void *x1_ssd_SsdInit(void *memory, unsigned int size, int mode) {
     SsdReverbState *reverb;
     unsigned int reverb_size;
     printf("Ssd init  Suzuki sound driver  version 2.5\n");
-    if (x1_SsdWork.flags < 0) {
+    if ((x1_SsdWork.flags & SSD_FLAG_INITIALIZED) != 0) {
         x1_SsdErrorProc(SSD_ERROR_ALREADY_INITIALIZED, 0);
         return 0;
     }
@@ -190,8 +190,8 @@ void x1_ssd_SsdResume(void) {
     x1_SsdResumeDeviceAll();
     x1_SsdResumePcmStream();
     x1_SsdResumeVagStream();
-    x1_sound_hw_master_volume(0, SSD_MASTER_VOLUME_DEFAULT, SSD_MASTER_VOLUME_DEFAULT);
-    x1_sound_hw_master_volume(1, SSD_MASTER_VOLUME_DEFAULT, SSD_MASTER_VOLUME_DEFAULT);
+    x1_sound_hw_master_volume(0, x1_SsdWork.master_volume.left & 0x7fff, x1_SsdWork.master_volume.right & 0x7fff);
+    x1_sound_hw_master_volume(1, x1_SsdWork.master_volume.left & 0x7fff, x1_SsdWork.master_volume.right & 0x7fff);
     x1_SsdWork.flags &= ~SSD_FLAG_SUSPENDED;
     x1_sound_hw_unlock();
     printf("Ssd resume\n");
@@ -268,13 +268,22 @@ SsdProc *x1_SsdLinkProc(SsdProc *process, SsdProcCallback callback, void *argume
 /* Removes process from the process list. */
 void x1_SsdUnlinkProc(SsdProc *process) {
     SsdProc *previous = x1_SsdWork.processes;
+    if (process == 0 || previous == 0) {
+        if (process != 0) {
+            process->next = 0;
+            process->kind = 0;
+        }
+        return;
+    }
     if (previous == process) {
         x1_SsdWork.processes = process->next;
     } else {
-        while (previous->next != process)
+        while (previous->next != 0 && previous->next != process)
             previous = previous->next;
-        previous->next = process->next;
+        if (previous->next == process)
+            previous->next = process->next;
     }
+    process->next = 0;
     process->kind = 0;
 }
 

@@ -20,6 +20,9 @@
  * session or no room. Fill it with zr_image_update: RGBA, 4 bytes per pixel, alpha on the
  * original scale. */
 ZrImage *x3_picture_image(const void *owner_key, int width, int height);
+/* Monotonic generation of the current image for owner_key, incremented each time an image is
+ * created. Returns 0 when owner_key has no live image. */
+uint64_t x3_picture_image_generation(const void *owner_key);
 /* Destroys the image of a destination. */
 void x3_picture_release(const void *owner_key);
 

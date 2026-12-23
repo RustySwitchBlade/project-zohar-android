@@ -607,5 +607,63 @@ int main() {
 
     test_effect_twin();
 
+    /* ---- Cropped field monitor sheets (like fm8009.xtx, fm8020.xtx, fm8022.xtx) ---- */
+    {
+        /* A cropped sheet with only the top 256 x 66 CT32 upload (512 x 132 T8 texels) and
+         * a 32 x 112 CT32 upload at block 512 carrying an empty palette at 0x380 and a
+         * non-zero palette at 0x384 (matching fm8020.xtx / fm8022.xtx). */
+        x1::TextureMemory mem;
+        /* Write index 7 at T8 (10, 12) (inside the 256 x 66 CT32 upload). */
+        x1::TexelPlace p = x1::place_t8(8, 10, 12);
+        mem.words()[p.word] |= 7u << p.shift;
+        /* Put a color at palette index 7 of palette block 0x384 (index 0 stays transparent black). */
+        uint32_t pal[256] = {};
+        pal[x1::csm1_position(7)] = 0x80332211u;
+        ZTEST_CHECK(mem.write_rect_ct32(0x384 * 64, 1, 16, 16, pal));
+
+        TestRect top{256, 66, 4, 0, std::vector<uint32_t>(256 * 66)};
+        TestRect strip{32, 112, 4, 512 * 64, std::vector<uint32_t>(32 * 112)};
+        ZTEST_CHECK(mem.read_ct32(0, 4, 0, 0, 256, 66, top.pixels.data()));
+        ZTEST_CHECK(mem.read_ct32(512, 4, 0, 0, 32, 112, strip.pixels.data()));
+        std::vector<uint8_t> cropped = build_xtx({top, strip});
+
+        x1::TextureSetSource source;
+        ZTEST_CHECK(source.load_xtx(cropped.data(), cropped.size(), error));
+        std::vector<x1::TextureWindow> mon_windows;
+        ZTEST_CHECK(x1::monitor_sheet_windows(source, "data\\texture\\fm8020.xtx", mon_windows));
+        ZTEST_CHECK_EQ(mon_windows.size(), 1);
+        if (mon_windows.size() == 1) {
+            const x1::TextureWindow &w = mon_windows[0];
+            ZTEST_CHECK_EQ(w.base_block, 0);
+            ZTEST_CHECK_EQ(w.buffer_width, 8);
+            ZTEST_CHECK_EQ(w.pixel_format, x1::kPixelFormatT8);
+            ZTEST_CHECK_EQ(w.palette_block, 0x384);
+            ZTEST_CHECK_EQ(w.width, 512);
+            ZTEST_CHECK_EQ(w.height, 448);
+            ZTEST_CHECK(!source.covers(w));
+            ZTEST_CHECK(source.covers_partial(w));
+            std::vector<uint8_t> mon_twin;
+            ZTEST_CHECK(x1::build_texture_twin(source, mon_windows.data(), nullptr, mon_windows.size(), mon_twin, error));
+            x1::TextureTwinView mon_view;
+            ZTEST_CHECK(x1::parse_texture_twin(mon_twin.data(), mon_twin.size(), mon_view, error));
+            ZTEST_CHECK_EQ(mon_view.images.size(), 1);
+            if (mon_view.images.size() == 1) {
+                const uint8_t *written_px = mon_view.images[0].rgba + (12 * 512 + 10) * 4;
+                const uint8_t *unwritten_px = mon_view.images[0].rgba + (400 * 512 + 400) * 4;
+                ZTEST_CHECK(written_px[0] == 0x11 && written_px[1] == 0x22 && written_px[2] == 0x33 &&
+                            written_px[3] == 0x80);
+                ZTEST_CHECK(unwritten_px[0] == 0 && unwritten_px[1] == 0 && unwritten_px[2] == 0 &&
+                            unwritten_px[3] == 0);
+            }
+        }
+
+        /* A palette-only file with no sheet texels written must not match monitor_sheet_windows. */
+        TestRect pal_only{16, 16, 1, 0x380 * 64, std::vector<uint32_t>(pal, pal + 256)};
+        std::vector<uint8_t> no_pixels = build_xtx({pal_only});
+        ZTEST_CHECK(source.load_xtx(no_pixels.data(), no_pixels.size(), error));
+        ZTEST_CHECK(!x1::monitor_sheet_windows(source, "data\\texture\\fm8099.xtx", mon_windows));
+        ZTEST_CHECK(mon_windows.empty());
+    }
+
     ZTEST_END();
 }

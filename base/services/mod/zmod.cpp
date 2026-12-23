@@ -16,14 +16,17 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 struct ZmodList {
     std::vector<ZmodInfo> mods;
+    mutable std::vector<bool> verified; /* mods already hash-verified by zmod_mount() */
 };
 
 namespace {
@@ -125,13 +128,23 @@ void place_keys(std::vector<ModFile> &files) {
     }
 }
 
-int list_files(const ZmodInfo &mod, std::vector<ModFile> &files) {
+struct PackCloser {
+    void operator()(ZpkPack *p) const { zpk_close(p); }
+};
+using PackHandle = std::unique_ptr<ZpkPack, PackCloser>;
+
+int list_files(const ZmodInfo &mod, std::vector<ModFile> &files, const ZpkPack *open_pack = nullptr) {
     files.clear();
     if (mod.pack) {
-        int error = 0;
-        ZpkPack *pack = zpk_open(mod.path, &error);
-        if (!pack)
-            return error ? error : Z_ERROR_IO;
+        PackHandle owned;
+        const ZpkPack *pack = open_pack;
+        if (!pack) {
+            int error = 0;
+            owned.reset(zpk_open(mod.path, &error));
+            if (!owned)
+                return error ? error : Z_ERROR_IO;
+            pack = owned.get();
+        }
         for (uint64_t i = 0, n = zpk_entry_count(pack); i < n; i++) {
             ZpkEntryInfo entry;
             if (zpk_entry_info(pack, i, &entry) != Z_OK || std::strcmp(entry.key, kManifestName) == 0)
@@ -144,7 +157,6 @@ int list_files(const ZmodInfo &mod, std::vector<ModFile> &files) {
             f.hashed = true;
             files.push_back(std::move(f));
         }
-        zpk_close(pack);
         place_keys(files);
     } else {
         std::error_code ec;
@@ -172,12 +184,18 @@ int list_files(const ZmodInfo &mod, std::vector<ModFile> &files) {
 }
 
 /* The bytes of a file of a mod, by where it is read from (ModFile.source). */
-bool read_mod_file(const ZmodInfo &mod, const std::string &source, std::vector<uint8_t> &data) {
+bool read_mod_file(const ZmodInfo &mod, const std::string &source, std::vector<uint8_t> &data,
+                   const ZpkPack *open_pack = nullptr) {
     if (mod.pack) {
-        int error = 0;
-        ZpkPack *pack = zpk_open(mod.path, &error);
-        if (!pack)
-            return false;
+        PackHandle owned;
+        const ZpkPack *pack = open_pack;
+        if (!pack) {
+            int error = 0;
+            owned.reset(zpk_open(mod.path, &error));
+            if (!owned)
+                return false;
+            pack = owned.get();
+        }
         int64_t index = zpk_find(pack, source.c_str(), 0);
         ZpkEntryInfo entry;
         bool ok = index >= 0 && zpk_entry_info(pack, static_cast<uint64_t>(index), &entry) == Z_OK;
@@ -185,7 +203,6 @@ bool read_mod_file(const ZmodInfo &mod, const std::string &source, std::vector<u
             data.resize(static_cast<size_t>(entry.size));
             ok = zpk_read(pack, static_cast<uint64_t>(index), 0, data.data(), data.size()) == Z_OK;
         }
-        zpk_close(pack);
         return ok;
     }
     return read_file(fs::path(mod.path) / source, data);
@@ -213,18 +230,39 @@ bool forms_folder(const std::string &folder) {
     return folder.size() > mark && folder.compare(folder.size() - mark, mark, ZMOD_FORMS_SUFFIX) == 0;
 }
 
-/* A picture of the twin of a game path: "<path>.edit\\NN.png", NN the image's index in decimal. */
-bool is_image(const std::string &path) {
+/* Canonical stem of a twin picture or companion PBR map ("<path>.edit\\NN.png",
+ * "<path>.edit\\NN.dds", "<path>.edit\\NN_(n|r|m|orm|h).(png|dds)"), without its .png/.dds
+ * extension, or empty when path is not a twin image. */
+std::string image_stem(const std::string &path) {
     const size_t slash = path.rfind('\\');
     if (slash == std::string::npos || slash == 0 || path.size() - slash < 6 || !forms_folder(path.substr(0, slash)))
-        return false;
+        return std::string();
     const std::string name = lower_text(path.substr(slash + 1));
-    if (name.compare(name.size() - 4, 4, ".png") != 0)
-        return false;
-    for (size_t i = 0; i + 4 < name.size(); i++)
-        if (name[i] < '0' || name[i] > '9')
-            return false;
-    return true;
+    if (name.size() <= 4)
+        return std::string();
+    const std::string ext = name.substr(name.size() - 4);
+    if (ext != ".png" && ext != ".dds")
+        return std::string();
+    std::string stem = name.substr(0, name.size() - 4);
+    static const char *const kCompanions[] = {"_orm", "_n", "_r", "_m", "_h"};
+    for (const char *sfx : kCompanions) {
+        const size_t n = std::strlen(sfx);
+        if (stem.size() > n && stem.compare(stem.size() - n, n, sfx) == 0) {
+            stem.resize(stem.size() - n);
+            break;
+        }
+    }
+    if (stem.empty())
+        return std::string();
+    for (char c : stem)
+        if (c < '0' || c > '9')
+            return std::string();
+    return lower_text(path.substr(0, path.size() - 4));
+}
+
+/* A picture of the twin of a game path (or its companion PBR map): "<path>.edit\\NN.(png|dds)". */
+bool is_image(const std::string &path) {
+    return !image_stem(path).empty();
 }
 
 std::string datum_text(const toml_datum_t &table, const char *key, bool &wrong_type) {
@@ -291,12 +329,23 @@ int place_of_key(const std::string &key, int kind, std::string &path) {
     path.clear();
     if (key.empty())
         return ZMOD_KIND_NONE;
+    /* On disk, '\' becomes '/' and '|' becomes '~' so container-section keys (such as Episode III's
+     * "<path>|txy#0") remain valid file names on Windows as well as POSIX. */
+    auto to_disk = [](std::string text) {
+        for (char &c : text) {
+            if (c == '\\')
+                c = '/';
+            else if (c == '|')
+                c = '~';
+        }
+        return text;
+    };
     auto slashed = [](std::string text) {
         std::replace(text.begin(), text.end(), '\\', '/');
         return text;
     };
     if (key.rfind("twin:", 0) == 0) {
-        path = std::string(kKindFolders[ZMOD_KIND_FILES]) + "/" + kTwinFolder + "/" + slashed(key.substr(5));
+        path = std::string(kKindFolders[ZMOD_KIND_FILES]) + "/" + kTwinFolder + "/" + to_disk(key.substr(5));
         return ZMOD_KIND_FILES;
     }
     const std::string text_prefix = ZMOD_TEXT_PREFIX;
@@ -324,12 +373,12 @@ int place_of_key(const std::string &key, int kind, std::string &path) {
             for (size_t i = 0; fits && i < parts.size(); i++)
                 fits = (parts[i].find('.') != std::string::npos) == (i + 1 == parts.size());
             if (fits) {
-                path = std::string(kKindFolders[form]) + "/" + slashed(owner) + "/" + slashed(name);
+                path = std::string(kKindFolders[form]) + "/" + to_disk(owner) + "/" + to_disk(name);
                 return form;
             }
         }
     }
-    path = std::string(kKindFolders[ZMOD_KIND_FILES]) + "/" + slashed(key);
+    path = std::string(kKindFolders[ZMOD_KIND_FILES]) + "/" + to_disk(key);
     return ZMOD_KIND_FILES;
 }
 
@@ -347,7 +396,7 @@ int zmod_form_kind(const char *name) {
     const std::string last = lower_text(slash == std::string::npos ? text : text.substr(slash + 1));
     if (last == "index.txt")
         return ZMOD_KIND_NONE;
-    if (ends_with_lower(last, ".png"))
+    if (ends_with_lower(last, ".png") || ends_with_lower(last, ".dds"))
         return ZMOD_KIND_TEXTURES;
     if (ends_with_lower(last, ".gltf") || ends_with_lower(last, ".bin") || ends_with_lower(last, ".glb"))
         return ZMOD_KIND_MODELS;
@@ -368,12 +417,16 @@ int zmod_key_of_path(const char *path, char *key, size_t size) {
     for (int k = ZMOD_KIND_NONE + 1; k < ZMOD_KIND_COUNT; k++)
         if (parts[0] == kKindFolders[k])
             kind = k;
+    auto from_disk = [](std::string text) {
+        std::replace(text.begin(), text.end(), '~', '|');
+        return text;
+    };
     std::string found;
     if (kind == ZMOD_KIND_FILES) {
         if (parts[1] == kTwinFolder && parts.size() > 2)
-            found = "twin:" + joined(parts, 2, parts.size(), '\\');
+            found = "twin:" + from_disk(joined(parts, 2, parts.size(), '\\'));
         else
-            found = joined(parts, 1, parts.size(), '\\');
+            found = from_disk(joined(parts, 1, parts.size(), '\\'));
     } else if (kind == ZMOD_KIND_TEXT) {
         found = ZMOD_TEXT_PREFIX + joined(parts, 1, parts.size(), '\\');
     } else if (kind == ZMOD_KIND_TABLES) {
@@ -385,7 +438,8 @@ int zmod_key_of_path(const char *path, char *key, size_t size) {
             end++;
         if (end + 1 >= parts.size())
             return ZMOD_KIND_NONE;
-        found = joined(parts, 1, end + 1, '\\') + ZMOD_FORMS_SUFFIX "\\" + joined(parts, end + 1, parts.size(), '\\');
+        found = from_disk(joined(parts, 1, end + 1, '\\')) + ZMOD_FORMS_SUFFIX "\\" +
+                from_disk(joined(parts, end + 1, parts.size(), '\\'));
     } else {
         return ZMOD_KIND_NONE;
     }
@@ -414,6 +468,8 @@ int zmod_parse_manifest(const char *text, size_t size, ZmodManifest *out, char *
     if (!text || !out)
         return Z_ERROR_INVALID_ARGUMENT;
     *out = ZmodManifest();
+    out->font_margin = -1;
+    out->caption_background = -1;
     const std::string source(text, size);
     toml_result_t result = toml_parse(source.c_str(), static_cast<int>(source.size()));
     if (!result.ok) {
@@ -449,6 +505,41 @@ int zmod_parse_manifest(const char *text, size_t size, ZmodManifest *out, char *
             break;
         copy_text(f.to, f.room, value);
     }
+    if (problem.empty()) {
+        toml_datum_t font_shadow = toml_seek(result.toptab, "font_shadow");
+        if (font_shadow.type != TOML_UNKNOWN) {
+            if (font_shadow.type != TOML_BOOLEAN)
+                problem = "font_shadow in mod.toml is not a boolean";
+            else
+                out->font_shadow = font_shadow.u.boolean ? 1 : -1;
+        }
+    }
+    if (problem.empty()) {
+        toml_datum_t font_margin = toml_seek(result.toptab, "font_margin");
+        if (font_margin.type != TOML_UNKNOWN) {
+            if (font_margin.type != TOML_INT64)
+                problem = "font_margin in mod.toml is not an integer";
+            else if (font_margin.u.int64 < 0 || font_margin.u.int64 > 4)
+                problem = "font_margin in mod.toml must be between 0 and 4";
+            else
+                out->font_margin = static_cast<int>(font_margin.u.int64);
+        }
+    }
+    if (problem.empty()) {
+        toml_datum_t caption_bg = toml_seek(result.toptab, "caption_background");
+        if (caption_bg.type != TOML_UNKNOWN) {
+            if (caption_bg.type == TOML_BOOLEAN)
+                out->caption_background = caption_bg.u.boolean ? 85 : 0;
+            else if (caption_bg.type == TOML_INT64) {
+                if (caption_bg.u.int64 < 0 || caption_bg.u.int64 > 100)
+                    problem = "caption_background in mod.toml must be a boolean or an integer between 0 and 100";
+                else
+                    out->caption_background = static_cast<int>(caption_bg.u.int64);
+            } else {
+                problem = "caption_background in mod.toml must be a boolean or an integer between 0 and 100";
+            }
+        }
+    }
     toml_free(result);
     for (const char *c = out->id; problem.empty() && *c; c++)
         if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_' || *c == '.'))
@@ -464,6 +555,8 @@ int zmod_read(const char *path, const char *game_id, ZmodInfo *info) {
     if (!path || !info)
         return Z_ERROR_INVALID_ARGUMENT;
     *info = ZmodInfo();
+    info->manifest.font_margin = -1;
+    info->manifest.caption_background = -1;
     copy_text(info->path, sizeof(info->path), path);
     std::error_code ec;
     const fs::path where(path);
@@ -587,10 +680,21 @@ int zmod_pack_folder(const char *folder, const char *out, void (*entry)(void *us
 
 namespace {
 
-/* Mounts one mod: a folder by the keys of its files, a pack as it is. */
-int mount_mod(ZfsSystem *files, const ZmodInfo &mod, int priority, ZfsOverrideInfo *info) {
-    if (mod.pack)
+/* Mounts one mod: a folder by the keys of its files, a pack as it is. When verify_pack is false
+ * (the pack was already verified by zmod_mount), skips redundant full-archive hashing. */
+int mount_mod(ZfsSystem *files, const ZmodInfo &mod, int priority, ZfsOverrideInfo *info, bool verify_pack = true) {
+    if (mod.pack) {
+        if (!verify_pack) {
+            ZpkPack *mounted_pack = nullptr;
+            int result = zfs_mount_pack(files, mod.path, priority, &mounted_pack);
+            if (result == Z_OK && info) {
+                info->folder = false;
+                info->entry_count = zpk_entry_count(mounted_pack);
+            }
+            return result;
+        }
         return zfs_mount_override(files, mod.path, priority, info);
+    }
     std::error_code ec;
     if (!fs::is_directory(mod.path, ec))
         return Z_ERROR_NOT_FOUND;
@@ -634,6 +738,42 @@ const ZmodInfo *zmod_list_at(const ZmodList *list, int index) {
     if (!list || index < 0 || index >= static_cast<int>(list->mods.size()))
         return nullptr;
     return &list->mods[static_cast<size_t>(index)];
+}
+
+bool zmod_list_font_shadow(const ZmodList *list) {
+    bool enabled = true;
+    if (!list)
+        return enabled;
+    for (const ZmodInfo &m : list->mods) {
+        if (!m.valid || m.manifest.font_shadow == 0)
+            continue;
+        enabled = m.manifest.font_shadow > 0;
+    }
+    return enabled;
+}
+
+int zmod_list_font_margin(const ZmodList *list) {
+    int margin = 0;
+    if (!list)
+        return margin;
+    for (const ZmodInfo &m : list->mods) {
+        if (!m.valid || m.manifest.font_margin < 0)
+            continue;
+        margin = m.manifest.font_margin;
+    }
+    return margin;
+}
+
+int zmod_list_caption_background(const ZmodList *list) {
+    int opacity = 0;
+    if (!list)
+        return opacity;
+    for (const ZmodInfo &m : list->mods) {
+        if (!m.valid || m.manifest.caption_background < 0)
+            continue;
+        opacity = m.manifest.caption_background;
+    }
+    return opacity;
 }
 
 int zmod_list_add(ZmodList *list, const char *path, const char *game_id) {
@@ -705,6 +845,8 @@ int zmod_activate(const ZmodList *found, const char *active, ZmodList *out,
 int zmod_mount(ZfsSystem *files, const ZmodList *list, int log_channel) {
     if (!files || !list)
         return 0;
+    if (list->verified.size() < list->mods.size())
+        list->verified.resize(list->mods.size(), false);
     int mounted = 0;
     for (size_t i = 0; i < list->mods.size(); i++) {
         const ZmodInfo &mod = list->mods[i];
@@ -714,8 +856,9 @@ int zmod_mount(ZfsSystem *files, const ZmodList *list, int log_channel) {
             continue;
         }
         ZfsOverrideInfo info = {};
-        int result = mount_mod(files, mod, ZFS_OVERRIDE_PRIORITY + static_cast<int>(i), &info);
+        int result = mount_mod(files, mod, ZFS_OVERRIDE_PRIORITY + static_cast<int>(i), &info, true);
         if (result == Z_OK) {
+            list->verified[i] = true;
             zlog_write(log_channel, ZLOG_INFO, "mod %s %s mounted from %s: %s with %llu files", mod.manifest.id,
                        mod.manifest.version, mod.path, info.folder ? "a folder" : "a pack",
                        static_cast<unsigned long long>(info.entry_count));
@@ -835,20 +978,49 @@ int zmod_conflicts(const ZmodList *list, const ZGameModding *modding, ZfsSystem 
                    void (*conflict)(void *user, const ZmodConflict *c), void *user) {
     if (!list)
         return 0;
-    /* Every key, with the mods that hold it, lowest first, and its place in the layout. */
+    /* Every key, with the mods that hold it, lowest first, and its place in the layout.
+     * Twin images are grouped by canonical stem (without .png/.dds) so a .png and a .dds for the
+     * same picture in two mods report a conflict. */
+    struct ImageHolder {
+        int mod;
+        std::string key;
+        std::string place;
+    };
     std::map<std::string, std::vector<int>> holders;
     std::map<std::string, std::string> places;
+    std::map<std::string, std::vector<ImageHolder>> image_holders;
     std::map<std::string, std::map<int, std::string>> sources; /* of the text tables, by mod */
+    std::vector<PackHandle> open_packs(list->mods.size());
     for (size_t i = 0; i < list->mods.size(); i++) {
         if (!list->mods[i].valid)
             continue;
+        if (list->mods[i].pack) {
+            int error = 0;
+            open_packs[i].reset(zpk_open(list->mods[i].path, &error));
+            if (!open_packs[i])
+                continue;
+        }
         std::vector<ModFile> files;
-        if (list_files(list->mods[i], files) != Z_OK)
+        if (list_files(list->mods[i], files, open_packs[i].get()) != Z_OK)
             continue;
         for (const ModFile &f : files) {
             const std::string name = lower_text(f.path.substr(f.path.find_last_of('\\') + 1));
             if (f.path.empty() || (name == "index.txt" && f.path.find(ZMOD_FORMS_SUFFIX "\\") != std::string::npos))
                 continue;
+            const std::string stem = image_stem(f.path);
+            if (!stem.empty()) {
+                auto &list_h = image_holders[stem];
+                if (!list_h.empty() && list_h.back().mod == static_cast<int>(i)) {
+                    /* Within the same mod, .dds takes precedence over .png. */
+                    if (ends_with_lower(f.path, ".dds")) {
+                        list_h.back().key = f.path;
+                        list_h.back().place = f.place;
+                    }
+                } else {
+                    list_h.push_back({static_cast<int>(i), f.path, f.place});
+                }
+                continue;
+            }
             std::vector<int> &mods = holders[f.path];
             if (mods.empty() || mods.back() != static_cast<int>(i))
                 mods.push_back(static_cast<int>(i));
@@ -868,6 +1040,17 @@ int zmod_conflicts(const ZmodList *list, const ZGameModding *modding, ZfsSystem 
             conflict(user, &c);
         count++;
     };
+    for (const auto &entry : image_holders) {
+        const auto &mods = entry.second;
+        for (size_t k = 0; k + 1 < mods.size(); k++) {
+            const ImageHolder &win = mods.back();
+            ZmodConflict c = {ZMOD_CONFLICT_IMAGE, win.place.c_str(), win.key.c_str(), nullptr, nullptr, win.mod,
+                              mods[k].mod};
+            if (conflict)
+                conflict(user, &c);
+            count++;
+        }
+    }
     for (const auto &entry : holders) {
         const std::string &path = entry.first;
         const std::vector<int> &mods = entry.second;
@@ -886,7 +1069,8 @@ int zmod_conflicts(const ZmodList *list, const ZGameModding *modding, ZfsSystem 
                 std::vector<uint8_t> data;
                 std::vector<TableCell> cells;
                 std::string error;
-                if (!read_mod_file(list->mods[static_cast<size_t>(m)], sources[path][m], data) ||
+                if (!read_mod_file(list->mods[static_cast<size_t>(m)], sources[path][m], data,
+                                   open_packs[static_cast<size_t>(m)].get()) ||
                     !changed_cells(game, name, data, cells, error))
                     continue;
                 for (const TableCell &cell : cells)
@@ -912,7 +1096,8 @@ int zmod_conflicts(const ZmodList *list, const ZGameModding *modding, ZfsSystem 
             std::map<std::string, std::vector<int>> changers;
             for (int m : mods) {
                 std::vector<uint8_t> data;
-                if (!read_mod_file(list->mods[static_cast<size_t>(m)], sources[path][m], data))
+                if (!read_mod_file(list->mods[static_cast<size_t>(m)], sources[path][m], data,
+                                   open_packs[static_cast<size_t>(m)].get()))
                     continue;
                 struct Rows {
                     std::map<std::string, std::vector<int>> *changers;
@@ -980,16 +1165,30 @@ ZfsSystem *open_view(const ZmodLayerJob &job) {
     if (job.project_pack)
         zfs_mount_pack(view, job.project_pack, -1, nullptr);
     for (size_t i = 0; i < job.mods->mods.size(); i++)
-        if (job.mods->mods[i].valid)
-            mount_mod(view, job.mods->mods[i], ZFS_OVERRIDE_PRIORITY + static_cast<int>(i), nullptr);
+        if (job.mods->mods[i].valid) {
+            const bool already_verified = i < job.mods->verified.size() && job.mods->verified[i];
+            mount_mod(view, job.mods->mods[i], ZFS_OVERRIDE_PRIORITY + static_cast<int>(i), nullptr, !already_verified);
+        }
     return view;
 }
 
-bool view_has(ZfsSystem *view, const std::string &path) {
-    ZfsFile *f = zfs_open(view, path.c_str());
-    zfs_close(f);
-    return f != nullptr;
-}
+/* Lightweight read-only existence check over already-opened packs and mod file listings, used by
+ * plan_layer() so open_view() is deferred until a cache miss actually requires building the layer. */
+struct PlanLookup {
+    const std::vector<PackHandle> *base_packs = nullptr;
+    const std::unordered_set<std::string> *mod_keys = nullptr;
+
+    bool has(const std::string &path) const {
+        if (mod_keys && mod_keys->find(path) != mod_keys->end())
+            return true;
+        if (base_packs) {
+            for (const PackHandle &bp : *base_packs)
+                if (zpk_find(bp.get(), path.c_str(), ZFS_DISC_ALL) >= 0)
+                    return true;
+        }
+        return false;
+    }
+};
 
 /* What a file of a mod is to the layer. */
 /* A picture of a twin (<path>.edit\NN.png) and a movie's form (<path>.edit\movie.mkv) are read by the
@@ -1003,25 +1202,31 @@ struct Classified {
     std::string name; /* of a form, below "<path>.edit/" with '/' */
 };
 
-/* A path that may own a form folder: a game file, a member of a container, a model's embedded set,
- * or a place in a file the game read whole ("<file>@<offset>", the pictures of a twin of bytes inside
- * a file). */
-bool form_owner(ZfsSystem *view, const ZGameModding *modding, const std::string &path) {
+/* A path that may own a form folder: a game file, a member of a container, a section or set inside
+ * one ("<file>|<section>", "<file>#<n>", "<file>#set"), or a place in a file the game read whole
+ * ("<file>@<offset>", the pictures of a twin of bytes inside a file). */
+bool form_owner(const PlanLookup &lookup, const ZGameModding *modding, const std::string &path) {
     std::string container;
     int member = 0;
+    const size_t hash = path.rfind('#');
+    if (hash != std::string::npos && hash + 1 < path.size()) {
+        const std::string tail = path.substr(hash + 1);
+        if (tail == "set" || tail.find_first_not_of("0123456789") == std::string::npos)
+            return form_owner(lookup, modding, path.substr(0, hash));
+    }
+    const size_t pipe = path.rfind('|');
+    if (pipe != std::string::npos && pipe + 1 < path.size())
+        return form_owner(lookup, modding, path.substr(0, pipe));
     const size_t at = path.rfind('@');
     if (at != std::string::npos && at + 1 < path.size() &&
         path.find_first_not_of("0123456789", at + 1) == std::string::npos)
-        return form_owner(view, modding, path.substr(0, at));
+        return form_owner(lookup, modding, path.substr(0, at));
     if (member_of(path, modding, container, member))
-        return view_has(view, container);
-    const std::string set = "#set";
-    if (path.size() > set.size() && path.compare(path.size() - set.size(), set.size(), set) == 0)
-        return view_has(view, path.substr(0, path.size() - set.size()));
-    return path.find('#') == std::string::npos && view_has(view, path);
+        return lookup.has(container);
+    return path.find('#') == std::string::npos && lookup.has(path);
 }
 
-Classified classify(ZfsSystem *view, const ZGameModding *modding, const std::string &path) {
+Classified classify(const PlanLookup &lookup, const ZGameModding *modding, const std::string &path) {
     Classified c;
     if (member_of(path, modding, c.target, c.member)) {
         c.role = Role::Member;
@@ -1032,7 +1237,7 @@ Classified classify(ZfsSystem *view, const ZGameModding *modding, const std::str
         if (!forms_folder(folder))
             continue;
         const std::string owner = folder.substr(0, folder.size() - std::strlen(ZMOD_FORMS_SUFFIX));
-        if (!form_owner(view, modding, owner))
+        if (!form_owner(lookup, modding, owner))
             continue;
         c.target = owner;
         c.name = path.substr(at + 1);
@@ -1053,7 +1258,7 @@ struct LayerPlan {
     bool needed = false;
 };
 
-int plan_layer(const ZmodLayerJob &job, ZfsSystem *view, LayerPlan &plan) {
+int plan_layer(const ZmodLayerJob &job, LayerPlan &plan, std::vector<PackHandle> &mod_packs) {
     const ZGameModding *modding = job.game->modding;
     char text[256];
     std::snprintf(text, sizeof(text),
@@ -1063,27 +1268,50 @@ int plan_layer(const ZmodLayerJob &job, ZfsSystem *view, LayerPlan &plan) {
     std::vector<std::pair<std::string, std::string>> packs = game_packs(job);
     if (job.project_pack)
         packs.push_back({"project", job.project_pack});
+    std::vector<PackHandle> base_packs;
+    base_packs.reserve(packs.size());
     for (const auto &pack : packs) {
         int error = 0;
-        ZpkPack *p = zpk_open(pack.second.c_str(), &error);
+        PackHandle p(zpk_open(pack.second.c_str(), &error));
         if (!p)
             continue;
         uint8_t identity[16];
-        zpk_identity(p, identity);
-        zpk_close(p);
+        zpk_identity(p.get(), identity);
         plan.identity_text += pack.first + "_pack = \"" + hex_text(identity, 16) + "\"\n";
+        base_packs.push_back(std::move(p));
     }
-    plan.files.assign(job.mods->mods.size(), {});
-    for (size_t i = 0; i < job.mods->mods.size(); i++) {
+    const size_t mod_count = job.mods->mods.size();
+    mod_packs.clear();
+    mod_packs.resize(mod_count);
+    std::vector<std::vector<ModFile>> all_mod_files(mod_count);
+    std::vector<bool> mod_listed(mod_count, false);
+    std::unordered_set<std::string> mod_keys;
+    for (size_t i = 0; i < mod_count; i++) {
         const ZmodInfo &mod = job.mods->mods[i];
         if (!mod.valid)
             continue;
-        std::vector<ModFile> files;
-        if (list_files(mod, files) != Z_OK)
+        if (mod.pack) {
+            int error = 0;
+            mod_packs[i].reset(zpk_open(mod.path, &error));
+            if (!mod_packs[i])
+                continue;
+        }
+        if (list_files(mod, all_mod_files[i], mod_packs[i].get()) != Z_OK)
             continue;
+        mod_listed[i] = true;
+        for (const ModFile &f : all_mod_files[i])
+            if (!f.path.empty())
+                mod_keys.insert(f.path);
+    }
+    const PlanLookup lookup = {&base_packs, &mod_keys};
+    plan.files.assign(mod_count, {});
+    for (size_t i = 0; i < mod_count; i++) {
+        if (!mod_listed[i])
+            continue;
+        const ZmodInfo &mod = job.mods->mods[i];
         plan.identity_text +=
             std::string("[[mod]]\nid = \"") + mod.manifest.id + "\"\nversion = \"" + mod.manifest.version + "\"\n";
-        for (ModFile &f : files) {
+        for (ModFile &f : all_mod_files[i]) {
             if (f.path.empty())
                 continue;
             Classified c;
@@ -1094,7 +1322,7 @@ int plan_layer(const ZmodLayerJob &job, ZfsSystem *view, LayerPlan &plan) {
             else if (f.path.rfind(ZMOD_GLYPHS_PREFIX, 0) == 0)
                 c.role = Role::Glyphs;
             else
-                c = classify(view, modding, f.path);
+                c = classify(lookup, modding, f.path);
             const bool relevant = c.role == Role::Member || (c.role == Role::Form && modding->import_forms) ||
                                   (c.role == Role::Text && modding->text_import) ||
                                   (c.role == Role::Table && modding->table_import) ||
@@ -1105,7 +1333,7 @@ int plan_layer(const ZmodLayerJob &job, ZfsSystem *view, LayerPlan &plan) {
                 continue;
             if (!f.hashed) {
                 std::vector<uint8_t> data;
-                if (!read_mod_file(mod, f.source, data))
+                if (!read_mod_file(mod, f.source, data, mod_packs[i].get()))
                     continue;
                 hash128(data.data(), data.size(), f.hash);
                 f.hashed = true;
@@ -1221,7 +1449,8 @@ int write_pack(const std::string &path, const uint8_t identity[16],
     return zpk_writer_finish(writer);
 }
 
-int build_layer(ZmodLayerJob &job, ZfsSystem *view, const LayerPlan &plan, const std::string &path) {
+int build_layer(ZmodLayerJob &job, ZfsSystem *view, const LayerPlan &plan, const std::vector<PackHandle> &mod_packs,
+                const std::string &path) {
     const ZGameModding *modding = job.game->modding;
     auto note = [&](const std::string &text) {
         zlog_write(log_channel(), ZLOG_WARN, "%s", text.c_str());
@@ -1290,7 +1519,8 @@ int build_layer(ZmodLayerJob &job, ZfsSystem *view, const LayerPlan &plan, const
         std::vector<std::string> names;
         for (const auto &form : owner.second) {
             std::vector<uint8_t> data;
-            if (!read_mod_file(job.mods->mods[static_cast<size_t>(form.second.first)], form.second.second, data)) {
+            if (!read_mod_file(job.mods->mods[static_cast<size_t>(form.second.first)], form.second.second, data,
+                               mod_packs[static_cast<size_t>(form.second.first)].get())) {
                 note(form.second.second + " is left out: it cannot be read");
                 continue;
             }
@@ -1374,7 +1604,8 @@ int build_layer(ZmodLayerJob &job, ZfsSystem *view, const LayerPlan &plan, const
             std::vector<uint8_t> data;
             const std::string place = job.mods->mods[static_cast<size_t>(t.first)].manifest.id + std::string(": ") +
                                       (f.place.empty() ? f.path : f.place);
-            if (!read_mod_file(job.mods->mods[static_cast<size_t>(t.first)], f.source, data)) {
+            if (!read_mod_file(job.mods->mods[static_cast<size_t>(t.first)], f.source, data,
+                               mod_packs[static_cast<size_t>(t.first)].get())) {
                 note(place + " is left out: it cannot be read");
                 continue;
             }
@@ -1479,7 +1710,8 @@ int build_layer(ZmodLayerJob &job, ZfsSystem *view, const LayerPlan &plan, const
             std::vector<uint8_t> data;
             const std::string place = job.mods->mods[static_cast<size_t>(t.first)].manifest.id + std::string(": ") +
                                       (f.place.empty() ? f.path : f.place);
-            if (!read_mod_file(job.mods->mods[static_cast<size_t>(t.first)], f.source, data)) {
+            if (!read_mod_file(job.mods->mods[static_cast<size_t>(t.first)], f.source, data,
+                               mod_packs[static_cast<size_t>(t.first)].get())) {
                 note(place + " is left out: it cannot be read");
                 continue;
             }
@@ -1580,7 +1812,8 @@ int build_layer(ZmodLayerJob &job, ZfsSystem *view, const LayerPlan &plan, const
             std::replace(name.begin(), name.end(), '\\', '/');
             target /= fs::path(name);
             fs::create_directories(target.parent_path(), ec);
-            if (!read_mod_file(job.mods->mods[static_cast<size_t>(g.second.first)], g.second.second, data)) {
+            if (!read_mod_file(job.mods->mods[static_cast<size_t>(g.second.first)], g.second.second, data,
+                               mod_packs[static_cast<size_t>(g.second.first)].get())) {
                 note(g.second.second + " is left out: it cannot be read");
                 continue;
             }
@@ -1713,7 +1946,8 @@ int build_layer(ZmodLayerJob &job, ZfsSystem *view, const LayerPlan &plan, const
             if (r.imported)
                 replacements[static_cast<size_t>(member)] = r.bytes;
             else if (!read_mod_file(job.mods->mods[static_cast<size_t>(r.mod)], r.path,
-                                    replacements[static_cast<size_t>(member)])) {
+                                    replacements[static_cast<size_t>(member)],
+                                    mod_packs[static_cast<size_t>(r.mod)].get())) {
                 note(r.path + " is left out: it cannot be read");
                 continue;
             }
@@ -1861,13 +2095,11 @@ int zmod_layer_prepare(ZmodLayerJob *job) {
     if (!modding || zmod_list_count(job->mods) == 0)
         return Z_OK;
     LayerPlan plan;
-    ZfsSystem *view = open_view(*job);
-    plan_layer(*job, view, plan);
+    std::vector<PackHandle> mod_packs;
+    plan_layer(*job, plan, mod_packs);
     hash128(plan.identity_text.data(), plan.identity_text.size(), job->identity);
-    if (!plan.needed) {
-        zfs_destroy(view);
+    if (!plan.needed)
         return Z_OK;
-    }
     job->needed = true;
     std::string folder = job->cache_folder;
     if (!folder.empty() && folder.back() != '/' && folder.back() != '\\')
@@ -1880,15 +2112,15 @@ int zmod_layer_prepare(ZmodLayerJob *job) {
     int error = 0;
     if (ZpkPack *existing = zpk_open(path.c_str(), &error)) {
         zpk_close(existing);
-        zfs_destroy(view);
         /* In use now: the newest of the folder. */
         fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
         keep_newest(folder, path, keep);
         return Z_OK;
     }
     remove_quietly(path);
+    ZfsSystem *view = open_view(*job);
     const uint64_t start = zp_time_ns();
-    int result = build_layer(*job, view, plan, path); /* destroys the view */
+    int result = build_layer(*job, view, plan, mod_packs, path); /* destroys the view */
     job->seconds = static_cast<double>(zp_time_ns() - start) / 1e9;
     if (result != Z_OK)
         return result;

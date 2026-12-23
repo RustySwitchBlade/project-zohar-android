@@ -15,6 +15,7 @@
 #include "main/runtime.h"
 #include "main/xgl_cd.h"
 #include "main/xgl_pad.h"
+#include "main/xgl_render.h"
 #include "main/xgl_studio.h"
 #include "main/xgl_thread.h"
 #include "main/xheap.h"
@@ -208,15 +209,25 @@ void x1_detect_waits_step(uint64_t frame, int counted, const X1DetectWait *waits
     }
 }
 
-/* Game time for the waits and the stalls: the field or an event running, not paused, no movie, no screen of its own.
- * The main menu, the save screen, a shop and the U.M.N. set GAME_FLAG_UMN while they run their own loop, and
- * minigameExec sets the same bit as RUNTIME_GAME_FLAG_MINIGAME; the other overlays are the minigames. */
+/* The pause screen of an event or of a movie is up. START in an event (PauseSkipCheck in script.c, called by the
+ * scene's observers) or in a movie (game_movie.c) opens a screen that waits in a loop of its own for START, or for
+ * Triangle to skip: the logic frames go on, no script runs and the play time stops. Unlike the field's pause it
+ * does not set GAME_FLAG_PAUSE, and the mode stays the event's. Both loops raise scene_disabled before the screen's
+ * first picture and lower it when the screen closes, on every way out; nothing else raises it. */
+static int pause_screen_open(void) {
+    return x1_sRender.scene_disabled != 0;
+}
+
+/* Game time for the waits, the stalls and the soft lock: the field or an event running, not paused (the field's
+ * pause or the pause screen of an event), no movie, no screen of its own. The main menu, the save screen, a shop
+ * and the U.M.N. set GAME_FLAG_UMN while they run their own loop, and minigameExec sets the same bit as
+ * RUNTIME_GAME_FLAG_MINIGAME; the other overlays are the minigames. */
 static int game_time_runs(void) {
     unsigned kind = x1_GameLoopState.kind;
 
     return x1_overlay_current() == 1 && !(x1_GameLoopState.flags & (GAME_FLAG_UMN | RUNTIME_GAME_FLAG_MINIGAME)) &&
            x1_GameLoopState.scheduler != 0 && (kind == GAME_MODE_CF_MAIN || kind == GAME_MODE_CF_EVENT) &&
-           !(x1_GameLoopState.flags & GAME_FLAG_PAUSE) && !x1_movie_stream_open();
+           !(x1_GameLoopState.flags & GAME_FLAG_PAUSE) && !pause_screen_open() && !x1_movie_stream_open();
 }
 
 static void check_waits(void *user, const ZdbgDetectorContext *context) {
@@ -252,9 +263,10 @@ static void check_waits(void *user, const ZdbgDetectorContext *context) {
  * A script holds the scene (an event, or a script that holds the player in the field), and its
  * scripts call no native for a minute of game time while nothing asks the player for anything
  * (no thread waits for a window) and no movie plays: every thread waits for something that does
- * not come. With the player in control nothing has to happen, and a menu screen stops the game's
- * time (game_time_runs). An automated run with end=1 has its own stall rule (x1_run_report.c),
- * and it ends earlier, when the player gets control. */
+ * not come. With the player in control nothing has to happen, and a menu screen or a pause
+ * screen stops the game's time (game_time_runs): the minute starts again when the scene goes on.
+ * An automated run with end=1 has its own stall rule (x1_run_report.c), and it ends earlier,
+ * when the player gets control. */
 
 #define STALL_FRAMES SECONDS(60)
 

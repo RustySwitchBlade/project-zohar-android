@@ -11,6 +11,10 @@ static uint32_t flips;
 static uint32_t logic_flips;
 static uint32_t camera_cuts;
 
+/* The anchor of the interface draws that follow (x1_frame_anchor_set). */
+static int current_anchor;
+static int applied_anchor; /* the one the draws take now (x1_frame_anchor_apply) */
+
 /* The clear recorded at the start of every frame. */
 static int clear_color;
 static int clear_depth;
@@ -31,12 +35,10 @@ void x1_frame_session_set(const ZGameRunArgs *args) {
     flips = 0;
     logic_flips = 0;
     camera_cuts = 0;
+    current_anchor = applied_anchor = ZR_ANCHOR_CENTRE;
 }
 
 
-/* The anchor of the interface draws that follow (x1_frame_anchor_set). */
-static int current_anchor;
-static int applied_anchor; /* the one the draws take now (x1_frame_anchor_apply) */
 /* The clear comes first in the frame, so everything drawn later lands on top of it. The
  * original sent its clear sprite to the hardware ahead of the frame's packet list. */
 static void begin(void) {
@@ -46,6 +48,7 @@ static void begin(void) {
     if (session == 0 || session->render == 0)
         return;
     current = zr_frame_begin(session->render);
+    zr_frame_set_anchor(current, applied_anchor);
     /* PORT: the screen-space reflections follow the reflection strips of Episode I's places and
      * models (video.reflections). */
     zr_frame_reflections(current);

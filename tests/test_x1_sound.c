@@ -11,6 +11,7 @@
 #include "ssd/ssd_pcm.h"
 #include "ssd/ssd_sec.h"
 #include "ssd/ssd_seq.h"
+#include "ssd/ssd_trap.h"
 #include "ssd/ssd_vag.h"
 #include "x1_sound_hw.h"
 #include "zohar/zfs.h"
@@ -33,6 +34,8 @@
 
 void *x1_ssd_SsdQuit(void);
 void x1_ssd_SsdSetVagStreamDataStereo(const void *source);
+void x1_ssd_SsdSetVagStreamPitch(int channel, int pitch);
+void x1_ssd_SsdSetVagStreamPanpot(int channel, int pan);
 
 static int failures;
 #define CHECK(condition)                                                                                               \
@@ -559,6 +562,152 @@ static void run_pcm_stream(void) {
     driver_stop(bank);
 }
 
+/* Regression checks for sound driver fixes: double-init guard, timed ramp targets,
+ * surround master volume masking, reverb mode -1/-2 handling, voice allocation protection,
+ * note-to-pitch clamping, unplayed VAG stream disposal, and wave effect bounds. */
+static void run_regression_checks(unsigned char *wave_file, size_t wave_size) {
+    ZaBank *bank = driver_start();
+    SsdVoiceRange range = {0, 2};
+    SsdMidiDevice *device;
+    SsdChannel *channel;
+    SsdSequence seq;
+    SsdRamp saved_cd_fade;
+    int bank_id;
+    int i;
+
+    /* Double-init guard must reject re-initialization when SSD_FLAG_INITIALIZED is set. */
+    x1_SsdResetFuncErrorCode();
+    CHECK(x1_ssd_SsdInit(x1_SsdWork.main_memory.first, WORK_BYTES, 0) == NULL);
+    CHECK_INT(x1_SsdWork.errors.function_code, (signed char)SSD_ERROR_ALREADY_INITIALIZED);
+
+    /* Timed ramps for master volume, CD volume, and sequence master tempo must end at target. */
+    x1_ssd_SsdSetSpuVolume(8192, 4);
+    CHECK_INT(x1_SsdWork.master_fade.target, 8192 << 16);
+    x1_ssd_SsdSetCDVolume(4096, 4);
+    CHECK_INT(x1_SsdWork.cd_fade.target, 4096 << 16);
+    x1_SsdWork.effect_sequence->clock = 1000000;
+    x1_SsdWork.effect_sequence->flags |= SSD_SEQUENCE_PLAYING;
+    x1_ssd_SsdSetSeqMasterTempo(SSD_EFFECT_SEQUENCE_ID, 512, 4);
+    CHECK_INT(x1_SsdWork.effect_sequence->master_tempo.target, 512 << 16);
+    render_ticks(bank, 10);
+    CHECK_INT(x1_SsdWork.master_fade.remaining, 0);
+    CHECK_INT(x1_SsdWork.master_depth, 8192);
+    CHECK_INT(x1_SsdWork.cd_fade.remaining, 0);
+    CHECK_INT(x1_SsdWork.cd_depth, 4096);
+    CHECK_INT(x1_SsdWork.effect_sequence->master_tempo.remaining, 0);
+    CHECK_INT(x1_SsdWork.effect_sequence->master_tempo.current.value, 512 << 16);
+    x1_SsdWork.effect_sequence->flags &= ~SSD_SEQUENCE_PLAYING;
+
+    /* Surround mode must mask negative core master volume with 0x7fff (fixed inverted phase),
+     * while preserving signed negative reverb depths. */
+    x1_ssd_SsdSetSpuVolume(SSD_MASTER_VOLUME_DEFAULT, 0);
+    x1_ssd_SsdSetOutputMode(SSD_OUTPUT_SURROUND);
+    CHECK_INT((unsigned short)x1_SsdWork.master_volume.left,
+              (unsigned short)((-SSD_MASTER_VOLUME_DEFAULT) & 0x7fff));
+    CHECK_INT(x1_SsdWork.master_volume.right, SSD_MASTER_VOLUME_DEFAULT);
+    CHECK_INT(x1_SsdWork.cores.reverb[0].volume.right, -x1_SsdWork.cores.reverb[0].depth);
+    x1_ssd_SsdSetOutputMode(SSD_OUTPUT_STEREO);
+
+    /* Reverb mode SSD_REVERB_MODE_NONE (-1) must update core 0 without OOB write or mode change. */
+    saved_cd_fade = x1_SsdWork.cd_fade;
+    CHECK_INT(x1_ssd_SsdSetReverbParameter(SSD_REVERB_MODE_NONE, 1234, 10, 20), 0);
+    CHECK(memcmp(&x1_SsdWork.cd_fade, &saved_cd_fade, sizeof(saved_cd_fade)) == 0);
+    CHECK_INT(x1_SsdWork.cores.reverb[0].mode, SSD_REVERB_ROOM_DEFAULT);
+    CHECK_INT(x1_SsdWork.cores.reverb[0].depth, 1234);
+    CHECK_INT(x1_SsdWork.cores.reverb[0].delay, 10);
+    CHECK_INT(x1_SsdWork.cores.reverb[0].feedback, 20);
+
+    /* Sequence reverb with -2 (skip) and -1 (keep mode) must work for both cores. */
+    memset(&seq, 0, sizeof(seq));
+    seq.options = SSD_SEQUENCE_REVERB_CORE0 | SSD_SEQUENCE_REVERB_CORE1;
+    seq.reverb_mode = SSD_REVERB_MODE_SKIP;
+    seq.reverb_depth = 5678;
+    seq.reverb_delay = 30;
+    seq.reverb_feedback = 40;
+    x1_SsdSetSeqReverb(&seq);
+    CHECK_INT(x1_SsdWork.cores.reverb[0].mode, SSD_REVERB_ROOM_DEFAULT);
+    CHECK_INT(x1_SsdWork.cores.reverb[0].depth, 1234);
+    CHECK_INT(x1_SsdWork.cores.reverb[1].mode, SSD_REVERB_ROOM_DEFAULT);
+    seq.reverb_mode = SSD_REVERB_MODE_NONE;
+    x1_SsdSetSeqReverb(&seq);
+    CHECK_INT(x1_SsdWork.cores.reverb[0].mode, SSD_REVERB_ROOM_DEFAULT);
+    CHECK_INT(x1_SsdWork.cores.reverb[0].depth, 5678);
+    CHECK_INT(x1_SsdWork.cores.reverb[1].mode, SSD_REVERB_ROOM_DEFAULT);
+    CHECK_INT(x1_SsdWork.cores.reverb[1].depth, 5678);
+
+    /* Voice allocator must not steal voices[range->last] when all voices have higher priority. */
+    x1_sound_hw_lock();
+    device = x1_SsdNewMidiDevice(1, SSD_ALLOCATION_SEARCH, &range);
+    channel = device->channels;
+    channel->priority = 0;
+    for (i = 0; i <= 2; i++)
+        x1_SsdWork.voices[i].allocation.priority = 0xa0000;
+    CHECK(x1_SsdGetKeyonVoice(channel, &range) == NULL);
+    CHECK_INT(x1_SsdWork.voices[2].allocation.priority, 0xa0000);
+    for (i = 0; i <= 2; i++)
+        x1_SsdWork.voices[i].allocation.priority = 0;
+    x1_SsdDisposeMidiDevice(device);
+    x1_sound_hw_unlock();
+
+    /* Note-to-pitch must clamp negative and overflowed note values safely. */
+    CHECK_INT(x1_SsdNoteToPitch(-1), x1_SsdNoteToPitch(0));
+    CHECK_INT(x1_SsdNoteToPitch(-32768), x1_SsdNoteToPitch(0));
+    CHECK_INT(x1_SsdNoteToPitch(0x7500), x1_SsdNoteToPitch(0x74ff));
+    CHECK_INT(x1_SsdNoteToPitch(0x7fff), x1_SsdNoteToPitch(0x74ff));
+
+    /* Disposing an unplayed VAG stream must release its reserved voices. */
+    x1_sound_hw_lock();
+    x1_ssd_SsdInitVagStreamStereo(STREAM_CHUNK_BYTES, stream_fill, NULL);
+    x1_sound_hw_unlock();
+    CHECK(x1_SsdWork.voices[44].allocation.priority >= 0xa0000);
+    CHECK(x1_SsdWork.voices[45].allocation.priority >= 0xa0000);
+    x1_sound_hw_lock();
+    x1_ssd_SsdDisposeVagStream();
+    x1_sound_hw_unlock();
+    CHECK(x1_SsdWork.voices[44].allocation.priority < 0x100);
+    CHECK(x1_SsdWork.voices[45].allocation.priority < 0x100);
+
+    /* Calling VAG stream setters after disposal must not crash on freed voice pointers. */
+    x1_sound_hw_lock();
+    x1_ssd_SsdSetVagStreamVolume(-1, 64, 0);
+    x1_ssd_SsdSetVagStreamVolume(0, 32, 0);
+    x1_ssd_SsdSetVagStreamPanpot(-1, 64);
+    x1_ssd_SsdSetVagStreamPanpot(0, 64);
+    x1_ssd_SsdSetVagStreamPitch(0, 0x1000);
+    x1_ssd_SsdSetVagStreamParam(0, 0x1000, 64, 64);
+    x1_sound_hw_unlock();
+
+    /* Relative tempo opcode 0x9d must sign-extend its operand byte. */
+    {
+        unsigned char tempo_events[2] = {0xf6, 0x05}; /* -10, then +5 */
+        unsigned char *next_event;
+
+        memset(&seq, 0, sizeof(seq));
+        seq.tempo.value = 120 << 16;
+        seq.master_tempo.current.value = SSD_MASTER_TEMPO_NORMAL << 16;
+        next_event = x1_SsdSeqFuncTrap[0x9d - 0x80](&seq, NULL, tempo_events);
+        CHECK(next_event == tempo_events + 1);
+        CHECK_INT(seq.tempo.value, 110 << 16);
+        CHECK_INT(seq.tempo.parts.integer, 110);
+        CHECK(seq.clock_step > 0);
+        next_event = x1_SsdSeqFuncTrap[0x9d - 0x80](&seq, NULL, next_event);
+        CHECK(next_event == tempo_events + 2);
+        CHECK_INT(seq.tempo.value, 115 << 16);
+        CHECK_INT(seq.tempo.parts.integer, 115);
+    }
+
+    /* Wave effect playback must reject sample_index == sample_count (off-by-one). */
+    x1_SsdSetWaveTransCallback(NULL, NULL);
+    bank_id = send_wave_bank(wave_file, wave_size);
+    x1_SsdResetFuncErrorCode();
+    x1_sound_hw_lock();
+    x1_ssd_SsdPlayWaveNormal(((unsigned int)bank_id << 16) | 24, 1);
+    x1_sound_hw_unlock();
+    CHECK_INT(x1_SsdWork.errors.function_code, (signed char)SSD_ERROR_BAD_EFFECT_SAMPLE);
+
+    driver_stop(bank);
+}
+
 static void write_le(FILE *file, unsigned int value, int bytes) {
     while (bytes-- > 0) {
         fputc(value & 0xff, file);
@@ -647,6 +796,7 @@ int main(void) {
     run_voice_allocation(wave_file, wave_size);
     run_stream();
     run_pcm_stream();
+    run_regression_checks(wave_file, wave_size);
 
     free(first.samples);
     free(second.samples);

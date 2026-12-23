@@ -34,6 +34,8 @@
 #include "ov02/sound_effect.h"
 #include "ov02/robo_cmd.h"
 #include "main/runtime.h"
+#include "main/battle_shared.h"
+#include "x3_cheats.h"
 
 /* The type of its definition in main/xgl_2.c; not declared in xgl_2.h: that header redefines the struct XglCamera of
  * main/battleMode.h, and main/filter.c needs a u32 declaration (1 byte differs with this one). */
@@ -62,6 +64,10 @@ void x3_roboParamAdjustCurrent(BattleActor *actor, s32 delta) {
     BattleStats *pointsZeroStats;
     BattleStats *capStoreStats;
 
+    if (delta < 0 && x3_cheat_max_anima() && actor != 0 && actor->battleKey > 0 &&
+        actor->battleKey < BATTLE_UNIT_COUNT) {
+        return;
+    }
     if (x3_roboParamPointsAreFixed(actor) == 0) {
         actorUnit = actor->battleUnit;
         pointsStoreStats = 0;
@@ -283,6 +289,10 @@ s32 x3_roboParamCanStartMode(BattleActor *actor, s32 modeNumber) {
     if (x3_roboParamPointsAreFixed(actor) == 0) {
         battleStats = ROBO_ACTOR_STATS(actor);
         if (battleStats->activeMode == 0) {
+            if (x3_cheat_max_anima() && actor->battleKey > 0 && actor->battleKey < BATTLE_UNIT_COUNT &&
+                modeNumber > 0 && modeNumber <= battleStats->modeNumber) {
+                return 1;
+            }
             cost = x3_roboModeCostGet(actor, modeNumber);
             battleStats = ROBO_ACTOR_STATS(actor);
             if (battleStats->currentPoints >= cost) {

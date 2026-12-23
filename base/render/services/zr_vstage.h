@@ -46,7 +46,7 @@
 
 namespace zr_vstage {
 
-const uint32_t kViewWords = 8;
+const uint32_t kViewWords = 12;
 const uint32_t kItemWords = 56;
 const uint32_t kRunWords = 8;
 const uint32_t kItemExtraWords = 72;
@@ -78,8 +78,7 @@ enum {
     kHeadMaterials = 12,
     kHeadBoneLists = 13,
     kHeadNormalTable = 14,
-    /* Bit 0: the screen positions keep their fraction (a raised internal resolution) instead of
-     * being cut to sixteenths of a pixel. */
+    /* Bit 0: unsnapped screen positions; bit 1: count triangles in triangle_pass; bit 2: motion vectors. */
     kHeadFlags = 15,
     kHeadPrevious = 16, /* per item: its record of the frame before, or kNone */
     kHeadPreviousRecords = 17,
@@ -120,7 +119,7 @@ enum {
     /* The normals' matrix of the world matrix, the transpose of its inverse: 3 rows of 3. */
     kItemNormalMatrix = 44,
     kItemKey = 53, /* ZrDrawItem.key, low word first */
-    kItemCameraY = 55
+    kItemCameraY = 55 /* unused; world camera position lives in the view record */
 };
 /* Bits of an item's flags. The program is the ColorProgram of zr_scene.cpp, the blend 1 for
  * colors and 2 for positions and normals, the joint mode that of the block. */
@@ -248,11 +247,13 @@ enum {
     kRunModes = 6, /* bits 0 and 1 the face mode (0 none, 1 stored face normals, 2 from the
                     * positions), bits 2 and 3 the second strip (1 the highlight strip, 2 the
                     * reflection strip, 3 the second strip of a routine of the six-light program),
-                    * bit 4 keeps triangles beyond the original clip volume (kRunKeepBeyond) */
+                    * bit 4 keeps triangles beyond the original clip volume (kRunKeepBeyond),
+                    * bit 5 keeps sloped/non-vertical triangles beyond the clip volume (kRunKeepSloped) */
     kRunSecond = 7 /* where the second strip's vertices start among the second vertices (the run's first
                     * vertex), or kNone */
 };
 const uint32_t kRunKeepBeyond = 1u << 4;
+const uint32_t kRunKeepSloped = 1u << 5;
 
 enum Variant { kInteger = 0, kNative = 1, kVariants = 2 };
 
@@ -287,6 +288,8 @@ struct Frame {
     uint32_t vertices = 0, triangles = 0, seconds = 0;
     /* The positions are not cut to sixteenths of a pixel (zr_frame_unsnapped). */
     bool no_snap = false;
+    bool count_triangles = false; /* count kept/rejected/culled triangles per item for debug stats */
+    bool motion = false;          /* compute previous-frame vertex motion for ZR_GPU_OUTPUT_MOTION */
     /* The offset of the vertices in units of the drawing space (zr_frame_jitter). */
     float jitter[2] = {0.0f, 0.0f};
     /* The comparison: the processor's device vertices, its flags (bit 0 outside the clip
@@ -316,6 +319,8 @@ struct Frame {
         last_bones.clear();
         vertices = triangles = seconds = 0;
         no_snap = false;
+        count_triangles = false;
+        motion = false;
         jitter[0] = jitter[1] = 0.0f;
         expected.clear();
         expected_second.clear();

@@ -162,6 +162,7 @@ void x3_sdvExecAlters(void);
 void x3_sdvDrawAlters(int layer);
 void x3_sdvAlterDrawOwned(int owner);
 void x3_sdvResetSpecialWork(void);
+int x3_sdvAllocAlter(const SdvAlterRequest *request, const void *specialTag, int partArg);
 
 /* The effect record a setup word written by sdvApplySlotEvent names (null for 0). */
 struct SefEffectRecord *x3_sdvSetupWordRecord(int word);

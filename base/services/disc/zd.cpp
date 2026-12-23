@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <mutex>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -105,7 +106,8 @@ std::vector<std::string> split_path(const char *path) {
 }
 
 struct Entry {
-    std::string name; /* as stored, without the version suffix */
+    std::string name;       /* as stored, without the version suffix */
+    std::string upper_name; /* upper-case name for case-insensitive ISO lookups */
     ZdExtent extent;
 };
 
@@ -116,24 +118,34 @@ struct ZdDisc {
     std::unique_ptr<zd::SectorSource> source; /* null for a folder */
     std::filesystem::path folder;
     std::vector<std::filesystem::path> folder_files; /* indexed by ZdExtent.location */
+    std::unordered_map<uint64_t, std::vector<Entry>> dir_cache;
+    struct FolderHandle {
+        uint64_t location = UINT64_MAX;
+        uint64_t lru = 0;
+        std::unique_ptr<zd::File> file;
+    };
+    FolderHandle folder_handles[4];
+    uint64_t folder_lru_clock = 0;
     ZdDiscInfo info = {};
     ZdExtent root = {};
     /* The second layer of a two-layer image has its own volume, with positions
      * counted from the layer's start. Its root is listed together with the first. */
     ZdExtent second_root = {};
 
-    int read_dir(const ZdExtent &dir, std::vector<Entry> &out);
+    int read_dir_uncached(const ZdExtent &dir, std::vector<Entry> &out);
+    int get_dir(const ZdExtent &dir, const std::vector<Entry> **out);
     int find(const char *path, ZdExtent *out);
     int read(const ZdExtent &extent, uint64_t offset, void *out, size_t size);
 };
 
-int ZdDisc::read_dir(const ZdExtent &dir, std::vector<Entry> &out) {
+int ZdDisc::read_dir_uncached(const ZdExtent &dir, std::vector<Entry> &out) {
     if (!source) {
         std::error_code ec;
         const std::filesystem::path &base = dir.location == UINT64_MAX ? folder : folder_files[dir.location];
         for (const auto &item : std::filesystem::directory_iterator(base, ec)) {
             Entry e;
             e.name = item.path().filename().string();
+            e.upper_name = upper(e.name);
             e.extent.is_directory = item.is_directory(ec);
             /* Symbolic links to directories are not followed: an extracted tree may link to itself. */
             if (item.is_symlink(ec) && e.extent.is_directory)
@@ -179,13 +191,29 @@ int ZdDisc::read_dir(const ZdExtent &dir, std::vector<Entry> &out) {
             e.name.resize(semi);
         if (!e.name.empty() && e.name.back() == '.')
             e.name.pop_back();
+        e.upper_name = upper(e.name);
         e.extent.location = read_u32(record + 2) + record[1] + layer_base;
         e.extent.size = read_u32(record + 10);
         e.extent.is_directory = (record[25] & 2) != 0;
         out.push_back(std::move(e));
     }
     if (second_root.is_directory && dir.location == root.location)
-        return read_dir(second_root, out);
+        return read_dir_uncached(second_root, out);
+    return Z_OK;
+}
+
+int ZdDisc::get_dir(const ZdExtent &dir, const std::vector<Entry> **out) {
+    auto it = dir_cache.find(dir.location);
+    if (it != dir_cache.end()) {
+        *out = &it->second;
+        return Z_OK;
+    }
+    std::vector<Entry> entries;
+    int result = read_dir_uncached(dir, entries);
+    if (result != Z_OK)
+        return result;
+    auto inserted = dir_cache.emplace(dir.location, std::move(entries)).first;
+    *out = &inserted->second;
     return Z_OK;
 }
 
@@ -194,13 +222,13 @@ int ZdDisc::find(const char *path, ZdExtent *out) {
     for (const std::string &part : split_path(path)) {
         if (!current.is_directory)
             return Z_ERROR_NOT_FOUND;
-        std::vector<Entry> entries;
-        int result = read_dir(current, entries);
+        const std::vector<Entry> *entries = nullptr;
+        int result = get_dir(current, &entries);
         if (result != Z_OK)
             return result;
         bool found = false;
-        for (const Entry &e : entries) {
-            if (upper(e.name) == part) {
+        for (const Entry &e : *entries) {
+            if (e.upper_name == part) {
                 current = e.extent;
                 found = true;
                 break;
@@ -221,10 +249,31 @@ int ZdDisc::read(const ZdExtent &extent, uint64_t offset, void *out, size_t size
     if (!source) {
         if (extent.location >= folder_files.size())
             return Z_ERROR_INVALID_ARGUMENT;
-        zd::File file;
-        if (!file.open(folder_files[extent.location].string().c_str()))
-            return Z_ERROR_IO;
-        return file.read_at(offset, out, size) ? Z_OK : Z_ERROR_IO;
+        FolderHandle *slot = nullptr;
+        for (FolderHandle &h : folder_handles) {
+            if (h.file && h.location == extent.location) {
+                slot = &h;
+                break;
+            }
+        }
+        if (!slot) {
+            slot = &folder_handles[0];
+            for (int i = 1; i < 4; i++) {
+                if (!folder_handles[i].file) {
+                    slot = &folder_handles[i];
+                    break;
+                }
+                if (slot->file && folder_handles[i].lru < slot->lru)
+                    slot = &folder_handles[i];
+            }
+            auto file = std::make_unique<zd::File>();
+            if (!file->open(folder_files[extent.location].string().c_str()))
+                return Z_ERROR_IO;
+            slot->location = extent.location;
+            slot->file = std::move(file);
+        }
+        slot->lru = ++folder_lru_clock;
+        return slot->file->read_at(offset, out, size) ? Z_OK : Z_ERROR_IO;
     }
     uint8_t *dst = static_cast<uint8_t *>(out);
     uint64_t lba = extent.location + offset / ZD_SECTOR_SIZE;
@@ -404,9 +453,11 @@ int zd_list(ZdDisc *disc, const char *iso_path, ZdListCallback callback, void *u
             return result;
         if (!dir.is_directory)
             return Z_ERROR_INVALID_ARGUMENT;
-        result = disc->read_dir(dir, entries);
+        const std::vector<Entry> *cached = nullptr;
+        result = disc->get_dir(dir, &cached);
         if (result != Z_OK)
             return result;
+        entries = *cached;
     }
     std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) { return a.name < b.name; });
     for (const Entry &e : entries)

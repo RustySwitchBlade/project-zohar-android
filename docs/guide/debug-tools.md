@@ -183,7 +183,7 @@ The *free camera* is a view of the game's world from any place, flown with the m
 | Alt with the left mouse button | Orbit around the point in front of the camera, or around the last picked point |
 | Home | Back to the game camera |
 | P | Behind and above the player, looking at them (in a battle, at the battle camera's target) |
-| K | Saves the view as a camera shot: an entry in `camera_shots.toml` in the data folder with the game, the place, the moment and the pose, and the picture in the folder `camera_shots` beside it. In a paused game it runs two logic frames first, which show a moved camera (F6 shows it too) |
+| K | Saves the view as a camera shot: an entry in `camera_shots.toml` in the data folder with the game, the place, the moment and the pose, and the picture in the folder `camera_shots` beside it. While a world drawing layer is on, a second picture ending in `-window.png` holds what the window shows, the layers (and any panels on screen) included. F1 hides the panels first, for a picture with the layers alone. In a paused game it runs two logic frames first, which show a moved camera (F6 shows it too) |
 | F10 | Gives the keyboard back to the game, or takes it again |
 
 While the camera is on, the keys and buttons it uses do not reach the game. F10 lets the player walk the character with the keyboard while the view stays where it was put, and the mouse still looks, orbits and changes the speed. With the gamepad mode (`freecam.pad on=1`) the left stick moves, the right stick looks and the triggers go down and up, and the sticks and triggers do not reach the game while the buttons do. Releases always reach the game, so nothing it saw pressed stays pressed.

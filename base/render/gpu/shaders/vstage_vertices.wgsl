@@ -74,13 +74,14 @@ const H_MATERIALS: u32 = 12u;
 const H_BONE_LISTS: u32 = 13u;
 const H_NORMAL_TABLE: u32 = 14u;
 const H_VIEWS: u32 = 0u;
-const H_FLAGS: u32 = 15u; // bit 0: the positions keep their fraction (a raised internal resolution)
+const H_FLAGS: u32 = 15u; // bit 0: unsnapped positions; bit 1: count triangles; bit 2: motion vectors
+const H_FLAG_MOTION: u32 = 4u;
 const H_PREVIOUS: u32 = 16u;
 const H_PREVIOUS_RECORDS: u32 = 17u;
 const H_JITTER: u32 = 18u; // x and y: the offset of the vertices in units of the drawing space
 
 // A view: screen scale x, y, z, screen offset x, y, z, the draw origin in sixteenths.
-const VIEW_WORDS: u32 = 8u;
+const VIEW_WORDS: u32 = 12u;
 // An item.
 const ITEM_WORDS: u32 = 56u;
 const I_CLIP: u32 = 0u;
@@ -1311,6 +1312,7 @@ fn vertex_pass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_
     // The position in the frame before: where the vertex is drawn now plus the difference between
     // the positions with their fraction of the frame before and of now.
     var motion = vec3<u32>(0u, 0u, 0u);
+    if ((P[H_FLAGS] & H_FLAG_MOTION) != 0u) {
     let previous = P[P[H_PREVIOUS] + P[R + R_ITEM]];
     if (previous != NONE && !direct_clip) {
         let PR = P[H_PREVIOUS_RECORDS] + previous * PREVIOUS_WORDS;
@@ -1354,6 +1356,7 @@ fn vertex_pass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_
                 motion = vec3<u32>(bitcast<u32>(mx), bitcast<u32>(my), bitcast<u32>(bq));
             }
         }
+    }
     }
     // stage_surface: where the vertex lies in the world and which way its surface faces there.
     let wp = vec3<f32>(as_f32(p.x), as_f32(p.y), as_f32(p.z));

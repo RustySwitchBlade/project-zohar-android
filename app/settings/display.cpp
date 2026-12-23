@@ -7,6 +7,7 @@
 #include "zohar/zr_scene.h"
 #include "zohar/zrt.h"
 #include "zohar/zstep.h"
+#include "zohar/zv.h"
 
 #include <algorithm>
 #include <cmath>
@@ -47,6 +48,10 @@ const char *const kMaterialModes[] = {"classic", "pbr"};
 static_assert(sizeof(kMaterialModes) / sizeof(kMaterialModes[0]) == ZR_MATERIALS_COUNT, "one name per mode");
 const char *const kDofModes[] = {"off", "cutscenes", "on"};
 static_assert(sizeof(kDofModes) / sizeof(kDofModes[0]) == ZR_DOF_COUNT, "one name per mode");
+const char *const kFmvDeblockingModes[] = {"off", "light", "strong"};
+static_assert(sizeof(kFmvDeblockingModes) / sizeof(kFmvDeblockingModes[0]) == ZV_DEBLOCK_COUNT, "one name per mode");
+const char *const kFmvFilterModes[] = {"original", "bilinear", "bicubic", "lanczos"};
+static_assert(sizeof(kFmvFilterModes) / sizeof(kFmvFilterModes[0]) == ZR_FMV_FILTER_COUNT, "one name per mode");
 const char *const kVertexStages[] = {"precise", "fast", "very_fast", "compare"};
 const char *const kLightingModes[] = {"vertex", "pixel"};
 const char *const kAntialiasing[] = {"off", "ssaa", "smaa", "taa"};
@@ -191,6 +196,14 @@ void display_register_options(ZcfgRegistry *r, DisplayOptions *o) {
     o->dof = zcfg_register_enum(r, "video.dof", ZR_DOF_OFF, kDofModes, ZR_DOF_COUNT, &now);
     now.description_key = "settings.video.lens_flare";
     o->lens_flare = zcfg_register_bool(r, "video.lens_flare", false, &now);
+    now.description_key = "settings.video.fmv_chroma_smoothing";
+    o->fmv_chroma_smoothing = zcfg_register_bool(r, "video.fmv_chroma_smoothing", false, &now);
+    now.description_key = "settings.video.fmv_deblocking";
+    o->fmv_deblocking = zcfg_register_enum(r, "video.fmv_deblocking", ZV_DEBLOCK_OFF, kFmvDeblockingModes,
+                                           ZV_DEBLOCK_COUNT, &now);
+    now.description_key = "settings.video.fmv_filter";
+    o->fmv_filter = zcfg_register_enum(r, "video.fmv_filter", ZR_FMV_FILTER_ORIGINAL, kFmvFilterModes,
+                                       ZR_FMV_FILTER_COUNT, &now);
     now.description_key = "settings.video.resolution";
     o->resolution = zcfg_register_enum(r, "video.resolution", DISPLAY_RESOLUTION_ORIGINAL, kResolutions,
                                        DISPLAY_RESOLUTION_COUNT, &now);
@@ -523,6 +536,7 @@ void apply_picture(void *user) {
     p.materials = o.materials ? zcfg_get_int(o.materials) : ZR_MATERIALS_CLASSIC;
     p.dof = o.dof ? zcfg_get_int(o.dof) : ZR_DOF_OFF;
     p.lens_flare = o.lens_flare && zcfg_get_bool(o.lens_flare) ? 1 : 0;
+    p.fmv_filter = (!d->step && o.fmv_filter) ? zcfg_get_int(o.fmv_filter) : ZR_FMV_FILTER_ORIGINAL;
     /* The pictures per second: the numbered frame rates, or the display's refresh rate. */
     const int rate = o.frame_rate ? zcfg_get_int(o.frame_rate) : DISPLAY_FRAME_RATE_ORIGINAL;
     if (rate >= 0 && rate < static_cast<int>(sizeof(kFrameRateValues) / sizeof(kFrameRateValues[0]))) {
@@ -548,6 +562,24 @@ void apply_picture(void *user) {
     if (p.dof != ZR_DOF_OFF || p.lens_flare != 0)
         zlog_write(d->log, ZLOG_INFO, "picture: dof %s, lens flare %s",
                    kDofModes[std::clamp(p.dof, 0, ZR_DOF_COUNT - 1)], p.lens_flare ? "on" : "off");
+    if (p.fmv_filter != ZR_FMV_FILTER_ORIGINAL)
+        zlog_write(d->log, ZLOG_INFO, "picture: fmv filter %s",
+                   kFmvFilterModes[std::clamp(p.fmv_filter, 0, ZR_FMV_FILTER_COUNT - 1)]);
+}
+
+void apply_fmv_video(void *user) {
+    DisplayRuntime *d = static_cast<DisplayRuntime *>(user);
+    if (d->stopped)
+        return;
+    ZvFilterOptions f = {};
+    if (!d->step) {
+        f.chroma_smoothing = d->options.fmv_chroma_smoothing && zcfg_get_bool(d->options.fmv_chroma_smoothing) ? 1 : 0;
+        f.deblocking = d->options.fmv_deblocking ? zcfg_get_int(d->options.fmv_deblocking) : ZV_DEBLOCK_OFF;
+    }
+    zv_set_filter_options(&f);
+    if (f.chroma_smoothing || f.deblocking != ZV_DEBLOCK_OFF)
+        zlog_write(d->log, ZLOG_INFO, "fmv: chroma smoothing %s, deblocking %s", f.chroma_smoothing ? "on" : "off",
+                   kFmvDeblockingModes[std::clamp(f.deblocking, 0, ZV_DEBLOCK_COUNT - 1)]);
 }
 
 void apply_hdr(void *user) {
@@ -678,10 +710,17 @@ DisplayRuntime *display_start(const DisplayOptions &o, ZpWindow *window, ZrConte
             if (option)
                 zcfg_on_change(option, apply_picture, d);
         for (ZcfgOption *option :
-             {o.reflections, o.reflection_strength, o.tone_mapping, o.materials, o.dof, o.lens_flare})
+             {o.reflections, o.reflection_strength, o.tone_mapping, o.materials, o.dof, o.lens_flare, o.fmv_filter})
             if (option)
                 zcfg_on_change(option, apply_picture, d);
         apply_picture(d);
+    }
+    if (o.fmv_chroma_smoothing || o.fmv_deblocking) {
+        if (o.fmv_chroma_smoothing)
+            zcfg_on_change(o.fmv_chroma_smoothing, apply_fmv_video, d);
+        if (o.fmv_deblocking)
+            zcfg_on_change(o.fmv_deblocking, apply_fmv_video, d);
+        apply_fmv_video(d);
     }
     if (o.hdr) {
         zcfg_on_change(o.hdr, apply_hdr, d);
@@ -726,6 +765,7 @@ void display_stop(DisplayRuntime *d) {
     int x = 0, y = 0, width = 0, height = 0;
     zp_window_windowed_rect(d->window, &x, &y, &width, &height);
     d->stopped = true;
+    zv_set_filter_options(nullptr);
     if (width > 0 && height > 0) {
         zcfg_set_int(d->options.window_width, width);
         zcfg_set_int(d->options.window_height, height);

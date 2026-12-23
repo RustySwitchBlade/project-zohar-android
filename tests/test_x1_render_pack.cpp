@@ -934,13 +934,22 @@ static void test_scene_archives(const std::filesystem::path &dir) {
     const std::vector<uint8_t> set = synthetic_set({rect});
     ZTEST_CHECK_EQ(set.size() % 64, 16);
     const std::vector<uint8_t> model = synthetic_model({{"door", tex0, clamp}});
-    /* A set that is no disc file, and one followed by bytes other than zeros. */
+    /* A clean XTX set that matches no standalone disc file (e.g. a translated texture patched
+     * inside a scene archive), and one followed by non-zero trailing bytes (refused). */
     rect.pixels.assign(64, 0x11223344u);
     const std::vector<uint8_t> stranger = synthetic_set({rect});
     std::vector<uint8_t> trailing = set;
     trailing.push_back(1);
     const std::vector<uint8_t> empty;
-    const std::vector<uint8_t> archive = synthetic_archive({&model, &set, &stranger, &trailing, &empty});
+    /* A patched model with no standalone disc file paired with an adjacent patched XTX in the
+     * archive, plus a patched model paired with an existing XTX in the archive. */
+    const x1::LexTex0 tex1 = {16, 1, x1::kPixelFormatCt32, 3, 3, 1, 0, 0, 0, 0, 0, 1};
+    TestRect rect1{8, 8, 1, 16, std::vector<uint32_t>(64, 0x55667788u)};
+    const std::vector<uint8_t> patched_model = synthetic_model({{"room_fr", tex1, clamp}});
+    const std::vector<uint8_t> patched_set = synthetic_set({rect1});
+    const std::vector<uint8_t> patched_model_reuse = synthetic_model({{"door_fr", tex0, clamp}});
+    const std::vector<uint8_t> archive = synthetic_archive(
+        {&model, &set, &stranger, &trailing, &empty, &patched_model, &patched_set, &patched_model_reuse});
 
     std::string main_path = (dir / "scenes.zpk").string();
     ZpkWriter *w = zpk_writer_create(main_path.c_str(), ZPK_KIND_MAIN, nullptr, 3);
@@ -957,9 +966,9 @@ static void test_scene_archives(const std::filesystem::path &dir) {
         fprintf(stderr, "note: %s\n", note.c_str());
     ZTEST_CHECK(r.notes.empty());
     ZTEST_CHECK_EQ(r.scene_archives, 1);
-    ZTEST_CHECK_EQ(r.archive_members, 5);
-    ZTEST_CHECK_EQ(r.archive_models, 1);
-    ZTEST_CHECK_EQ(r.archive_member_paths, 2); /* the model and its set */
+    ZTEST_CHECK_EQ(r.archive_members, 8);
+    ZTEST_CHECK_EQ(r.archive_models, 3);
+    ZTEST_CHECK_EQ(r.archive_member_paths, 6); /* #0, #1, #2 (fallback XTX), #5, #6, #7 (fallback models & XTX) */
 
     int error = 0;
     ZpkPack *pack = zpk_open(r.pack_path.c_str(), &error);
@@ -967,8 +976,10 @@ static void test_scene_archives(const std::filesystem::path &dir) {
     if (!pack)
         return;
     std::vector<uint8_t> bytes, other;
-    uint8_t key[16], other_key[16], set_key[16];
+    uint8_t key[16], other_key[16], set_key[16], stranger_key[16], patched_set_key[16];
     x1::content_key(set.data(), set.size(), set_key);
+    x1::content_key(stranger.data(), stranger.size(), stranger_key);
+    x1::content_key(patched_set.data(), patched_set.size(), patched_set_key);
     /* The padded copy of the set names the twin of the file. */
     ZTEST_CHECK(read_twin(pack, "data\\scene\\cf0001.a#1", bytes, key));
     ZTEST_CHECK(std::memcmp(key, set_key, 16) == 0);
@@ -979,9 +990,24 @@ static void test_scene_archives(const std::filesystem::path &dir) {
     std::string why;
     ZTEST_CHECK(x1::parse_model_twin(bytes.data(), bytes.size(), model_view, why));
     ZTEST_CHECK(model_view.bindings.size() == 1 && std::memcmp(model_view.bindings[0].set_key, set_key, 16) == 0);
-    ZTEST_CHECK(!read_twin(pack, "data\\scene\\cf0001.a#2", bytes, key));
+    /* Clean unmatched XTX gets a fallback twin; non-zero trailing bytes and empty member do not. */
+    ZTEST_CHECK(read_twin(pack, "data\\scene\\cf0001.a#2", bytes, key));
+    ZTEST_CHECK(std::memcmp(key, stranger_key, 16) == 0);
     ZTEST_CHECK(!read_twin(pack, "data\\scene\\cf0001.a#3", bytes, key));
     ZTEST_CHECK(!read_twin(pack, "data\\scene\\cf0001.a#4", bytes, key));
+    /* Patched model #5 and adjacent patched set #6 both get fallback twins and bind together. */
+    ZTEST_CHECK(read_twin(pack, "data\\scene\\cf0001.a#6", bytes, key));
+    ZTEST_CHECK(std::memcmp(key, patched_set_key, 16) == 0);
+    ZTEST_CHECK(read_twin(pack, "data\\scene\\cf0001.a#5", bytes, key));
+    ZTEST_CHECK(x1::parse_model_twin(bytes.data(), bytes.size(), model_view, why));
+    ZTEST_CHECK(model_view.bindings.size() == 1 &&
+                std::memcmp(model_view.bindings[0].set_key, patched_set_key, 16) == 0);
+    /* Patched model #7 binds to an existing XTX in the archive that covers its texture window. */
+    ZTEST_CHECK(read_twin(pack, "data\\scene\\cf0001.a#7", bytes, key));
+    ZTEST_CHECK(x1::parse_model_twin(bytes.data(), bytes.size(), model_view, why));
+    ZTEST_CHECK(model_view.bindings.size() == 1 &&
+                (std::memcmp(model_view.bindings[0].set_key, set_key, 16) == 0 ||
+                 std::memcmp(model_view.bindings[0].set_key, stranger_key, 16) == 0));
     zpk_close(pack);
 }
 

@@ -126,6 +126,7 @@ void image_reserve(const Chunk &c, uint32_t &storage, uint32_t &buffer_width_pix
 /* A texture set made of the uploads of an effect file's images and palettes. */
 class EffectSource : public zgc::TextureSetSource {
   public:
+    EffectSource() : zgc::TextureSetSource(kMemoryWords) {}
     bool load(const uint8_t *data, size_t size, std::string &error);
     const std::vector<Entry> &entries() const { return entries_; }
 
@@ -134,9 +135,7 @@ class EffectSource : public zgc::TextureSetSource {
 };
 
 bool EffectSource::load(const uint8_t *data, size_t size, std::string &error) {
-    memory_ = zgc::TextureMemory(kMemoryWords);
-    written_.assign(memory_.word_count() / zgc::TextureMemory::kWordsPerBlock, 0);
-    uploads_.clear();
+    reset();
     entries_.clear();
     std::vector<Chunk> chunks;
     size_t extent = 0;
@@ -185,14 +184,13 @@ bool EffectSource::load(const uint8_t *data, size_t size, std::string &error) {
             if (room < static_cast<size_t>(width) * height * 4) {
                 e.problem = "the chunk is shorter than its colors";
             } else {
-                std::vector<uint32_t> colors(static_cast<size_t>(width) * height);
-                for (size_t i = 0; i < colors.size(); i++)
+                uint32_t colors[256];
+                const size_t color_count = static_cast<size_t>(width) * height;
+                for (size_t i = 0; i < color_count; i++)
                     colors[i] = get_u32(pixels + i * 4);
-                if (!memory_.write_rect_ct32(static_cast<uint32_t>(base), 1, width, height, colors.data()))
+                if (!memory_.write_rect_ct32(static_cast<uint32_t>(base), 1, width, height, colors, written_.data(),
+                                             &dirty_blocks_))
                     e.problem = "the upload reaches outside the texture memory";
-                for (uint32_t y = 0; y < height; y++)
-                    for (uint32_t x = 0; x < width; x++)
-                        mark(static_cast<uint32_t>(base) + zgc::place_ct32(1, x, y).word);
                 uploads_.push_back({e.block, 1, width, height, zgc::kPixelFormatCt32});
             }
         } else if ((e.bits != 4 && e.bits != 8) || e.width == 0 || e.height == 0 || e.width > 1024 || e.height > 1024) {
@@ -201,24 +199,13 @@ bool EffectSource::load(const uint8_t *data, size_t size, std::string &error) {
             e.problem = "the chunk is shorter than its pixels";
         } else {
             const bool four_bit = e.bits == 4;
-            uint32_t *words = memory_.words();
-            for (uint32_t y = 0; y < e.height && e.problem.empty(); y++) {
-                for (uint32_t x = 0; x < e.width; x++) {
-                    size_t n = static_cast<size_t>(y) * e.width + x;
-                    /* In a byte of 4-bit pixels the low half is the left pixel. */
-                    uint32_t index = four_bit ? (pixels[n / 2] >> ((n & 1) * 4)) & 15u : pixels[n];
-                    zgc::TexelPlace place =
-                        four_bit ? zgc::place_t4(upload_buffer_width, x, y) : zgc::place_t8(upload_buffer_width, x, y);
-                    uint64_t at = base + place.word;
-                    if (at >= memory_.word_count()) {
-                        e.problem = "the upload reaches outside the texture memory";
-                        break;
-                    }
-                    uint32_t mask = (four_bit ? 15u : 255u) << place.shift;
-                    words[at] = (words[at] & ~mask) | index << place.shift;
-                    mark(static_cast<uint32_t>(at));
-                }
-            }
+            const bool ok = four_bit
+                                ? memory_.write_rect_t4(e.block, upload_buffer_width, e.width, e.height, pixels,
+                                                        written_.data(), &dirty_blocks_)
+                                : memory_.write_rect_t8(e.block, upload_buffer_width, e.width, e.height, pixels,
+                                                        written_.data(), &dirty_blocks_);
+            if (!ok)
+                e.problem = "the upload reaches outside the texture memory";
             uploads_.push_back({e.block, upload_buffer_width, e.width, e.height,
                                 four_bit ? zgc::kPixelFormatT4 : zgc::kPixelFormatT8});
         }
@@ -427,7 +414,7 @@ void effect_windows(const EffectSource &source, const std::vector<EffectPair> &p
 bool build_effect_twin(const uint8_t *data, size_t size, const std::vector<EffectPair> &common, uint32_t area_block,
                        std::vector<uint8_t> &twin, EffectTwinReport &report, std::string &error) {
     twin.clear();
-    EffectSource source;
+    thread_local EffectSource source;
     if (!source.load(data, size, error))
         return false;
     report.chunks = source.entries().size();

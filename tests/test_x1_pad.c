@@ -2,7 +2,9 @@
  * game's record follow a scripted input sequence. */
 #include "shared.h"
 #include "main/xgl_pad.h"
+#include "main/xgl_thread.h"
 #include "zohar/zi.h"
+#include "zohar/zstep.h"
 
 #undef printf
 
@@ -33,8 +35,20 @@ static void frame(void) {
     x1_xglPadRead();
 }
 
+static int render_frame(void) {
+    int tick;
+
+    zi_frame_advance();
+    x1_xglStepRound();
+    tick = x1_xglStepRoundTick();
+    if (tick)
+        x1_xglPadRead();
+    x1_xglPadFrameRead();
+    return tick;
+}
+
 /* Button bits of the game's record. */
-enum { GAME_CROSS = 0x0040, GAME_UP = 0x1000, GAME_START = 0x0800, GAME_L2 = 0x0001 };
+enum { GAME_CROSS = 0x0040, GAME_UP = 0x1000, GAME_RIGHT = 0x2000, GAME_START = 0x0800, GAME_L2 = 0x0001 };
 
 int main(void) {
     zi_init();
@@ -99,6 +113,82 @@ int main(void) {
     pad->actuator[1] = 200;
     frame();
     CHECK(pad->actuator[0] == 0 && pad->actuator[1] == 0);
+
+    /* Release the gamepad inputs before testing high-FPS frame-pad consumption. */
+    event(ZP_EVENT_GAMEPAD_AXIS, 9, 0, 0);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 9, 6, 0);
+    event(ZP_EVENT_GAMEPAD_AXIS, 9, 4, 0);
+    zstep_set_rates(30000, 120000);
+    x1_xglSleepFrame();
+    /* Advance until both x1_PadData and x1_PadFrame are ready and aligned on a logic tick. */
+    for (int i = 0; i < 16; i++)
+        render_frame();
+    while (!render_frame())
+        ;
+    CHECK(x1_PadFrame[0].setup_state == 0xff);
+    CHECK(pad->buttons == 0 && pad->directions == 0);
+
+    /* 1. Consumed on a between-tick frame and still held at the next logic tick: must not
+     *    re-trigger as a rising edge on x1_PadData. */
+    event(ZP_EVENT_KEY_DOWN, 29, 0, 0);
+    CHECK(render_frame() == 0);
+    CHECK(x1_PadFrame[0].pressed == GAME_CROSS);
+    CHECK(x1_PadFrame[0].direction_pressed == GAME_CROSS);
+    x1_xglPadFrameTaken(0, GAME_CROSS, GAME_CROSS);
+    while (!render_frame())
+        ;
+    CHECK(pad->buttons == GAME_CROSS);
+    CHECK(pad->directions == GAME_CROSS);
+    CHECK(pad->pressed == 0 && pad->repeated == 0);
+    CHECK(pad->direction_pressed == 0 && pad->direction_repeated == 0);
+    event(ZP_EVENT_KEY_UP, 29, 0, 0);
+    while (!render_frame())
+        ;
+    CHECK(pad->buttons == 0 && pad->directions == 0);
+
+    /* 2. Consumed on a between-tick frame, released before the logic tick, then pressed again
+     *    right on the logic tick: the fresh press must still register. */
+    event(ZP_EVENT_KEY_DOWN, 29, 0, 0);
+    CHECK(render_frame() == 0);
+    x1_xglPadFrameTaken(0, GAME_CROSS, GAME_CROSS);
+    event(ZP_EVENT_KEY_UP, 29, 0, 0);
+    CHECK(render_frame() == 0);
+    CHECK(render_frame() == 0);
+    event(ZP_EVENT_KEY_DOWN, 29, 0, 0);
+    CHECK(render_frame() == 1);
+    CHECK(pad->pressed == GAME_CROSS && pad->repeated == GAME_CROSS);
+    CHECK(pad->direction_pressed == GAME_CROSS && pad->direction_repeated == GAME_CROSS);
+    event(ZP_EVENT_KEY_UP, 29, 0, 0);
+    while (!render_frame())
+        ;
+
+    /* 3. Consuming one button leaves another button held into the logic tick untouched. */
+    event(ZP_EVENT_KEY_DOWN, 29, 0, 0);
+    event(ZP_EVENT_KEY_DOWN, 82, 0, 0);
+    CHECK(render_frame() == 0);
+    x1_xglPadFrameTaken(0, GAME_CROSS, GAME_CROSS);
+    while (!render_frame())
+        ;
+    CHECK(pad->buttons == (GAME_CROSS | GAME_UP));
+    CHECK(pad->pressed == GAME_UP && pad->repeated == GAME_UP);
+    CHECK(pad->direction_pressed == GAME_UP && pad->direction_repeated == GAME_UP);
+    event(ZP_EVENT_KEY_UP, 29, 0, 0);
+    event(ZP_EVENT_KEY_UP, 82, 0, 0);
+    while (!render_frame())
+        ;
+
+    /* 4. Analog stick direction consumed on a between-tick frame and held into the logic tick. */
+    event(ZP_EVENT_GAMEPAD_AXIS, 9, 0, 32767);
+    CHECK(render_frame() == 0);
+    CHECK(x1_PadFrame[0].buttons == 0);
+    CHECK(x1_PadFrame[0].direction_pressed == GAME_RIGHT);
+    x1_xglPadFrameTaken(0, 0, GAME_RIGHT);
+    while (!render_frame())
+        ;
+    CHECK(pad->directions == GAME_RIGHT);
+    CHECK(pad->direction_pressed == 0 && pad->direction_repeated == 0);
+    event(ZP_EVENT_GAMEPAD_AXIS, 9, 0, 0);
+    zstep_set_rates(30000, 30000);
 
     printf("pad module: %d failures\n", failures);
     return failures ? 1 : 0;

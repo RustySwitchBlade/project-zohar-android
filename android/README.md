@@ -68,4 +68,5 @@ adb logcat -s zohar SDL
 - Known to be missing:
   - **Choosing a disc on the device.** The system's file chooser gives a `content:` address, which the converter cannot open yet. Convert on the computer.
   - **Movies.** The movie decoding library (FFmpeg) is not built for Android yet: movies are skipped.
+  - **Achievements and the check for a new release.** Both need the network, which the package has no permission to use, and the releases found would be the ones for a computer. Their settings are hidden.
   - **The launcher's artwork runs** (hidden runs of the game that take pictures) are left out.

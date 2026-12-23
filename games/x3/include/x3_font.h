@@ -6,10 +6,11 @@
  * first) at +0x78400. A glyph texel holds four 2-bit levels, one per palette: palette p gives
  * texel t the colour colors[(t >> 2p) & 3]. The marks are drawn in palette 0, a set pixel being
  * level 3 (all levels set). The sheets are built directly from the bytes the game read, again
- * after a new font or new colours, and uploaded through zr_image_update_twin under mnu\us\font1.bin
- * (indices 0..3 for the four palette glyph sheets and 4 for the mark sheet) so texture dumping
- * and PNG texture replacement apply. Colours are words of the original (red in the low byte,
- * alpha on the original scale in the high byte). */
+ * after a new font or new colours, and uploaded under mnu\us\font1.bin (indices 0..3 for the four
+ * palette glyph sheets via zr_image_update_twin_padded so replacements and dumps use the unpadded
+ * 640 x 768 layout matching the ZFN1 font twin while the GPU atlas keeps a 1-texel clamp border per
+ * cell at 704 x 832; index 4 for the 512 x 32 mark sheet via zr_image_update_twin). Colours are
+ * words of the original (red in the low byte, alpha on the original scale in the high byte). */
 #ifndef X3_FONT_H
 #define X3_FONT_H
 

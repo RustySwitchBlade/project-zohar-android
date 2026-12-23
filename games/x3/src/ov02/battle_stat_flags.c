@@ -13,6 +13,8 @@
 #include "ov02/battle_action_state.h"
 #include "ov02/battle_sef.h"
 #include "ov02/battle_data_records.h"
+#include "main/battle_shared.h"
+#include "x3_cheats.h"
 
 /* The stat codes start at STAT_CODE_BASE; statNumber is the index from it. */
 #define STAT_CODE_BASE 0x7A
@@ -80,10 +82,23 @@ void x3_calcStatSet(BattleUnit *battleUnit, s32 row, s32 statMask) {
     }
 }
 
+static int x3_cheat_is_party_stat_unit(const BattleUnit *battleUnit) {
+    return battleUnit != 0 && battleUnit->stats != 0 && battleUnit->stats->lookupKey > 0 &&
+           battleUnit->stats->lookupKey < BATTLE_UNIT_COUNT;
+}
+
 /* Stores the turns of bit bitIndex in row, unless a guard of the bit keeps the old value. */
 void x3_calcStatSetBit(BattleUnit *battleUnit, s32 row, s32 statMask, s32 bitIndex) {
     s16 turns;
 
+    if (row == 0 && x3_cheat_is_party_stat_unit(battleUnit)) {
+        if (x3_cheat_no_damage() && (bitIndex == 12 || bitIndex == 14)) {
+            return;
+        }
+        if (x3_cheat_no_break() && bitIndex == 0) {
+            return;
+        }
+    }
     if (row == 0) {
         if (statMask == 0x2000) {
             if ((battleUnit->stats->motionFlags & 3) == 0) {
@@ -188,6 +203,9 @@ void x3_unitRollRandomStat(BattleUnit *battleUnit) {
     BattleUnitCommand command;
 
     if (x3_calcStatGet(battleUnit, 0, 0x1000) == 1) {
+        if (x3_cheat_no_damage() && x3_cheat_is_party_stat_unit(battleUnit)) {
+            return;
+        }
         command.command = 0x18;
         x3_unitCommandQueuePush(battleUnit, &command);
         battleUnit->targetingFlags |= BATTLE_UNIT_COMMAND_ACTIVE;
@@ -243,6 +261,10 @@ void x3_unitTurnEndDrains(BattleUnit *battleUnit, CombatTarget *attackTarget) {
     }
     if (x3_calcStatGet(battleUnit, 1, 0x800000) != 0) {
         battleUnit->stats->magDefence += 5;
+    }
+    if (damage > 0 && x3_cheat_no_damage() && battleUnit != 0 && battleUnit->stats != 0 &&
+        battleUnit->stats->lookupKey > 0 && battleUnit->stats->lookupKey < BATTLE_UNIT_COUNT) {
+        damage = 0;
     }
     if (damage != 0) {
         if (damage >= battleUnit->stats->hp) {

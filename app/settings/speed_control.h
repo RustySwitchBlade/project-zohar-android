@@ -39,8 +39,10 @@ struct SpeedOptions {
     ZcfgOption *mode = nullptr;      /* speed.fast_forward.mode: hold or toggle */
     ZcfgOption *indicator = nullptr; /* speed.fast_forward.indicator: the mark on the picture */
     ZcfgOption *battle = nullptr;    /* speed.battle: off, 1.5, 2, 3 or 4 */
+    ZcfgOption *audio = nullptr;     /* speed.audio: cutscenes, fast_forward or always */
 };
 enum { SPEED_MODE_HOLD = 0, SPEED_MODE_TOGGLE = 1 };
+enum { SPEED_AUDIO_CUTSCENES = 0, SPEED_AUDIO_FAST_FORWARD = 1, SPEED_AUDIO_ALWAYS = 2 };
 
 /* Registers the options (once per registry) and their interface strings. */
 void speed_register_options(ZcfgRegistry *r, SpeedOptions *out);
@@ -67,6 +69,7 @@ struct SpeedStart {
     SpeedOptions options;
     const ZGameModule *game = nullptr; /* for in_battle, may be null */
     ZrContext *render = nullptr;       /* its present interval follows the speed, may be null */
+    ZpWindow *window = nullptr;        /* its display's refresh rate caps present pace, may be null */
     int log = 0;
     /* The player's layers work. False in a deterministic run and in a recording. */
     bool player_layers = false;
@@ -84,6 +87,10 @@ void speed_fast_forward_control(bool down);
  * works out the speed of the three layers and sets the frame clock's speed and the present
  * interval that goes with it. */
 void speed_control_turn();
+
+/* The window moved to another display or display refresh rates changed: re-query the window's
+ * display refresh rate the next time the fast-forward present interval is computed. */
+void speed_on_display_changed();
 
 /* The debug layer. percent 0 or ZRT_SPEED_NORMAL asks for none. Applied at once. */
 void speed_set_debug(int percent);

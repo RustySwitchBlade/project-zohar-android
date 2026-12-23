@@ -9,6 +9,7 @@ namespace x2 {
 
 using zgc::is_txy;
 using zgc::txy_set_key;
+using zgc::txy_set_key_from_file_key;
 using zgc::txy_windows;
 using zgc::TxyFile;
 using zgc::TxyLevelRequest;

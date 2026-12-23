@@ -14,6 +14,13 @@
 #include "main/msg_window_scroll.h"
 #include "main/msg_window_advance.h"
 #include "main/timecode_hms.h"
+#include "x2_frame.h"
+#include "x2_quick_heal.h"
+
+static int x2_msgFastTextOn(void) {
+    const ZGameRunArgs *session = x2_frame_session();
+    return session != 0 && session->fast_text_on != 0 && session->fast_text_on(session->service_user);
+}
 
 /* Message-system state. msgWindow is the window object, msgChoice the choice
  * object and msgPanel the panel object; the init, close and show functions
@@ -38,6 +45,7 @@ void x2_msgStateReset(void) {
     x2_msgSlotIndex = -1;
     x2_msgChoiceTimer = 0;
     x2_talkStateReset();
+    x2_quick_heal_dialog_reset();
 }
 
 /* Same reset as msgStateReset, and the panel object is initialised too. */
@@ -51,6 +59,7 @@ void x2_msgResetAll(void) {
     x2_msgSlotIndex = -1;
     x2_msgChoiceTimer = 0;
     x2_talkStateReset();
+    x2_quick_heal_dialog_reset();
 }
 
 void x2_msgGameFlagClearUnlessKept(void) {
@@ -109,18 +118,22 @@ void x2_msgUpdate(void) {
     if (x2_msgWindowCurrentStatus(&x2_msgWindow) == 2) {
         return;
     }
-    if ((x2_PadData[0].pressed & PAD_CIRCLE) && x2_msgSlotTestCurrent(MSG_SLOT_NO_CIRCLE) == 0) {
-        if (x2_msgWindowTestCurrentFlags(&x2_msgWindow, MSG_WINDOW_SCANNING) == 1) {
-            x2_msgWindowSeekToWindowEnd(&x2_msgWindow);
-        } else if (x2_msgWindowHasMore()) {
-            if (x2_msgWindowBusy() == 0) {
-                x2_msgWindowAdvanceCurrent(&x2_msgWindow, 1);
-                x2_msgWindowStartScan(&x2_msgWindow);
+    if (x2_PadData[0].pressed & PAD_CIRCLE) {
+        if (x2_msgSlotTestCurrent(MSG_SLOT_NO_CIRCLE) == 0) {
+            if (x2_msgWindowTestCurrentFlags(&x2_msgWindow, MSG_WINDOW_SCANNING) == 1) {
+                x2_msgWindowSeekToWindowEnd(&x2_msgWindow);
+            } else if (x2_msgWindowHasMore()) {
+                if (x2_msgWindowBusy() == 0) {
+                    x2_msgWindowAdvanceCurrent(&x2_msgWindow, 1);
+                    x2_msgWindowStartScan(&x2_msgWindow);
+                }
+            } else if (x2_msgWindowInUse() == 1 && x2_msgWindowBusy() == 0) {
+                x2_msgGameFlagClearUnlessKept();
+                x2_msgWindowCloseCurrent(&x2_msgWindow);
+                x2_msgSlotIndex--;
             }
-        } else if (x2_msgWindowInUse() == 1 && x2_msgWindowBusy() == 0) {
-            x2_msgGameFlagClearUnlessKept();
-            x2_msgWindowCloseCurrent(&x2_msgWindow);
-            x2_msgSlotIndex--;
+        } else if (x2_msgFastTextOn() && x2_msgWindowTestCurrentFlags(&x2_msgWindow, MSG_WINDOW_SCANNING) == 1) {
+            x2_msgWindowSeekToWindowEnd(&x2_msgWindow);
         }
     }
     if (x2_msgSlotTestCurrent(MSG_SLOT_CROSS_CLOSES) && x2_msgWindowTestCurrentFlags(&x2_msgWindow, MSG_WINDOW_OPENING) == 0 &&

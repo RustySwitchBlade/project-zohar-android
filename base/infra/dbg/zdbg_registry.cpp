@@ -327,14 +327,15 @@ const char *text_of(const char *key_or_text) {
 }
 
 int group_rank(const std::string &group) {
-    static const char *const kOrder[] = {ZDBG_GROUP_TEST,     ZDBG_GROUP_PROBLEMS, ZDBG_GROUP_STATE,
-                                         ZDBG_GROUP_SOUND,    ZDBG_GROUP_GRAPHICS, ZDBG_GROUP_SCRIPTS,
-                                         ZDBG_GROUP_PROGRAM};
-    for (int i = 0; i < 7; i++) {
+    static const char *const kOrder[] = {ZDBG_GROUP_CHEATS,   ZDBG_GROUP_TEST,     ZDBG_GROUP_PROBLEMS,
+                                         ZDBG_GROUP_STATE,    ZDBG_GROUP_SOUND,    ZDBG_GROUP_GRAPHICS,
+                                         ZDBG_GROUP_SCRIPTS,  ZDBG_GROUP_PROGRAM};
+    const int count = static_cast<int>(sizeof(kOrder) / sizeof(kOrder[0]));
+    for (int i = 0; i < count; i++) {
         if (group == kOrder[i])
             return i;
     }
-    return 7;
+    return count;
 }
 
 } // namespace zdbg_registry
@@ -622,6 +623,12 @@ int zdbg_session_changes(void) {
     Registry &r = registry();
     std::lock_guard<std::mutex> lock(r.mutex);
     return r.changes;
+}
+
+void zdbg_note_session_change(void) {
+    Registry &r = registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    r.changes++;
 }
 
 void zdbg_set_game_changes_allowed(bool allowed) {

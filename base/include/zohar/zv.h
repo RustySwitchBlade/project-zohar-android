@@ -28,6 +28,24 @@ typedef struct ZvOpenParams {
 
 /* True when the program was built with the movie decoding library. */
 bool zv_available(void);
+
+/* Optional post-processing of decoded movie frames before RGBA conversion (video.fmv_*).
+ * Thread-safe: takes effect on the next picture converted. All options default to off so the
+ * original decoding stays untouched unless the player turns them on. */
+enum {
+    ZV_DEBLOCK_OFF = 0,
+    ZV_DEBLOCK_LIGHT = 1,  /* 8x8 luma and 4x4 chroma block-boundary deblocking */
+    ZV_DEBLOCK_STRONG = 2, /* 8x8 + 16x16 luma, 4x4 + 8x8 chroma, and flat-gradient debanding */
+    ZV_DEBLOCK_COUNT = 3
+};
+
+typedef struct ZvFilterOptions {
+    int chroma_smoothing; /* 0: nearest chroma (original), 1: luma-guided bilateral chroma smoothing */
+    int deblocking;       /* ZV_DEBLOCK_ */
+} ZvFilterOptions;
+
+void zv_set_filter_options(const ZvFilterOptions *options);
+void zv_filter_options(ZvFilterOptions *out);
 /* Takes the file: zv_close closes it. Returns null when the file is not a movie this build reads. */
 ZvMovie *zv_open(ZfsFile *file, const ZvOpenParams *params);
 /* The same for a movie whose bytes are in memory. The bytes are not copied: they must stay

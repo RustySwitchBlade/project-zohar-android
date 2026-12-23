@@ -17,7 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <map>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -264,7 +264,7 @@ struct ZrGpuStyled {
     WGPUBindGroupLayout common_layout = nullptr, texture_layout = nullptr;
     WGPUPipelineLayout pipeline_layout = nullptr;
     WGPUSampler sampler_repeat = nullptr, sampler_clamp = nullptr;
-    std::map<uint64_t, WGPURenderPipeline> pipelines;
+    std::unordered_map<uint64_t, WGPURenderPipeline> pipelines;
     Target white;
 
     WGPUBuffer uniforms = nullptr;
@@ -297,8 +297,7 @@ struct ZrGpuStyled {
     bool stencil_cleared = false;
     uint32_t stencil_value = 0;
     WGPUTextureFormat target_format = WGPUTextureFormat_Undefined;
-    std::vector<WGPUBindGroup> frame_groups; /* of the list's textures, released after the recording */
-    std::map<WGPUTextureView, WGPUBindGroup> group_of;
+    std::unordered_map<WGPUTextureView, WGPUBindGroup> group_of;
     float projection[16];
 
     WGPURenderPipeline pipeline(Prog prog, Stencil stencil, Blend blend, Kind kind);
@@ -542,7 +541,6 @@ WGPUBindGroup ZrGpuStyled::texture_group(WGPUTextureView view) {
     desc.entries = &entry;
     WGPUBindGroup group = wgpuDeviceCreateBindGroup(device, &desc);
     group_of[view] = group;
-    frame_groups.push_back(group);
     return group;
 }
 
@@ -1034,6 +1032,9 @@ void zr_gpu_styled_destroy(ZrGpuStyled *s) {
     if (!s)
         return;
     zr_gpu_styled_rest(s);
+    for (auto &entry : s->group_of)
+        wgpuBindGroupRelease(entry.second);
+    s->group_of.clear();
     s->free_target(s->white);
     for (auto &entry : s->pipelines)
         wgpuRenderPipelineRelease(entry.second);
@@ -1085,12 +1086,25 @@ void zr_gpu_styled_trim(ZrGpuStyled *s) {
     if (!s)
         return;
     zr_gpu_styled_rest(s);
+    for (auto &entry : s->group_of)
+        wgpuBindGroupRelease(entry.second);
+    s->group_of.clear();
     if (s->vertices)
         wgpuBufferRelease(s->vertices);
     if (s->indices)
         wgpuBufferRelease(s->indices);
     s->vertices = s->indices = nullptr;
     s->vertex_capacity = s->index_capacity = 0;
+}
+
+void zr_gpu_styled_forget_texture(ZrGpuStyled *s, WGPUTextureView view) {
+    if (!s || !view)
+        return;
+    auto it = s->group_of.find(view);
+    if (it != s->group_of.end()) {
+        wgpuBindGroupRelease(it->second);
+        s->group_of.erase(it);
+    }
 }
 
 /* The list's triangles for the commands that follow. */
@@ -1120,10 +1134,6 @@ static void begin_list(ZrGpuStyled *s, WGPUCommandEncoder encoder, const ZrGpuSt
 static void end_list(ZrGpuStyled *s) {
     if (!s->uniform_data.empty())
         wgpuQueueWriteBuffer(s->queue, s->uniforms, 0, s->uniform_data.data(), s->uniform_data.size());
-    for (WGPUBindGroup group : s->frame_groups)
-        wgpuBindGroupRelease(group);
-    s->frame_groups.clear();
-    s->group_of.clear();
     s->encoder = nullptr;
 }
 

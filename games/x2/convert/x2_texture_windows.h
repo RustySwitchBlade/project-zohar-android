@@ -21,6 +21,10 @@
 
 namespace x2 {
 
+/* Raised with every change of the table or of the packed texture sets built alongside it, so
+ * that the render packs built before it are built again. */
+const int kTextureWindowsRevision = 1;
+
 /* Appends the windows of the set at path (a game path, with its separators as the pack has
  * them) to the list. */
 void texture_set_windows(const std::string &path, std::vector<zgc::TextureWindow> &windows);

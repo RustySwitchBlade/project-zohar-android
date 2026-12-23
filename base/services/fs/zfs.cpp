@@ -19,18 +19,37 @@
 #include <system_error>
 #include <thread>
 #include <memory>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
+#include <io.h>
+#include <sys/stat.h>
 #define zfs_fseek _fseeki64
 #define zfs_ftell _ftelli64
 #else
+#include <sys/stat.h>
+#include <unistd.h>
 #define zfs_fseek fseeko
 #define zfs_ftell ftello
 #endif
 
 namespace {
+
+struct StringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+    size_t operator()(const std::string &s) const noexcept { return std::hash<std::string_view>{}(s); }
+    size_t operator()(const char *s) const noexcept { return std::hash<std::string_view>{}(s); }
+};
+
+struct StringEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+};
+
+using LooseMap = std::unordered_map<std::string, std::string, StringHash, StringEqual>;
 
 struct Mount {
     int priority = 0;
@@ -39,27 +58,117 @@ struct Mount {
     std::string folder;
     uint32_t flags = 0;
     /* A mount of loose files by a table (zfs_mount_files): key to the file on disk. */
-    std::shared_ptr<const std::unordered_map<std::string, std::string>> table;
+    std::shared_ptr<const LooseMap> table;
+    /* Pre-indexed files of a folder mount: normalized relative key (with '/') to disk path. */
+    std::shared_ptr<const LooseMap> folder_index;
 
-    /* The file on disk of a key in a folder or a table mount, empty when the mount cannot hold it. */
-    std::string loose_path(const char *game_path) const {
+    /* Returns the disk path pointer if this pre-indexed table/override mount holds game_path, or
+     * computes a dynamic disk path into dynamic_out for unindexed zfs_mount_folder mounts. */
+    const std::string *find_loose(const char *game_path, std::string &dynamic_out) const {
         if (table) {
-            auto at = table->find(game_path);
-            return at == table->end() ? std::string() : at->second;
+            auto at = table->find(std::string_view(game_path));
+            return at == table->end() ? nullptr : &at->second;
         }
         /* A key may not climb out of the folder. */
         if (std::strstr(game_path, ".."))
-            return std::string();
-        std::string path = folder;
-        for (const char *p = game_path; *p; p++) {
-            if ((*p == '\\' && (flags & ZFS_FOLDER_SLASHES)) || (*p == ':' && (flags & ZFS_FOLDER_COLON_FOLDERS)))
-                path += '/';
-            else
-                path += *p;
+            return nullptr;
+        const size_t len = std::strlen(game_path);
+        const bool slashes = (flags & ZFS_FOLDER_SLASHES) != 0;
+        const bool colons = (flags & ZFS_FOLDER_COLON_FOLDERS) != 0;
+        if (folder_index) {
+            if (folder_index->empty())
+                return nullptr;
+#if !defined(_WIN32) && !defined(__APPLE__)
+            if (!slashes && !colons) {
+                auto at = folder_index->find(std::string_view(game_path, len));
+                return at == folder_index->end() ? nullptr : &at->second;
+            }
+#endif
+            char stack_buf[1024];
+            std::string heap_buf;
+            char *dst = stack_buf;
+            if (len > sizeof(stack_buf)) {
+                heap_buf.resize(len);
+                dst = heap_buf.data();
+            }
+            for (size_t i = 0; i < len; i++) {
+                char c = game_path[i];
+                if ((c == '\\' && slashes) || (c == ':' && colons))
+                    c = '/';
+#if defined(_WIN32) || defined(__APPLE__)
+                else
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+#endif
+                dst[i] = c;
+            }
+            auto at = folder_index->find(std::string_view(dst, len));
+            return at == folder_index->end() ? nullptr : &at->second;
         }
-        return path;
+        if (folder.empty())
+            return nullptr;
+        dynamic_out.clear();
+        dynamic_out.reserve(folder.size() + len);
+        dynamic_out.append(folder);
+        for (size_t i = 0; i < len; i++) {
+            const char c = game_path[i];
+            dynamic_out.push_back(((c == '\\' && slashes) || (c == ':' && colons)) ? '/' : c);
+        }
+        return &dynamic_out;
     }
 };
+
+std::shared_ptr<LooseMap> index_folder(const std::string &folder) {
+    namespace stdfs = std::filesystem;
+    auto index = std::make_shared<LooseMap>();
+    std::error_code ec;
+    const stdfs::path root(folder);
+    if (!stdfs::is_directory(root, ec))
+        return index;
+    for (stdfs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry_ec;
+        if (!it->is_regular_file(entry_ec))
+            continue;
+        const stdfs::path full = it->path();
+        const stdfs::path rel = full.lexically_relative(root);
+        std::string key = rel.generic_string();
+        if (!key.empty()) {
+#if defined(_WIN32) || defined(__APPLE__)
+            for (char &c : key)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+#endif
+            (*index)[std::move(key)] = full.string();
+        }
+    }
+    return index;
+}
+
+bool open_regular_loose(const std::string &disk_path, std::FILE **out_file, int64_t *out_size) {
+    std::FILE *f = std::fopen(disk_path.c_str(), "rb");
+    if (!f)
+        return false;
+    bool regular = false;
+    int64_t size = 0;
+#ifdef _WIN32
+    struct __stat64 st;
+    if (_fstat64(_fileno(f), &st) == 0 && (st.st_mode & _S_IFMT) == _S_IFREG) {
+        regular = true;
+        size = st.st_size;
+    }
+#else
+    struct stat st;
+    if (fstat(fileno(f), &st) == 0 && S_ISREG(st.st_mode)) {
+        regular = true;
+        size = static_cast<int64_t>(st.st_size);
+    }
+#endif
+    if (!regular) {
+        std::fclose(f);
+        return false;
+    }
+    *out_file = f;
+    *out_size = size;
+    return true;
+}
 
 } // namespace
 
@@ -208,9 +317,11 @@ int zfs_mount_folder(ZfsSystem *fs, const char *folder, int priority, uint32_t f
     if (!m.folder.empty() && m.folder.back() != '/' && m.folder.back() != '\\')
         m.folder += '/';
     m.flags = flags;
+    /* Leave zfs_mount_folder unindexed so files added to the folder after mount remain visible;
+     * static mod folders mounted via zfs_mount_override are pre-indexed. */
     std::lock_guard<std::mutex> lock(fs->mounts_mutex);
     m.order = fs->next_order++;
-    fs->mounts.push_back(m);
+    fs->mounts.push_back(std::move(m));
     fs->sort_mounts();
     return Z_OK;
 }
@@ -225,12 +336,23 @@ int zfs_mount_override(ZfsSystem *fs, const char *path, int priority, ZfsOverrid
     ZfsOverrideInfo found = {};
     if (stdfs::is_directory(status)) {
         found.folder = true;
-        for (stdfs::recursive_directory_iterator it(where, ec), end; !ec && it != end; it.increment(ec))
-            found.entry_count += it->is_regular_file(ec) ? 1 : 0;
-        int result = zfs_mount_folder(fs, path, priority, ZFS_FOLDER_SLASHES | ZFS_FOLDER_COLON_FOLDERS);
-        if (result == Z_OK && info)
+        Mount m;
+        m.priority = priority;
+        m.folder = path;
+        if (!m.folder.empty() && m.folder.back() != '/' && m.folder.back() != '\\')
+            m.folder += '/';
+        m.flags = ZFS_FOLDER_SLASHES | ZFS_FOLDER_COLON_FOLDERS;
+        m.folder_index = index_folder(m.folder);
+        found.entry_count = m.folder_index->size();
+        {
+            std::lock_guard<std::mutex> lock(fs->mounts_mutex);
+            m.order = fs->next_order++;
+            fs->mounts.push_back(std::move(m));
+            fs->sort_mounts();
+        }
+        if (info)
             *info = found;
-        return result;
+        return Z_OK;
     }
     /* Every entry is checked against its content hash before the pack is mounted, so a damaged
      * override is refused whole instead of failing a read of the game later. */
@@ -239,8 +361,38 @@ int zfs_mount_override(ZfsSystem *fs, const char *path, int priority, ZfsOverrid
     if (!pack)
         return result;
     found.entry_count = zpk_entry_count(pack);
-    for (uint64_t i = 0; i < found.entry_count && result == Z_OK; i++)
-        result = zpk_verify_entry(pack, i);
+    if (found.entry_count > 1) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t thread_count =
+            std::min<size_t>(std::min<size_t>(hw ? hw : 4u, 16u), static_cast<size_t>(found.entry_count));
+        std::atomic<uint64_t> next_index{0};
+        std::atomic<int> first_error{Z_OK};
+        auto worker = [&]() {
+            for (;;) {
+                if (first_error.load(std::memory_order_relaxed) != Z_OK)
+                    return;
+                const uint64_t i = next_index.fetch_add(1, std::memory_order_relaxed);
+                if (i >= found.entry_count)
+                    return;
+                const int r = zpk_verify_entry(pack, i);
+                if (r != Z_OK) {
+                    int expected = Z_OK;
+                    first_error.compare_exchange_strong(expected, r, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(thread_count - 1);
+        for (size_t t = 1; t < thread_count; t++)
+            threads.emplace_back(worker);
+        worker();
+        for (std::thread &t : threads)
+            t.join();
+        result = first_error.load(std::memory_order_relaxed);
+    } else if (found.entry_count == 1) {
+        result = zpk_verify_entry(pack, 0);
+    }
     if (result != Z_OK) {
         zpk_close(pack);
         return result;
@@ -250,7 +402,7 @@ int zfs_mount_override(ZfsSystem *fs, const char *path, int priority, ZfsOverrid
     m.pack = pack;
     std::lock_guard<std::mutex> lock(fs->mounts_mutex);
     m.order = fs->next_order++;
-    fs->mounts.push_back(m);
+    fs->mounts.push_back(std::move(m));
     fs->sort_mounts();
     if (info)
         *info = found;
@@ -260,7 +412,8 @@ int zfs_mount_override(ZfsSystem *fs, const char *path, int priority, ZfsOverrid
 int zfs_mount_files(ZfsSystem *fs, const char *const *keys, const char *const *paths, size_t count, int priority) {
     if (!fs || (count && (!keys || !paths)))
         return Z_ERROR_INVALID_ARGUMENT;
-    auto table = std::make_shared<std::unordered_map<std::string, std::string>>();
+    auto table = std::make_shared<LooseMap>();
+    table->reserve(count);
     for (size_t i = 0; i < count; i++)
         (*table)[keys[i]] = paths[i];
     Mount m;
@@ -268,7 +421,7 @@ int zfs_mount_files(ZfsSystem *fs, const char *const *keys, const char *const *p
     m.table = std::move(table);
     std::lock_guard<std::mutex> lock(fs->mounts_mutex);
     m.order = fs->next_order++;
-    fs->mounts.push_back(m);
+    fs->mounts.push_back(std::move(m));
     fs->sort_mounts();
     return Z_OK;
 }
@@ -301,13 +454,15 @@ ZfsFile *zfs_open_layer(ZfsSystem *fs, const char *game_path, int depth) {
             file->flags = info.flags;
             return file;
         }
-        /* A loose file. A folder of the key's name is no file. */
-        const std::string path = m.loose_path(game_path);
-        std::error_code ec;
-        if (path.empty() || !std::filesystem::is_regular_file(path, ec))
+        /* A loose file. Pre-indexed table/override mounts avoid stat syscalls on misses;
+         * dynamic folder mounts probe directly and validate regular file + size via fstat/_fstat64. */
+        std::string dynamic_path;
+        const std::string *path = m.find_loose(game_path, dynamic_path);
+        if (!path)
             continue;
-        std::FILE *f = std::fopen(path.c_str(), "rb");
-        if (!f)
+        std::FILE *f = nullptr;
+        int64_t file_size = 0;
+        if (!open_regular_loose(*path, &f, &file_size))
             continue;
         if (depth-- > 0) {
             std::fclose(f);
@@ -316,8 +471,7 @@ ZfsFile *zfs_open_layer(ZfsSystem *fs, const char *game_path, int depth) {
         ZfsFile *file = new ZfsFile();
         file->fs = fs;
         file->loose = f;
-        zfs_fseek(f, 0, SEEK_END);
-        file->size = static_cast<int64_t>(zfs_ftell(f));
+        file->size = file_size;
         return file;
     }
     return nullptr;
@@ -333,9 +487,12 @@ bool zfs_mount_priority(ZfsSystem *fs, const char *game_path, int *priority) {
         if (m.pack) {
             found = zpk_find(m.pack, game_path, tag) >= 0;
         } else {
-            const std::string path = m.loose_path(game_path);
-            std::error_code ec;
-            found = !path.empty() && std::filesystem::is_regular_file(path, ec);
+            std::string dynamic_path;
+            const std::string *path = m.find_loose(game_path, dynamic_path);
+            if (path) {
+                std::error_code ec;
+                found = std::filesystem::is_regular_file(*path, ec);
+            }
         }
         if (found) {
             if (priority)
@@ -347,7 +504,6 @@ bool zfs_mount_priority(ZfsSystem *fs, const char *game_path, int *priority) {
 }
 
 bool zfs_has_extension(ZfsSystem *fs, const char *extension, int min_priority) {
-    namespace stdfs = std::filesystem;
     if (!fs || !extension || !*extension)
         return false;
     const size_t tail = std::strlen(extension);
@@ -379,11 +535,23 @@ bool zfs_has_extension(ZfsSystem *fs, const char *extension, int min_priority) {
                     return true;
             continue;
         }
-        std::error_code ec;
-        for (stdfs::recursive_directory_iterator it(m.folder, ec), end; !ec && it != end; it.increment(ec)) {
-            const std::string name = it->path().filename().string();
-            if (ends_with(name.c_str(), name.size()) && it->is_regular_file(ec))
-                return true;
+        if (m.folder_index) {
+            for (const auto &entry : *m.folder_index)
+                if (ends_with(entry.first.c_str(), entry.first.size()))
+                    return true;
+            continue;
+        }
+        if (!m.folder.empty()) {
+            namespace stdfs = std::filesystem;
+            std::error_code ec;
+            for (stdfs::recursive_directory_iterator it(m.folder, ec), end; !ec && it != end; it.increment(ec)) {
+                std::error_code entry_ec;
+                if (!it->is_regular_file(entry_ec))
+                    continue;
+                const std::string name = it->path().filename().string();
+                if (ends_with(name.c_str(), name.size()))
+                    return true;
+            }
         }
     }
     return false;

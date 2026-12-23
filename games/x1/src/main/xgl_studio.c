@@ -201,18 +201,24 @@ void x1_xglStudioEntry(void *argument) {
     x1_xglStudioInit();
     x1_xglStudioMainCameraInit();
     for (;;) {
-        if (x1_StudioEntrySkip == 0 && x1_xglStepRoundTick()) {
-            const float frame_dt = x1_StepFrameDt;
-            const int draw_tick = x1_StepDrawTick;
+        if (x1_StudioEntrySkip == 0) {
+            if (x1_xglStepRoundTick()) {
+                const float frame_dt = x1_StepFrameDt;
+                const int draw_tick = x1_StepDrawTick;
 
-            /* Studio entry runs once per logic frame before the control thread updates the
-             * frame globals for this round: advance travel cameras by one whole logic frame. */
-            x1_StepFrameDt = 1.0f;
-            x1_StepDrawTick = 1;
-            x1_xglStudioMainCameraMove();
-            x1_xglStudioMove();
-            x1_StepFrameDt = frame_dt;
-            x1_StepDrawTick = draw_tick;
+                /* Studio entry runs once per logic frame before the control thread updates the
+                 * frame globals for this round: advance travel cameras by one whole logic frame. */
+                x1_StepFrameDt = 1.0f;
+                x1_StepDrawTick = 1;
+                x1_xglStudioMainCameraMove();
+                x1_xglStudioMove();
+                x1_StepFrameDt = frame_dt;
+                x1_StepDrawTick = draw_tick;
+            } else {
+                /* On non-tick sub-frames, skip travel integration but keep active camera
+                 * screen/view matrices synchronized with any draw-run window or transform updates. */
+                x1_xglStudioFlushActiveCamera();
+            }
         }
         x1_xglYield();
     }

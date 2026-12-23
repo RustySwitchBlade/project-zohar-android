@@ -1,5 +1,8 @@
 #include "x2_texture_windows.h"
 
+#include <cctype>
+#include <cstring>
+
 namespace x2 {
 namespace {
 
@@ -175,19 +178,77 @@ const SetWindow kWindows[] = {
     {"yosikawa\\g2_02.xtx", 0, 16, kT8, 536, 240, 128},
     {"yosikawa\\g2_02.xtx", 0, 16, kT8, 540, 192, 144},
     {"omiya\\botan.xtx", 0, 16, kT8, 16, 64, 36},
-    {"iwase\\img\\citizen\\c01.xtx", 0, 16, kT8, 32, 128, 128},
     {"iwase\\img\\citizen\\ctz_alpha.xtx", 0, 16, kT8, 32, 128, 128},
-    {"iwase\\img\\item\\item00.xtx", 0, 16, kT8, 32, 128, 144},
     {"iwase\\img\\item\\item_alpha.xtx", 0, 16, kT8, 32, 128, 144},
     {"iwase\\img\\door\\door_alpha.xtx", 0, 16, kT8, 32, 80, 66},
 };
+
+struct NumberedWindow {
+    const char *prefix;
+    const char *suffix;
+    uint32_t base_block, buffer_width, pixel_format, palette_block, width, height;
+};
+
+/* Numbered texture sets sharing a window layout: <prefix><digits><suffix> (lowercase). */
+const NumberedWindow kNumberedWindows[] = {
+    /* The 50 citizen portraits (main/yg2path.c, iwase\img\citizen\c01.xtx .. c50.xtx), the 18
+     * segment item previews (main/ysegf.c, iwase\img\item\item00.xtx .. item17.xtx), and the 18
+     * packed segment door thumbnails (main/ysegf.c, iwase\img\door\doorimg.dat#0 .. #17). */
+    {"iwase\\img\\citizen\\c", ".xtx", 0, 16, kT8, 32, 128, 128},
+    {"iwase\\img\\item\\item", ".xtx", 0, 16, kT8, 32, 128, 144},
+    {"iwase\\img\\door\\doorimg.dat#", "", 0, 16, kT8, 32, 80, 66},
+};
 /* clang-format on */
+
+bool same_path(const std::string &path, const char *line) {
+    size_t i = 0;
+    for (; i < path.size() && line[i] != 0; i++) {
+        if (std::tolower(static_cast<unsigned char>(path[i])) != line[i])
+            return false;
+    }
+    return i == path.size() && line[i] == 0;
+}
+
+bool match_numbered_path(const std::string &path, const char *prefix, const char *suffix) {
+    const size_t prefix_len = std::strlen(prefix);
+    const size_t suffix_len = std::strlen(suffix);
+    if (path.size() <= prefix_len + suffix_len)
+        return false;
+    for (size_t i = 0; i < prefix_len; i++) {
+        if (std::tolower(static_cast<unsigned char>(path[i])) != prefix[i])
+            return false;
+    }
+    const size_t suffix_start = path.size() - suffix_len;
+    for (size_t i = prefix_len; i < suffix_start; i++) {
+        if (path[i] < '0' || path[i] > '9')
+            return false;
+    }
+    for (size_t i = 0; i < suffix_len; i++) {
+        if (std::tolower(static_cast<unsigned char>(path[suffix_start + i])) != suffix[i])
+            return false;
+    }
+    return true;
+}
 
 } // namespace
 
 void texture_set_windows(const std::string &path, std::vector<zgc::TextureWindow> &windows) {
     for (const SetWindow &line : kWindows) {
-        if (path != line.path)
+        if (!same_path(path, line.path))
+            continue;
+        zgc::TextureWindow window = {};
+        window.base_block = line.base_block;
+        window.buffer_width = line.buffer_width;
+        window.pixel_format = line.pixel_format;
+        window.palette_block = line.palette_block;
+        window.x = 0;
+        window.y = 0;
+        window.width = line.width;
+        window.height = line.height;
+        windows.push_back(window);
+    }
+    for (const NumberedWindow &line : kNumberedWindows) {
+        if (!match_numbered_path(path, line.prefix, line.suffix))
             continue;
         zgc::TextureWindow window = {};
         window.base_block = line.base_block;

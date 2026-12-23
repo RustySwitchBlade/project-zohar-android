@@ -192,8 +192,6 @@ void x1_fadeObjDraw(FadeObjTask *self);
  * shows it at its new place at once. */
 #define BATTLE_STEP_JUMP 2.0f
 
-/* The length of the piece that the battle loop advanced last, 1 after a loop of whole frames. */
-static float battlePieceBefore = 1.0f;
 /* The part of the logic frame that the drawn picture shows. */
 static float battleReached = 1.0f;
 /* The effects stepped in the last logic frame: a frame shows them along it. A logic frame that
@@ -249,7 +247,6 @@ void x1_battleProc(void) {
     pauseFlag = 0;
     battleSeq = x1_entryPhase00;
     memset(battleSeqWk, 0, 0x20);
-    battlePieceBefore = 1.0f;
     encEffLive = 0;
     fadeOutBlack = 0;
     battleEffectsShow = 1;
@@ -264,8 +261,7 @@ void x1_battleProc(void) {
         for (piece = 0; piece < piece_count; piece++) {
             x1_Step = pieces[piece];
             x1_StepUndrawn = (piece < piece_count - 1);
-            x1_StepSince = battlePieceBefore;
-            battlePieceBefore = x1_Step.dt;
+            x1_StepSince = x1_Step.dt;
             /* The developer's check of the step layer (x1_step_audit.h): no time goes by on a
              * piece that starts no logic frame, and the piece that starts one takes all of it. */
             if (x1_step_freeze() && !x1_Step.tick) {

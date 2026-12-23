@@ -885,16 +885,13 @@ void x3_gifStateDrawEchoBlur(XglPacket *packet) {
     if (x3_gifStateEchoPattern != 0) {
         echoAlpha = x3_gifStateEchoAlphaBase / x3_gifStateEchoPassCount;
     }
-    /* The work page added to the shown page in strips 64 pixels wide, within the camera window, nearest sampling. */
+    /* The work page added to the shown page within the camera window, nearest sampling. */
     gif_echo_values(X3_PAGE_FRAME, X3_PAGE_WORK);
     gifDraw.linear = 0;
     x3_pageDrawScissor(&gifDraw, (int)win[0], (int)win[2] - 1, (int)win[1], (int)win[3] - 1);
     x3_pageDrawBlend(&gifDraw, 0, 2, 2, 1, 0x80);
-    for (stripOrPass = 0; stripOrPass < FX_STATE_WIDTH; stripOrPass += 64) {
-        x3_pageDrawSprite(&gifDraw, FX_X(stripOrPass), (int)FX_Y(win[1]), FX_X(stripOrPass + 64), (int)FX_Y(win[3]),
-                          stripOrPass * 16, (int)(win[1] * 16.0f), (stripOrPass + 64) * 16, (int)(win[3] * 16.0f), 0,
-                          FX_RGBA_NEUTRAL);
-    }
+    x3_pageDrawSprite(&gifDraw, FX_X(0), (int)FX_Y(win[1]), FX_X(FX_STATE_WIDTH), (int)FX_Y(win[3]), 0,
+                      (int)(win[1] * 16.0f), FX_STATE_WIDTH * 16, (int)(win[3] * 16.0f), 0, FX_RGBA_NEUTRAL);
     /* PORT: with video.glow on, the render services spread the work page themselves (zr_frame_glow):
      * a bloom of the same mean as the blurs below, and the light of the glowing parts on the
      * surfaces around them, in place of the blurs. */

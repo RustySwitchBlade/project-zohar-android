@@ -76,6 +76,14 @@ static const char gameOverSavePromptText[0x58] = {
 
 static char name_6[0x15] = "data\\yajima\\im00.jpg";
 
+/* 1 while an intermission shows. The set reads a word of the console's packet buffer to tell the
+ * intermission that ends a chapter from a loaded save on the same map. */
+static unsigned int s_achIntermission;
+
+const void *x1_achIntermission(void) {
+    return &s_achIntermission;
+}
+
 /* The identity of the decoded picture for x1_picture_image. */
 static const char sPictureKey = 0;
 
@@ -483,6 +491,7 @@ void x1_Intermission(int chapter) {
     }
     /* The original stored chapter + 1 at +0x50 of the record, the map number. */
     x1_GameLoopState.map_number = chapter + 1;
+    s_achIntermission = 1;
     copyframe();
     name_6[INTERMISSION_NAME_ONES] = chapter % 10 + '0';
     name_6[INTERMISSION_NAME_TENS] = chapter / 10 % 10 + '0';
@@ -517,4 +526,5 @@ void x1_Intermission(int chapter) {
     copyframe();
     x1_xglSleep();
     x1_picture_release(&sPictureKey);
+    s_achIntermission = 0;
 }

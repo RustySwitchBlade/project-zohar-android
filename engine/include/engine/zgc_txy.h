@@ -68,11 +68,17 @@ bool is_txy(const uint8_t *data, size_t size, size_t &length);
  * content key followed by the set's index as four little-endian bytes. The run time computes
  * the same from the bytes the game loaded. */
 void txy_set_key(const uint8_t *data, size_t size, uint32_t set, uint8_t key[16]);
+/* Same as txy_set_key, using a precomputed XXH3-128 content key of the texture file. */
+void txy_set_key_from_file_key(const uint8_t file_key[16], uint32_t set, uint8_t key[16]);
 
 /* One set of a texture file with its uploads performed. */
 class TxySetSource : public zgc::TextureSetSource {
   public:
-    bool load(const TxyFile &file, const uint8_t *data, size_t size, uint32_t set, std::string &error);
+    bool load(const TxyFile &file, const uint8_t *data, size_t size, uint32_t set, std::string &error,
+              const uint8_t *file_key = nullptr);
+
+  private:
+    std::vector<uint32_t> scratch_pixels_;
 };
 
 /* The levels a model asks of a texture (engine/zgc_pxy_twin.h). */

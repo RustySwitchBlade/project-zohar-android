@@ -1166,6 +1166,7 @@ static void test_limits(void) {
     CHECK_INT(x1_resource_limit_count(), limits + 1);
     memset(work, 0xEE, AREA);
     check_model_files((ResourceFileSet *)x1_GameResource[2].address, "data\\char\\npc\\marglis", 1, 1);
+    x1_resource_options.reload_after_borrow = 1;
     x1_GameResourceWorkReload();
     CHECK_INT(act_init_calls, 1);
     CHECK_INT(script_exec_calls, 1);
@@ -1179,7 +1180,6 @@ static void test_limits(void) {
     x1_GameResourceWorkReload();
     CHECK_INT(act_init_calls, 0);
     CHECK_INT(fade_set_calls, 1);
-    x1_resource_options.reload_after_borrow = 1;
 
     /* The table's page for the debug font: 16 rows. */
     font_prints = 0;

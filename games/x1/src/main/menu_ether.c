@@ -22,6 +22,7 @@
 #include "ov01/data_eth_name_get.h"
 #include "x1_frame.h"
 #include "x1_text.h"
+#include "x1_cheats.h"
 #define ETHER_DATA_SIZE 0x800 /* etree.bin: four bytes per ether id 1..80, read into a 0x800-byte block */
 #define ETHER_ALIGN 0x800 /* alignment of the etree data block */
 
@@ -2123,7 +2124,7 @@ void x1_MenuEtherListMake00(void) {
         X1_OVERLAY_CALL(1, x1_dataTecGet)(X1_OVERLAY_CALL(1, x1_dataEthGet)((short)sortRow[i])->tecId);
         rows[i].name = x1_MenuTextGet(sortRow[i])->name;
         rows[i].amount = X1_OVERLAY_CALL(1, x1_calcTakeEpGetMenu)(x1_MenuWork.chrNo, (short)sortRow[i]);
-        if (unit->ep >= rows[i].amount) {
+        if (unit->ep >= rows[i].amount || x1_cheat_infinite_ep()) {
             rows[i].flag = 0;
             rows[i].status = ETHER_USE_ROW_OK;
         } else {
@@ -2506,7 +2507,8 @@ static void MenuEtherStep(void) {
 
                     etherId = x1_MenuSortGet(0, x1_MenuWork.listSelect);
                     unit = (UnitOrgRecord *)X1_OVERLAY_CALL(1, x1_dataUnitOrgGet)(x1_MenuWork.chrNo);
-                    if (X1_OVERLAY_CALL(1, x1_calcTakeEpGetMenu)(x1_MenuWork.chrNo, etherId) <= unit->ep) {
+                    if (x1_cheat_infinite_ep() ||
+                        X1_OVERLAY_CALL(1, x1_calcTakeEpGetMenu)(x1_MenuWork.chrNo, etherId) <= unit->ep) {
                         x1_MenuWork.nextState = ETHER_STATE_USE_TARGET;
                         x1_xglSoundEffectNormalID(SE_DECIDE, 0);
                     } else {
@@ -2582,7 +2584,8 @@ static void MenuEtherStep(void) {
             }
             unit = (UnitOrgRecord *)X1_OVERLAY_CALL(1, x1_dataUnitOrgGet)(x1_MenuWork.chrNo);
             etherId = x1_MenuSortGet(0, x1_MenuWork.listSelect);
-            if (unit->ep < X1_OVERLAY_CALL(1, x1_dataTecGet)(X1_OVERLAY_CALL(1, x1_dataEthGet)(etherId)->tecId)->epCost) {
+            if (!x1_cheat_infinite_ep() &&
+                unit->ep < X1_OVERLAY_CALL(1, x1_dataTecGet)(X1_OVERLAY_CALL(1, x1_dataEthGet)(etherId)->tecId)->epCost) {
                 x1_MenuWork.nextState = ETHER_STATE_USE_LIST;
             }
             x1_MenuEtherListMake00();

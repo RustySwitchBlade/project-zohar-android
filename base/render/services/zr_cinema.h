@@ -43,6 +43,11 @@ State *create();
 void destroy(ZrGpuDevice *gpu, State *state);
 /* Frees all allocated textures and resets temporal histories once both options are off. */
 void release(ZrGpuDevice *gpu, State *state);
+/* Precompiles the compute programs needed for dof and/or lens_flare (and the composite pass when
+ * either is enabled) without allocating render targets. Calls between(user) after each newly built
+ * group when provided, stopping early if it returns false. Returns the number of programs built. */
+int prepare(ZrGpuDevice *gpu, State *state, bool dof, bool lens_flare, bool (*between)(void *user) = nullptr,
+            void *user = nullptr);
 /* Runs all enabled cinematic effects on in.target (RGBA16F), outside any render pass. */
 bool apply(ZrGpuDevice *gpu, State *state, const Inputs &in);
 /* True while state holds any allocated GPU textures (for tests verifying clean release). */

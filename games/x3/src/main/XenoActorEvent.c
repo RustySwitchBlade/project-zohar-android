@@ -1033,7 +1033,9 @@ void x3_xenoActorEventAudioSyncStep(s32 paused) {
     }
     x3_gXevDesc.frameStatus = frameStatusBits & ~0xC0;
     if ((x3_gXevDesc.mode & 4) != 0) {
-        if (x3_soundSlotStatus(1) != 5) {
+        /* PORT: sync only while slot 1 is actively playing (PLAYING=3), not just when != PLAYEND (5),
+         * so a failed, stopped, or unopened ADX stream cannot freeze a cutscene permanently. */
+        if (x3_soundSlotStatus(1) == 3) {
             slotDrift = soundSlotValue - x3_gXevDesc.globalFrame;
             if (slotDrift != 0) {
                 if (slotDrift > 0) {

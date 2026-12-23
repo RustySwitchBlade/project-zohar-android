@@ -7,7 +7,9 @@
 #include "zohar/zlog.h"
 #include "zohar/zrt.h"
 
+#include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -104,14 +106,16 @@ void screen(const ZrViewParams &view, float x, float y, float z, int32_t out[3])
     out[2] = to_fixed(view.screen_offset[2] + z * view.screen_scale[2], 0);
 }
 
-/* A vertex from its screen position: the drawing space's 16 bits of x and y less the drawing
- * origin, the depth clamped or cut to 24 bits. */
+/* A vertex from its screen position: signed x and y in sixteenths less the drawing origin (kept
+ * full-width rather than masked to 16 bits, because widescreen cameras scale screen_scale.x past
+ * 2048 so valid in-view coordinates can lie outside [0, 4096)), the depth clamped or cut to 24
+ * bits. */
 Zr2dVertex vertex(const ZrViewParams &view, const int32_t s[3], bool clamp_depth, const ZrEffectVertex &in, float q) {
     const int32_t origin_x = static_cast<int32_t>(view.draw_origin[0] * 16.0f);
     const int32_t origin_y = static_cast<int32_t>(view.draw_origin[1] * 16.0f);
     Zr2dVertex v = {};
-    v.x = static_cast<int32_t>(static_cast<uint32_t>(s[0]) & 0xFFFFu) - origin_x;
-    v.y = static_cast<int32_t>(static_cast<uint32_t>(s[1]) & 0xFFFFu) - origin_y;
+    v.x = static_cast<int32_t>(static_cast<uint32_t>(s[0]) - static_cast<uint32_t>(origin_x));
+    v.y = static_cast<int32_t>(static_cast<uint32_t>(s[1]) - static_cast<uint32_t>(origin_y));
     if (clamp_depth)
         v.z = s[2] < 0 ? 0u : (s[2] > 0xFFFFFF ? 0xFFFFFFu : static_cast<uint32_t>(s[2]));
     else
@@ -183,10 +187,53 @@ void draw(ZrFrame *f, const ZrState *state, ZrEffectShape shape, const Zr2dVerte
     zr_frame_effect_draw(f, shape, v, m, count);
 }
 
+/* When a camera-facing world effect quad covers the 4:3 screen (a full-screen flash or veil placed
+ * in front of the camera) without already spanning a wider picture, scale its projected corners
+ * uniformly about screen center so it covers the wide picture too. */
+void wide_cover_quad(const ZrFrame *f, const ZrState *state, int extend, Zr2dVertex v[4]) {
+    const int anchor = state ? state->anchor : ZR_ANCHOR_CENTRE;
+    if (anchor != ZR_ANCHOR_CENTRE && anchor != ZR_ANCHOR_PICTURE)
+        return;
+    const int64_t margin = 24 * 16;
+    const int64_t left = anchor == ZR_ANCHOR_PICTURE ? static_cast<int64_t>(extend) * 16 : 0;
+    const int64_t right = left + static_cast<int64_t>(ZR_GAME_WIDTH) * 16;
+    const int64_t wide_left = left - static_cast<int64_t>(extend) * 16;
+    const int64_t wide_right = right + static_cast<int64_t>(extend) * 16;
+    int64_t x0 = v[0].x, x1 = x0, y0 = v[0].y, y1 = y0;
+    for (int i = 0; i < 4; i++) {
+        if (!(v[i].q > 0.0f))
+            return;
+        if (v[i].x < x0)
+            x0 = v[i].x;
+        if (v[i].x > x1)
+            x1 = v[i].x;
+        if (v[i].y < y0)
+            y0 = v[i].y;
+        if (v[i].y > y1)
+            y1 = v[i].y;
+    }
+    if (!(x0 <= left + margin && x1 >= right - margin && y0 <= margin &&
+          y1 >= static_cast<int64_t>(ZR_GAME_HEIGHT) * 16 - margin))
+        return;
+    /* A quad that already spans the wide picture needs no scaling. */
+    if (x0 <= wide_left + 16 && x1 >= wide_right - 16)
+        return;
+    const int64_t middle_x = left + static_cast<int64_t>(ZR_GAME_WIDTH / 2) * 16;
+    const int64_t middle_y = static_cast<int64_t>(ZR_GAME_HEIGHT / 2) * 16;
+    const double k = static_cast<double>(zr_frame_picture_width(f)) / static_cast<double>(ZR_GAME_WIDTH);
+    for (int i = 0; i < 4; i++) {
+        const int64_t sx = middle_x + static_cast<int64_t>(std::llround((v[i].x - middle_x) * k));
+        const int64_t sy = middle_y + static_cast<int64_t>(std::llround((v[i].y - middle_y) * k));
+        v[i].x = static_cast<int32_t>(std::clamp<int64_t>(sx, INT32_MIN, INT32_MAX));
+        v[i].y = static_cast<int32_t>(std::clamp<int64_t>(sy, INT32_MIN, INT32_MAX));
+    }
+}
+
 } // namespace
 
 void zr_effects_note_view(ZrFrame *f, const ZrViewParams *view) {
-    note(f, view);
+    if (zr_frame_wants_motion(f))
+        note(f, view);
 }
 
 int zr_effect_previous_view(ZrFrame *f, const ZrViewParams *view, ZrViewParams *previous_out) {
@@ -284,56 +331,104 @@ int zr_effect_quad(ZrFrame *f, const ZrViewParams *view, const float place[16], 
     /* The results are the game's own only in its float mode: round toward zero, denormals
      * flushed. */
     ZDBG_ASSERT(zrt_float_mode_active());
-    note(f, view);
+    const bool want_motion = zr_frame_wants_motion(f);
+    if (want_motion)
+        note(f, view);
     Zr2dVertex v[4];
     if (!zr_effect_project_quad(view, place, corners, flags, v))
         return 0;
-    ZrViewParams before;
-    const bool found = zr_effect_previous_view(f, view, &before) != 0;
+    const int extend = zr_frame_picture_extend(f);
+    if (extend > 0 &&
+        (flags & (ZR_EFFECT_FACING | ZR_EFFECT_WIDE_COVER)) == (ZR_EFFECT_FACING | ZR_EFFECT_WIDE_COVER)) {
+        wide_cover_quad(f, state, extend, v);
+    }
     ZrGpuMotion m[4];
-    zr_effect_previous_quad(found ? &before : nullptr, place, corners, flags, m);
-    draw(f, state, ZrEffectShape::Strip, v, m, 4);
+    if (want_motion) {
+        ZrViewParams before;
+        const bool found = zr_effect_previous_view(f, view, &before) != 0;
+        zr_effect_previous_quad(found ? &before : nullptr, place, corners, flags, m);
+    }
+    draw(f, state, ZrEffectShape::Strip, v, want_motion ? m : nullptr, 4);
     return 1;
 }
 
 int zr_effect_strip(ZrFrame *f, const ZrViewParams *view, const ZrEffectVertex *points, int count, uint32_t flags,
                     const ZrState *state) {
     ZDBG_ASSERT(zrt_float_mode_active());
-    note(f, view);
+    const bool want_motion = zr_frame_wants_motion(f);
+    if (want_motion)
+        note(f, view);
     if (count <= 0)
         return 0;
-    std::vector<Zr2dVertex> v(static_cast<size_t>(count));
-    std::vector<uint8_t> outside(static_cast<size_t>(count));
-    const int out_count = zr_effect_project_strip(view, points, count, v.data(), outside.data());
+    constexpr int kStackCount = 64;
+    Zr2dVertex stack_v[kStackCount];
+    uint8_t stack_outside[kStackCount];
+    std::vector<Zr2dVertex> heap_v;
+    std::vector<uint8_t> heap_outside;
+    Zr2dVertex *v = stack_v;
+    uint8_t *outside = stack_outside;
+    if (count > kStackCount) {
+        heap_v.resize(static_cast<size_t>(count));
+        heap_outside.resize(static_cast<size_t>(count));
+        v = heap_v.data();
+        outside = heap_outside.data();
+    }
+    const int out_count = zr_effect_project_strip(view, points, count, v, outside);
     if (out_count > 0 && (flags & ZR_EFFECT_DROP_ANY))
         return out_count;
-    ZrViewParams before;
-    const bool found = zr_effect_previous_view(f, view, &before) != 0;
-    std::vector<ZrGpuMotion> m(static_cast<size_t>(count));
-    zr_effect_previous_strip(found ? &before : nullptr, points, count, m.data());
+    ZrGpuMotion stack_m[kStackCount];
+    std::vector<ZrGpuMotion> heap_m;
+    ZrGpuMotion *m = nullptr;
+    if (want_motion) {
+        ZrViewParams before;
+        const bool found = zr_effect_previous_view(f, view, &before) != 0;
+        if (count <= kStackCount) {
+            m = stack_m;
+        } else {
+            heap_m.resize(static_cast<size_t>(count));
+            m = heap_m.data();
+        }
+        zr_effect_previous_strip(found ? &before : nullptr, points, count, m);
+    }
 
     const bool lines = (flags & ZR_EFFECT_LINES) != 0;
     if (!lines && out_count == 0) {
-        draw(f, state, ZrEffectShape::Strip, v.data(), m.data(), count);
+        draw(f, state, ZrEffectShape::Strip, v, m, count);
         return 0;
     }
     /* What remains: the segments, or the triangles of three consecutive points, whose points are
      * all inside. */
     const int size = lines ? 2 : 3;
-    std::vector<Zr2dVertex> kept;
-    std::vector<ZrGpuMotion> kept_motion;
+    const int max_kept = count >= size ? (count - size + 1) * size : 0;
+    constexpr int kStackKept = 192;
+    Zr2dVertex stack_kept[kStackKept];
+    ZrGpuMotion stack_kept_m[kStackKept];
+    std::vector<Zr2dVertex> heap_kept;
+    std::vector<ZrGpuMotion> heap_kept_m;
+    Zr2dVertex *kept = stack_kept;
+    ZrGpuMotion *kept_motion = want_motion ? stack_kept_m : nullptr;
+    if (max_kept > kStackKept) {
+        heap_kept.resize(static_cast<size_t>(max_kept));
+        kept = heap_kept.data();
+        if (want_motion) {
+            heap_kept_m.resize(static_cast<size_t>(max_kept));
+            kept_motion = heap_kept_m.data();
+        }
+    }
+    int kept_count = 0;
     for (int last = size - 1; last < count; last++) {
         bool inside = true;
         for (int k = last - size + 1; k <= last; k++)
-            inside = inside && !outside[static_cast<size_t>(k)];
+            inside = inside && !outside[k];
         if (!inside)
             continue;
         for (int k = last - size + 1; k <= last; k++) {
-            kept.push_back(v[static_cast<size_t>(k)]);
-            kept_motion.push_back(m[static_cast<size_t>(k)]);
+            kept[kept_count] = v[k];
+            if (kept_motion)
+                kept_motion[kept_count] = m[k];
+            kept_count++;
         }
     }
-    draw(f, state, lines ? ZrEffectShape::Lines : ZrEffectShape::Triangles, kept.data(), kept_motion.data(),
-         static_cast<int>(kept.size()));
+    draw(f, state, lines ? ZrEffectShape::Lines : ZrEffectShape::Triangles, kept, kept_motion, kept_count);
     return out_count;
 }

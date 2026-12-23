@@ -82,30 +82,25 @@ void x3_tiWatSimDropAtCursor(TiWatSimItem *waterGrid) {
 
 /* Normal of each interior cell from the height differences of buffer B, scaled by the cell spacing. */
 void x3_tiWatSimComputeNormals(TiWatSimItem *waterGrid) {
-    Vector4 *normals; /* in the item's block, which a file places at any multiple of four */
+    Vector4 *normals = (Vector4 *)(TI_WAT_BLOCK(waterGrid) + waterGrid->normals_offset);
+    const float *heightB = TI_WAT_HEIGHT_B(waterGrid);
+    u32 cols = waterGrid->cols;
+    u32 rows = waterGrid->rows;
+    float dy = waterGrid->cell_spacing + waterGrid->cell_spacing;
+    float dy2 = dy * dy;
     u32 x;
     u32 y;
-    u32 cellIndex;
-    u32 row;
-    float dx;
-    float dy;
-    float dz;
-    float length_squared;
-    float inverse;
 
-    normals = (Vector4 *)(TI_WAT_BLOCK(waterGrid) + waterGrid->normals_offset);
-    for (y = 1; y < waterGrid->rows - 1; y++) {
-        row = y * waterGrid->cols;
-        for (x = 1; x < waterGrid->cols - 1; x++) {
-            cellIndex = row + x;
-            dx = TI_WAT_HEIGHT_B(waterGrid)[cellIndex - 1] - TI_WAT_HEIGHT_B(waterGrid)[cellIndex + 1];
-            normals[cellIndex].x = dx;
-            dz = TI_WAT_HEIGHT_B(waterGrid)[row - waterGrid->cols + x] -
-                 TI_WAT_HEIGHT_B(waterGrid)[row + waterGrid->cols + x];
-            normals[cellIndex].z = dz;
-            dy = waterGrid->cell_spacing + waterGrid->cell_spacing;
-            length_squared = dx * dx + dy * dy + dz * dz;
-            inverse = zgs_console_div(1.0f, length_squared);
+    for (y = 1; y < rows - 1; y++) {
+        u32 row = y * cols;
+
+        for (x = 1; x < cols - 1; x++) {
+            u32 cellIndex = row + x;
+            float dx = heightB[cellIndex - 1] - heightB[cellIndex + 1];
+            float dz = heightB[cellIndex - cols] - heightB[cellIndex + cols];
+            float length_squared = dx * dx + dy2 + dz * dz;
+            float inverse = zgs_console_div(1.0f, length_squared);
+
             normals[cellIndex].x = dx * inverse;
             normals[cellIndex].y = dy * inverse;
             normals[cellIndex].z = dz * inverse;

@@ -16,14 +16,17 @@
 #include "x1_convert.h"
 #include "x1_lex.h"
 #include "x1_model_twin.h"
+#include "x1_motion.h"
 #include "x1_texture_twin.h"
 #include "zohar/zgame.h"
 #include "zohar/zr.h"
 
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 
 namespace x1 {
 
@@ -179,9 +182,31 @@ std::string set_path(ZfsSystem *files, const std::string &path, const Located &a
     return std::string();
 }
 
-/* The description of a model for its glTF: skeleton, placements and pictures. */
+std::string file_stem(const std::string &path) {
+    const size_t slash = path.find_last_of("\\/");
+    const size_t start = slash == std::string::npos ? 0 : slash + 1;
+    const size_t dot = path.rfind('.');
+    if (dot != std::string::npos && dot > start)
+        return path.substr(start, dot - start);
+    return path.substr(start);
+}
+
+std::string strip_x1_variant(const std::string &stem) {
+    /* Strip trailing digits and optional "_h" / "_hN" high-res suffix (e.g. kosmos_h3 -> kosmos, shion4 -> shion). */
+    std::string s = stem;
+    while (!s.empty() && std::isdigit(static_cast<unsigned char>(s.back())))
+        s.pop_back();
+    if (s.size() > 2 && s[s.size() - 2] == '_' && (s.back() == 'h' || s.back() == 'H')) {
+        s.resize(s.size() - 2);
+        while (!s.empty() && std::isdigit(static_cast<unsigned char>(s.back())))
+            s.pop_back();
+    }
+    return s;
+}
+
+/* The description of a model for its glTF: skeleton, placements, pictures and optional animations. */
 zgc::ModelGltfDescription describe(ZfsSystem *files, const std::string &path, const Located &at, const LexFile &file,
-                                   const zgc::ModelTwin &twin) {
+                                   const zgc::ModelTwin &twin, bool include_animations) {
     zgc::ModelGltfDescription d;
     d.game = "x1";
     d.path = path;
@@ -194,6 +219,7 @@ zgc::ModelGltfDescription describe(ZfsSystem *files, const std::string &path, co
             if (b.matrix_indices[k] >= 1 && b.matrix_indices[k] <= table)
                 used[b.matrix_indices[k] - 1u] = true;
     std::vector<int32_t> node(table, -1);
+    std::vector<int32_t> skin_joint_nodes(joints, -1);
     for (uint32_t i = 0; i < table; i++) {
         const bool a = i < parts, c = i >= 2 * parts && i < 2 * parts + joints;
         if (!a && !c && !used[i])
@@ -209,16 +235,87 @@ zgc::ModelGltfDescription describe(ZfsSystem *files, const std::string &path, co
             std::snprintf(name, sizeof(name), "joint %02u (D)", i - 2 * parts - joints);
         zgc::GltfJoint j;
         j.name = name;
-        std::memcpy(j.matrix, &twin.matrices[static_cast<size_t>(i) * 16], sizeof(j.matrix));
+        if (c) {
+            /* Array C holds the runtime skin slots (identity on disc); Array D holds the real
+             * inverse bind matrices. Invert Array D to place each joint at its rest pose. */
+            const uint32_t sj = i - 2 * parts;
+            const uint32_t d_index = 2 * parts + joints + sj;
+            if (d_index < table &&
+                zgc::invert_affine_matrix(&twin.matrices[static_cast<size_t>(d_index) * 16], j.matrix)) {
+                std::memcpy(j.inverse_bind, &twin.matrices[static_cast<size_t>(d_index) * 16], sizeof(j.inverse_bind));
+                j.has_inverse_bind = true;
+            } else {
+                std::memcpy(j.matrix, &twin.matrices[static_cast<size_t>(i) * 16], sizeof(j.matrix));
+            }
+            skin_joint_nodes[sj] = static_cast<int32_t>(d.joints.size());
+        } else {
+            std::memcpy(j.matrix, &twin.matrices[static_cast<size_t>(i) * 16], sizeof(j.matrix));
+        }
         node[i] = static_cast<int32_t>(d.joints.size());
         d.joints.push_back(j);
     }
+
+    /* Reconstruct the skeleton hierarchy from the paired .jnt file when present, and optionally
+     * bake animations from the character's paired .fpk motion packs. */
+    const size_t dot = path.rfind('.');
+    if (at.offset == 0 && joints > 0 && lower_ends(path, ".lex") && dot != std::string::npos) {
+        std::vector<uint8_t> jnt_bytes;
+        const std::string jnt_path = path.substr(0, dot) + (path[dot + 1] == 'L' ? ".JNT" : ".jnt");
+        JntFile jnt;
+        if ((read_file(files, jnt_path, jnt_bytes) ||
+             read_file(files, path.substr(0, dot) + ".jnt", jnt_bytes)) &&
+            parse_jnt(jnt_bytes.data(), jnt_bytes.size(), jnt)) {
+            apply_jnt_parents(jnt, skin_joint_nodes, d.joints);
+            if (include_animations) {
+                const std::string stem = file_stem(path);
+                const std::string base = strip_x1_variant(stem);
+                std::set<std::string> seen;
+                auto try_fpk = [&](const std::string &fpk_path, const std::string &label) -> bool {
+                    std::string low = fpk_path;
+                    for (char &c : low)
+                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (!seen.insert(low).second)
+                        return false;
+                    std::vector<uint8_t> fpk_bytes;
+                    if (!read_file(files, fpk_path, fpk_bytes))
+                        return false;
+                    const size_t before = d.animations.size();
+                    append_fpk_animations(jnt, fpk_bytes.data(), fpk_bytes.size(), label, skin_joint_nodes, d.joints,
+                                          d.animations);
+                    return d.animations.size() > before;
+                };
+                bool found = false;
+                found |= try_fpk("data\\motion\\" + stem + "_cf.fpk", stem + "_cf");
+                found |= try_fpk("data\\motion\\" + stem + ".fpk", stem);
+                if (!found && !base.empty()) {
+                    found |= try_fpk("data\\motion\\" + base + "_cf.fpk", base + "_cf");
+                    found |= try_fpk("data\\motion\\" + base + ".fpk", base);
+                }
+                if (!found && !jnt.attribute_name.empty()) {
+                    found |= try_fpk("data\\motion\\" + jnt.attribute_name + "_cf.fpk", jnt.attribute_name + "_cf");
+                    found |= try_fpk("data\\motion\\" + jnt.attribute_name + ".fpk", jnt.attribute_name);
+                }
+                if (!found) {
+                    try_fpk("data\\nisimori\\" + stem + "_all.fpk", stem + "_all");
+                    if (!base.empty())
+                        try_fpk("data\\nisimori\\" + base + "_all.fpk", base + "_all");
+                }
+            }
+        }
+    }
+
     for (const zgc::ModelTwinBlock &b : twin.blocks) {
         std::vector<int32_t> list;
         for (uint32_t k = 0; k < b.matrix_index_count && k < zgc::kModelTwinMaxMatrixIndices; k++)
             list.push_back(b.matrix_indices[k] >= 1 && b.matrix_indices[k] <= table ? node[b.matrix_indices[k] - 1u]
                                                                                     : -1);
-        d.block_place.push_back(list.empty() ? -1 : list[0]);
+        /* A rigid block's placement is its disc matrix (part array A); if a rigid block ever named
+         * an Array C skin slot (which is identity on disc), keep placement identity (-1). */
+        int32_t place = list.empty() ? -1 : list[0];
+        if (b.joint_mode == 0 && b.matrix_index_count > 0 && b.matrix_indices[0] >= 1 &&
+            b.matrix_indices[0] - 1u >= 2 * parts)
+            place = -1;
+        d.block_place.push_back(place);
         d.block_joints.push_back(std::move(list));
     }
     d.images.assign(twin.materials.size() * 2, std::string());
@@ -287,7 +384,7 @@ int export_model_forms(ZfsSystem *files, const std::string &path, const uint8_t 
         error = path + ": " + error;
         return Z_ERROR_FORMAT;
     }
-    const zgc::ModelGltfDescription d = describe(files, path, at, file, twin);
+    const zgc::ModelGltfDescription d = describe(files, path, at, file, twin, true);
     zgc::FormFile gltf, bin;
     gltf.name = zgc::model_form_name(at.offset, ".gltf");
     bin.name = zgc::model_form_name(at.offset, ".bin");
@@ -341,7 +438,7 @@ int import_model_forms(ZfsSystem *files, const std::string &path, const uint8_t 
         error = path + ": " + error;
         return Z_ERROR_FORMAT;
     }
-    const zgc::ModelGltfDescription d = describe(files, path, at, file, original);
+    const zgc::ModelGltfDescription d = describe(files, path, at, file, original, false);
     auto resource = [&](const std::string &uri, std::vector<uint8_t> &bytes) {
         for (const zgc::FormFile &f : forms)
             if (f.name == uri) {

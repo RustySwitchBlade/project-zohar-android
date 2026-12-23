@@ -9,6 +9,7 @@
 #include "zohar/zr.h"
 #include "zohar/zr_gpu.h"
 #include "zohar/zr_scene.h"
+#include "zohar/zreport.h"
 #include "zohar/zrt.h"
 #include "zohar/zstep.h"
 #include "zohar/zstr.h"
@@ -234,11 +235,15 @@ void stats_turn(PerfStats *s) {
 #endif
     if (!s->stats_log && !panel && !s->bench) {
         zr_gpu_set_pass_timing(0);
+        zpk_set_timing_enabled(false);
+        zr_scene_set_debug_stats(zreport_running() ? 1 : 0);
         if (s->stats_start_ns)
             stats_clear(s);
         s->stats_start_ns = 0;
         return;
     }
+    zr_scene_set_debug_stats(1);
+    zpk_set_timing_enabled(true);
     {
         static const uint32_t sample_every = []() -> uint32_t {
             if (const char *env = std::getenv("ZOHAR_PASS_TIMING_EVERY")) {

@@ -363,6 +363,11 @@ std::string twin_owner(std::string name) {
             name.resize(mark);
             continue;
         }
+        const size_t bar = name.rfind('|');
+        if (bar != std::string::npos && bar > 0 && name.find_first_of("\\/", bar + 1) == std::string::npos) {
+            name.resize(bar);
+            continue;
+        }
         return name;
     }
 }
@@ -990,7 +995,9 @@ bool extract_pictures(const View &view, const std::string &name, const std::vect
     for (const Picture &p : pictures) {
         const fs::path file = folder / p.name;
         std::vector<uint8_t> replaced;
-        const std::string replacement = name + ZMOD_FORMS_SUFFIX "\\" + p.name;
+        const std::string stem = p.name.size() >= 4 ? p.name.substr(0, p.name.size() - 4) : p.name;
+        const std::string repl_png = name + ZMOD_FORMS_SUFFIX "\\" + stem + ".png";
+        const std::string repl_dds = name + ZMOD_FORMS_SUFFIX "\\" + stem + ".dds";
         bool ok;
         if (state.verify && !view.mods && fs::is_regular_file(file, ec)) {
             std::ifstream in(file, std::ios::binary);
@@ -1008,12 +1015,25 @@ bool extract_pictures(const View &view, const std::string &name, const std::vect
             if (counts.pictures_wrong <= 20)
                 counts.notes.push_back(file.string() + " did not give the twin's picture and is written again");
         }
-        if (view.mods && view_read(view, replacement, replaced))
-            ok = write_disk(file, replaced.data(), replaced.size());
-        else
+        fs::path out_file = file;
+        bool wrote_mod = false;
+        if (view.mods) {
+            int png_prio = 0, dds_prio = 0;
+            const bool has_png = zfs_mount_priority(view.files, repl_png.c_str(), &png_prio);
+            const bool has_dds = zfs_mount_priority(view.files, repl_dds.c_str(), &dds_prio);
+            if (has_dds && (!has_png || dds_prio >= png_prio) && view_read(view, repl_dds, replaced)) {
+                out_file = folder / (stem + ".dds");
+                ok = write_disk(out_file, replaced.data(), replaced.size());
+                wrote_mod = true;
+            } else if (has_png && view_read(view, repl_png, replaced)) {
+                ok = write_disk(file, replaced.data(), replaced.size());
+                wrote_mod = true;
+            }
+        }
+        if (!wrote_mod)
             ok = zr_image_write_png(file.string().c_str(), p.width, p.height, p.rgba.data()) == Z_OK;
         if (!ok) {
-            std::fprintf(stderr, "\nzmod: cannot write %s\n", file.string().c_str());
+            std::fprintf(stderr, "\nzmod: cannot write %s\n", out_file.string().c_str());
             return false;
         }
         index += p.line;
@@ -1297,14 +1317,16 @@ bool form_owner(const Context &c, const View &view, const std::string &owner) {
 
 bool picture_name(const std::string &name) {
     const std::string lower = lower_text(name);
-    return lower.size() > 4 && ends_with(lower, ".png") && lower.find_first_not_of("0123456789") == lower.size() - 4;
+    return lower.size() > 4 && (ends_with(lower, ".png") || ends_with(lower, ".dds")) &&
+           lower.find_first_not_of("0123456789") == lower.size() - 4;
 }
 
-/* Recognizes companion PBR data maps (<digits>_(n|r|m|orm|h).png) and returns the base picture
- * name (<digits>.png) in base_out when matched. */
+/* Recognizes companion PBR data maps (<digits>_(n|r|m|orm|h).(png|dds)) and returns the base
+ * picture name (<digits>.png) in base_out when matched. */
 bool companion_picture_base(const std::string &name, std::string *base_out = nullptr) {
     const std::string lower = lower_text(name);
-    static const char *const kSuffixes[] = {"_n.png", "_r.png", "_m.png", "_orm.png", "_h.png"};
+    static const char *const kSuffixes[] = {"_n.png", "_r.png", "_m.png", "_orm.png", "_h.png",
+                                            "_n.dds", "_r.dds", "_m.dds", "_orm.dds", "_h.dds"};
     for (const char *sfx : kSuffixes) {
         const size_t sfx_len = std::strlen(sfx);
         if (lower.size() > sfx_len && ends_with(lower, sfx)) {
@@ -1346,7 +1368,7 @@ Item classify(const Context &c, const View &view, const std::string &key) {
         it.kind = Kind::Member;
         return it;
     }
-    if (view_has(view, key))
+    if (view_has(view, key) || (c.modding && c.modding->accept_file && c.modding->accept_file(view.files, key.c_str())))
         it.kind = Kind::Whole;
     else if (lower_text(key).rfind("text\\", 0) == 0)
         it.kind = Kind::Text;
@@ -1516,7 +1538,7 @@ int command_diff(const Context &c) {
             break;
         }
         case Kind::Picture: {
-            if (companion_picture_base(it.name)) {
+            if (companion_picture_base(it.name) || ends_with(lower_text(it.name), ".dds")) {
                 differs = true;
                 break;
             }
@@ -1747,6 +1769,7 @@ int command_check(const Context &c) {
     std::map<std::string, GameTableCopy> data_tables;
     bool data_tables_read = false;
     std::vector<ModEntry> glyph_patches;
+    std::map<std::string, std::string> picture_stems;
     std::map<Kind, uint64_t> by_kind;
     for (const auto &f : files) {
         if (f.key.empty()) {
@@ -1759,7 +1782,47 @@ int command_check(const Context &c) {
         by_kind[it.kind]++;
         std::vector<uint8_t> data;
         switch (it.kind) {
-        case Kind::Whole:
+        case Kind::Whole: {
+            if (c.modding && c.modding->check_file) {
+                if (!read_mod_entry(info, f.key, f.place, data)) {
+                    errors.push_back(f.place + ": it cannot be read");
+                    break;
+                }
+                std::vector<uint8_t> converted;
+                bool has_converted = false;
+                auto on_replace = [](void *user, const void *bytes, size_t size) {
+                    auto *pair = static_cast<std::pair<std::vector<uint8_t> *, bool *> *>(user);
+                    const auto *p = static_cast<const uint8_t *>(bytes);
+                    pair->first->assign(p, p + size);
+                    *pair->second = true;
+                };
+                std::pair<std::vector<uint8_t> *, bool *> ctx(&converted, &has_converted);
+                char note[512] = "";
+                char why[512] = "";
+                if (c.modding->check_file(view.files, f.key.c_str(), data.data(), data.size(), on_replace, &ctx, note,
+                                          sizeof(note), why, sizeof(why)) != Z_OK) {
+                    errors.push_back(f.place + ": " +
+                                     (why[0] ? std::string(why) : std::string("the file is not valid")));
+                } else if (has_converted) {
+                    const std::string msg = note[0] ? std::string(note) : std::string("file content was normalized");
+                    if (!info.pack) {
+                        const fs::path target = fs::path(info.path) / fs::path(f.place);
+                        if (!write_disk(target, converted.data(), converted.size())) {
+                            errors.push_back(f.place + ": " + msg + ", but the file could not be written");
+                        } else {
+                            notes.push_back(f.place + ": " + msg + " (file updated)");
+                        }
+                    } else {
+                        notes.push_back(f.place + ": " + msg +
+                                        " (packed mod was not modified; run zmod check on the mod folder before "
+                                        "packing)");
+                    }
+                } else if (note[0]) {
+                    notes.push_back(f.place + ": " + std::string(note));
+                }
+            }
+            break;
+        }
         case Kind::TwinData: break;
         case Kind::Member: {
             if (!view_has(view, it.container)) {
@@ -1772,8 +1835,22 @@ int command_check(const Context &c) {
             break;
         }
         case Kind::Picture: {
+            const std::string lower_name = lower_text(it.name);
+            if (it.name != lower_name) {
+                errors.push_back(f.place + ": picture file names must be lowercase (" + lower_name + ")");
+                break;
+            }
             std::string lookup_name = it.name;
             const bool is_companion = companion_picture_base(it.name, &lookup_name);
+            const bool is_dds_ext = ends_with(lower_name, ".dds");
+            if (!is_companion && is_dds_ext)
+                lookup_name = lookup_name.substr(0, lookup_name.size() - 4) + ".png";
+            const std::string stem_key =
+                it.owner + "\\" + (lower_name.size() >= 4 ? lower_name.substr(0, lower_name.size() - 4) : lower_name);
+            auto dup = picture_stems.emplace(stem_key, f.place);
+            if (!dup.second)
+                notes.push_back(f.place + ": duplicates " + dup.first->second +
+                                " (the .dds takes precedence over the .png)");
             size_t count = 0;
             const Picture *p = owners.picture(it.owner, lookup_name, &count);
             if (!p) {
@@ -1783,14 +1860,21 @@ int command_check(const Context &c) {
             }
             char why[256] = "";
             int scale = 1;
-            const int check =
-                !read_mod_entry(info, f.key, f.place, data)
-                    ? Z_ERROR_IO
-                    : (is_companion
-                           ? zr_image_check_companion(data.data(), data.size(), p->width, p->height, &scale, why,
-                                                      sizeof(why))
-                           : zr_image_check_replacement(data.data(), data.size(), p->width, p->height, &scale, why,
-                                                        sizeof(why)));
+            int check = Z_ERROR_IO;
+            if (read_mod_entry(info, f.key, f.place, data)) {
+                const bool has_dds_magic = data.size() >= 4 && std::memcmp(data.data(), "DDS ", 4) == 0;
+                if (is_dds_ext != has_dds_magic) {
+                    std::snprintf(why, sizeof(why), "%s",
+                                  is_dds_ext ? "it is not a DDS picture" : "it is not a PNG picture");
+                    check = Z_ERROR_FORMAT;
+                } else {
+                    check = is_companion
+                                ? zr_image_check_companion(data.data(), data.size(), p->width, p->height, &scale, why,
+                                                           sizeof(why))
+                                : zr_image_check_replacement(data.data(), data.size(), p->width, p->height, &scale, why,
+                                                             sizeof(why));
+                }
+            }
             if (check != Z_OK)
                 errors.push_back(f.place + ": the program would refuse it: " + why);
             else if (is_companion)
@@ -2168,7 +2252,8 @@ int command_info(const Context &c) {
     auto twins = view.twins.find(is_member ? container : path);
     if (twins != view.twins.end())
         for (const std::string &name : twins->second)
-            if (name == path || name.rfind(path + "#", 0) == 0 || name.rfind(path + "@", 0) == 0)
+            if (name == path || name.rfind(path + "#", 0) == 0 || name.rfind(path + "@", 0) == 0 ||
+                name.rfind(path + "|", 0) == 0)
                 names.push_back(name);
     for (const std::string &name : names) {
         size_t count = 0;

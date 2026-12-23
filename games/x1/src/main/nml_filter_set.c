@@ -898,7 +898,8 @@ void x1_nmlFilterBackClear(void) {
     zr_state_default(&state);
     state.depth_write = 0;
     state.mask_write = ZR_MASK_CLEAR;
-    filter_sprite(frame, &state, 0, 0, NML_FILTER_WIDTH, NML_FILTER_HEIGHT, 0, 0);
+    state.anchor = ZR_ANCHOR_PICTURE;
+    filter_sprite(frame, &state, 0, 0, x1_frame_picture_width(), NML_FILTER_HEIGHT, 0, 0);
 }
 
 /* Adds the flip buffer (the auxiliary target a BACK_CLEAR group was drawn into) to the
@@ -918,7 +919,8 @@ void x1_nmlFilterSetFlatRender(LayoutStore *model) {
     state.depth_write = 0;
     state.filter_linear = 1;
     state.texture.kind = ZR_TEXTURE_AUX;
-    filter_sprite(frame, &state, 0, 0, NML_FILTER_WIDTH, NML_FILTER_HEIGHT, 0x80808080u, 0);
+    state.anchor = ZR_ANCHOR_PICTURE;
+    filter_sprite(frame, &state, 0, 0, x1_frame_picture_width(), NML_FILTER_HEIGHT, 0x80808080u, 0);
 }
 
 /*

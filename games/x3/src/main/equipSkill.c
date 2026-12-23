@@ -8,6 +8,7 @@
 #include "ov02/battle_text.h"
 #include "ov02/battle_unit_slots.h"
 #include "ov02/exp_record.h"
+#include "x3_cheats.h"
 
 /* One row of an upper skill-board page (pages 2 and 3): four node entries {type << 8 | value} and the cost of
    learning each. */
@@ -345,7 +346,9 @@ s32 x3_itemPartyUse(ItemData *item, s32 itemId) {
     if (canUse) {
         rosterId = x3_battleRosterEntryIdGet(0, roster);
         x3_unitUseItemOnTargets(rosterId, rosterId, itemId);
-        x3_inventoryCountAdd(0, itemId, -1);
+        if (!x3_cheat_no_item_consume()) {
+            x3_inventoryCountAdd(0, itemId, -1);
+        }
     }
     return canUse;
 }
@@ -425,7 +428,9 @@ s32 x3_itemCharacterUse(s32 character, s32 itemId) {
             newCount = 0;
         }
         x3_unitUseItemOnTargets(character, character, itemId);
-        x3_itemCountSet(0, itemId, newCount);
+        if (!x3_cheat_no_item_consume()) {
+            x3_itemCountSet(0, itemId, newCount);
+        }
     }
     return canUse;
 }

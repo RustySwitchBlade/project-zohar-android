@@ -2,9 +2,9 @@
 
 > A step-by-step guide to editing models, in plain words and without the internals, is [Modding: models](../modding/models.md).
 
-The editable form of a model of either game is a glTF 2.0 file: the model as the game draws it, with its skeleton, its materials and the pictures of its textures, in a format that 3D programs open (Blender, Maya, 3ds Max and the glTF viewers). A modder extracts a model, changes it in such a program and puts the file in a mod at the same place; when the mods are mounted, the generated layer builds the model's twin from the file and the game draws it. An extracted model that nobody changed gives back the twin it came from, byte for byte.
+The editable form of a model of all three games is a glTF 2.0 file: the model as the game draws it, with its hierarchical skeleton, its paired animations (when available), its materials and the pictures of its textures, in a format that 3D programs open (Blender, Maya, 3ds Max and the glTF viewers). A modder extracts a model, changes it in such a program and puts the file in a mod at the same place; when the mods are mounted, the generated layer builds the model's twin from the file and the game draws it. An extracted model that nobody changed gives back the twin it came from, byte for byte.
 
-The shared part is `engine/include/engine/zgc_model_gltf.h` (`engine/convert/zgc_model_gltf.cpp`), with the small JSON reader and writer of `engine/include/engine/zgc_json.h`. Each game describes its models to it in its converter library: `games/x1/convert/x1_model_forms.cpp` ([Episode I](../x1/conversion.md#models-as-gltf)) and `games/x2/convert/x2_model_forms.cpp` ([Episode II](../x2/conversion.md#models-as-gltf)), called by the games' `export_forms` and `import_forms` hooks ([the game module interface](game-module.md#the-modding-hooks), [mods](mods.md)).
+The shared part is `engine/include/engine/zgc_model_gltf.h` (`engine/convert/zgc_model_gltf.cpp`), with the small JSON reader and writer of `engine/include/engine/zgc_json.h` and the shared Episode II/III hierarchy and XAC animation solver of `engine/include/engine/zgc_xhr.h` (`engine/convert/zgc_xhr.cpp`). Each game describes its models to it in its converter library: `games/x1/convert/x1_model_forms.cpp` (with `games/x1/convert/x1_motion.cpp` for `.jnt`/`.fpk`, [Episode I](../x1/conversion.md#models-as-gltf)), `games/x2/convert/x2_model_forms.cpp` ([Episode II](../x2/conversion.md#models-as-gltf)) and `games/x3/convert/x3_model_forms.cpp`, called by the games' `export_forms` and `import_forms` hooks ([the game module interface](game-module.md#the-modding-hooks), [mods](mods.md)).
 
 [← Back to the index](README.md)
 
@@ -28,11 +28,12 @@ A model that does not start the path's bytes is named by its place in them, in b
 
 | glTF | What it is |
 | --- | --- |
-| Node 0 | The model, named as the file names it. Its children are the joints, then the blocks |
-| A joint node | A joint of the game's skeleton, in the game's order, with the game's rest matrix and a name of the game's numbering ("part 03", "joint 12") |
+| Node 0 | The model, named as the file names it. Its children are the root joints, then the blocks |
+| A joint node | A joint of the game's skeleton, in the game's order, with a name of the game's numbering ("part 03", "joint 12"), placed at its real rest pose (inverted from the model's inverse bind matrix for skinned joints) and parented into its real bone hierarchy (`children`) reconstructed from the paired `.jnt` (Episode I) or `.xhr` (Episodes II and III) file, stored as local `translation`/`rotation`/`scale` |
 | A block node and its mesh | Block n of the twin, named "NNN name" (`003 jimen_up`), with `extras.zohar_block` = n. A rigid block's node holds the matrix of the joint that places it; a skinned block uses the skin |
 | A primitive | The triangles of one material of the block, in the order the block's strips first use the materials. Each strip of the twin gives its triangles with the strip's alternating winding turned, so that a front face is counter-clockwise as glTF has it |
-| The skin `skeleton` | Every joint, with inverse bind matrices that place the vertices at rest as the twin stores them |
+| The skin `skeleton` | Every joint, with explicit `inverseBindMatrices` matching the game's bind matrices (inverted from rest so `world[j] * IBM[j] = I`) |
+| `animations[]` | Optional glTF 2.0 animation clips baked at 30 fps from the model's paired motion packs (`.fpk`/FCV2 in Episode I, `.xap`/XAC in Episode II, `.sme` `xap` sections and `.xap`/XAC in Episode III), included read-only so modders can pose and test skin weights in 3D editors |
 | A material | Material n of the twin, named "material NN", with the picture of its main window as the base colour texture, its colour as the base colour factor, and every value of the twin's record in `extras.zohar_material` (the texture windows, flags, colours, blend values, scroll and fade). `extras.zohar_reflection_image` names the picture of a second window |
 | An image | A relative URI to the picture that the extraction writes for the texture set the model is drawn with (from `models/data/char/pc/kosmos.lex/` the URI `../../../../textures/data/char/pc/kosmos.xtx/03.png`, `#` written `%23`; `zgc::form_picture_uri`), so that a picture edited in a picture editor is the file the 3D program shows |
 | `asset.extras.zohar` | The format (1), the game, the path, the offset and the counts of blocks, materials and joints |
@@ -49,7 +50,7 @@ The vertex attributes:
 | `_FACE_NORMAL` | The face normal the game keeps per vertex: that of the triangle the vertex closes |
 | `_NORMAL_INDEX` | Episode I's map blocks: the index into the table of 114 unit vectors that the point lights read |
 
-Animations are not exported. The games drive the joints with motion files of their own, per joint and per frame, which the game code reads and blends; the file holds the skeleton at rest and the weights that bind the vertices to it.
+Animations are exported read-only whenever the model has a paired skeleton hierarchy and motion pack (`.jnt` + `.fpk` in Episode I; `.xhr` + `.xap` in Episode II; embedded or loose `.xhr` + `.sme`/`.xap` in Episode III), evaluated with each game's own solver (including Episode I's analytical IK chains and Episode II/III's joint orient and parent-scale compensation). The import ignores `animations[]` and joint rest transforms: the games still drive the joints at runtime from their own motion files.
 
 ## The import
 
@@ -80,7 +81,7 @@ The model file itself stays the game's, because the game code reads it: its head
 | Add a block, or a mesh whose name starts with no block's number | Refused: the game addresses blocks by their index |
 | Add, rename or reorder joints, or a skin with other joints | Refused: the game's motion files drive the joints by their place |
 | A new material, or other values of a material (texture windows, flags, blend, program values) | Refused: a window names the texture memory of the paired set, and the flags choose the vertex programs |
-| Joint transforms and the rest pose | Ignored: the game takes them from its own file |
+| Joint transforms, rest pose and animations | Ignored: exported read-only for posing and testing skin weights; the game takes them from its own files |
 | A block with shape targets (morph) | Refused when its geometry changed |
 | Points and lines | Left out, with a note |
 

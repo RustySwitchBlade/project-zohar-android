@@ -209,14 +209,6 @@ void x1_tskUmnSimulationPas(UmnObjectTask *task, void *data) {
 /* Prints the text of the information bar. The bar spans the picture and its text is laid out from the
  * bar's left end, so the text keeps that edge: a text that crossed the middle would be torn apart by the
  * span. */
-static void simulationInfoText(WindowDX *window, void *argument) {
-    int outer = x1_frame_anchor();
-
-    x1_frame_anchor_set(ZR_ANCHOR_LEFT);
-    x1_MenuInfoWindow(window, argument);
-    x1_frame_anchor_set(outer);
-}
-
 /* Object task for the information bar. While a list entry is selected it shows that simulation's name and period text,
  * and it slides in and out with the tab state. */
 void x1_tskUmnSimulationInfo(UmnObjectTask *task, void *data) {
@@ -247,7 +239,7 @@ void x1_tskUmnSimulationInfo(UmnObjectTask *task, void *data) {
             work->window.height = 54;
             work->window.style = work->color;
             pos = &work->info;
-            work->window.close_callback = simulationInfoText;
+            work->window.close_callback = x1_MenuInfoWindow;
             work->window.close_callback_arg = pos;
             pos->x = 0;
             work->window.state = WINDOWDX_STATE_OPEN;

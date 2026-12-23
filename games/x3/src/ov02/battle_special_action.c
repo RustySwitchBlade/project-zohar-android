@@ -23,6 +23,7 @@
 #include "ov02/unit_motion.h"
 #include "ov02/battle_action_state.h"
 #include "main/xenoActor.h"
+#include "x3_cheats.h"
 #include "main/filter.h"
 #include "main/battleHudWidgets.h"
 
@@ -287,7 +288,7 @@ void x3_battleUnitTrySteal(BattleUnit *battleUnit, int percent) {
     }
     if (category == 0) {
         strcpy(battleDropMessage, x3_stringTableGet(39));
-    } else if (x3_battleRollPercent(percent) != 0) {
+    } else if (x3_cheat_guaranteed_steal() || x3_battleRollPercent(percent) != 0) {
         battleUnit->targetingFlags |= UNIT_FLAG_ROBBED;
         x3_battleInventoryAddOne(category, itemId);
         strcpy(battleDropMessage, x3_stringTableGet(36));

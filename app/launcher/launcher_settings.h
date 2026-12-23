@@ -11,6 +11,7 @@
 #include "settings_rows.h"
 
 #include <cstdint>
+#include <map>
 
 namespace Rml {
 class ElementDocument;
@@ -26,11 +27,26 @@ enum HomeMove {
     MOVE_RIGHT,
     MOVE_SELECT,
     MOVE_BACK,
-    MOVE_DATA,  /* main screen: the game data */
-    MOVE_RESET, /* settings: the focused row's default */
-    MOVE_PREV,  /* settings: the category before */
-    MOVE_NEXT,  /* and the one after */
-    MOVE_MENU   /* over a game: back to it from any page */
+    MOVE_DATA,      /* main screen: the game data */
+    MOVE_RESET,     /* settings: the focused row's default */
+    MOVE_CLEAR,     /* settings: unbind/clear a binding row */
+    MOVE_PAGE_UP,   /* settings: jump one page up */
+    MOVE_PAGE_DOWN, /* settings: jump one page down */
+    MOVE_PREV,      /* settings: the category before */
+    MOVE_NEXT,      /* and the one after */
+    MOVE_MENU       /* over a game: back to it from any page */
+};
+
+/* Cursor and scroll position remembered per category across tab switches and reopenings. */
+struct SettingsCategoryPlace {
+    int focus = 0;
+    float scroll = 0.0f;
+    bool has_row = false;
+    SettingsRow row;
+};
+struct SettingsMemory {
+    int last_category = 0;
+    std::map<int, SettingsCategoryPlace> categories;
 };
 
 struct LauncherSettings;
@@ -38,8 +54,16 @@ struct LauncherSettings;
 LauncherSettings *launcher_settings_create(Rml::ElementDocument *document, const SettingsRows &rows);
 void launcher_settings_destroy(LauncherSettings *s);
 
-/* Shows a category from its first row. */
+/* Shows a category, restoring its remembered row and scroll position if visited before. */
 void launcher_settings_show(LauncherSettings *s, int category);
+int launcher_settings_category(const LauncherSettings *s);
+/* Saves the current category's cursor and scroll position when closing the settings screen. */
+void launcher_settings_hide(LauncherSettings *s);
+/* The last category shown (0 before any). */
+int launcher_settings_last_category(const LauncherSettings *s);
+/* Exports or restores the per-category cursor memory (e.g. when the in-game menu is torn down and recreated). */
+SettingsMemory launcher_settings_memory(const LauncherSettings *s);
+void launcher_settings_set_memory(LauncherSettings *s, const SettingsMemory &memory);
 /* Opens one of the pages of the category that shows. */
 void launcher_settings_open(LauncherSettings *s, const SettingsPage &page);
 /* Leaves a page for the row that opened it. Returns false when a category shows: Back is then the caller's. */
@@ -50,9 +74,10 @@ bool launcher_settings_on_page(const LauncherSettings *s);
 void launcher_settings_reload(LauncherSettings *s);
 /* The window has the focus again: the same for a page of files. */
 void launcher_settings_returned(LauncherSettings *s);
-/* The words of the bar for the focused row: what choosing it does, and its default, "" for none. */
+/* The words of the bar for the focused row: what choosing it does, its default, and clear, "" for none. */
 std::string launcher_settings_select_text(const LauncherSettings *s);
 std::string launcher_settings_reset_text(const LauncherSettings *s);
+std::string launcher_settings_clear_text(LauncherSettings *s);
 /* MOVE_BACK is the caller's. size: the step that Left and Right take in a number (settings_row_step). */
 void launcher_settings_move(LauncherSettings *s, HomeMove move, int size = 1);
 /* The index of the row with the focus, -1 for none. */
@@ -87,6 +112,11 @@ bool launcher_settings_capturing(const LauncherSettings *s);
 /* The screen's own question: about a key or button that another control already has, or about the control
  * profiles. text is what was typed into the dialog's field. */
 bool launcher_settings_question(LauncherSettings *s, HomeDialog *dialog);
+/* RetroAchievements sign-in: checks the kept sign-in once at the start, and says whether a sign-in dialog is up. */
+void launcher_settings_check_account(LauncherSettings *s);
+bool launcher_settings_account_asks(LauncherSettings *s);
+/* Whether a sign-in dialog is up, not only the check behind the screen. */
+bool launcher_settings_account_dialog(const LauncherSettings *s);
 void launcher_settings_answer(LauncherSettings *s, int choice, const std::string &text);
 /* The SETTINGS_LINK_ chosen since the last call, once, with its row. */
 int launcher_settings_take_link(LauncherSettings *s, SettingsRow *row);

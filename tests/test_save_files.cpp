@@ -4,8 +4,10 @@
 #include "ui_strings.h"
 
 #include "zohar/zsv.h"
+#include "zohar/zsv_card.h"
 #include "ztest.h"
 
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -14,7 +16,8 @@
 
 namespace {
 
-std::string folder; /* of the store that opens next */
+std::string folder;   /* of the store that opens next */
+size_t icon_size = 0; /* of the icon beside the block, 0 for none */
 
 int block_check(const void *block, size_t size) {
     if (size != 64)
@@ -33,6 +36,16 @@ int folder_files(const char *main_pack, int, const uint8_t *block, uint32_t size
     files[0].data = const_cast<uint8_t *>(block);
     files[0].size = size;
     *count = 1;
+    if (icon_size) {
+        static std::vector<uint8_t> icon;
+        icon.assign(icon_size, 1);
+        if (max < 2)
+            return Z_ERROR_RANGE;
+        std::snprintf(files[1].name, sizeof(files[1].name), "icon.ico");
+        files[1].data = icon.data();
+        files[1].size = static_cast<uint32_t>(icon.size());
+        *count = 2;
+    }
     return Z_OK;
 }
 
@@ -96,9 +109,54 @@ int main(int argc, char **argv) {
     ZTEST_CHECK(save_files_export(&kGame, "", 4, root + "card.MCD", false, "pack").good);
     ZTEST_CHECK(std::filesystem::file_size(root + "card.MCD", ec) > 8000000);
     ZTEST_CHECK(save_files_export(&kGame, "", 1, root + "named", true, "pack").good);
-    ZTEST_CHECK(std::filesystem::exists(root + "named"));
+    ZTEST_CHECK(std::filesystem::exists(root + "named.ps2"));
+    /* A card image that is there is taken by the name it has. */
+    std::filesystem::rename(root + "named.ps2", root + "named", ec);
+    ZTEST_CHECK(save_files_export(&kGame, "", 4, root + "named", true, "pack").good);
+    ZTEST_CHECK(!std::filesystem::exists(root + "named.ps2"));
+    /* A card named .ps2 is a card image, and takes every save exported to it. */
+    ZTEST_CHECK(save_files_export(&kGame, "", 1, root + "phone.ps2", false, "pack").good);
+    ZTEST_CHECK(save_files_export(&kGame, "", 4, root + "phone.ps2", false, "pack").good);
+    ZTEST_CHECK(!std::filesystem::exists(root + "phone.ps2.psu"));
+    ZsvCardCheckReport card = {};
+    ZTEST_CHECK_EQ(zsv_card_check_image((root + "phone.ps2").c_str(), &card), Z_OK);
+    ZTEST_CHECK_EQ(card.folders, 2);
+    /* The card image chosen in the dialog while the name still has the other kind's extension. */
+    ZTEST_CHECK(save_files_export(&kGame, "", 1, root + "kept.psu", true, "pack").good);
+    ZTEST_CHECK(!std::filesystem::exists(root + "kept.psu"));
+    ZTEST_CHECK_EQ(zsv_card_check_image((root + "kept.ps2").c_str(), &card), Z_OK);
+    ZTEST_CHECK(save_files_export(&kGame, "", 4, root + "kept.psu", true, "pack").good);
+    ZTEST_CHECK(std::filesystem::exists(root + "kept (2).ps2"));
+    ZTEST_CHECK(zsv_card_check_image((root + "kept.ps2").c_str(), &card) == Z_OK && card.folders == 1);
     const SaveFilesResult none = save_files_export(&kGame, "", 1, root + "none.psu", false, "");
     ZTEST_CHECK(!none.good && !none.message.empty() && !std::filesystem::exists(root + "none.psu"));
+
+    /* Every used slot in one card, without the automatic save. */
+    SaveFilesResult all = save_files_export_all(&kGame, "", root + "all", "pack");
+    ZTEST_CHECK(all.good);
+    ZTEST_CHECK_STR(all.message.c_str(), ("Exported 2 of 2 saves to " + root + "all.ps2.").c_str());
+    ZTEST_CHECK(zsv_card_check_image((root + "all.ps2").c_str(), &card) == Z_OK && card.folders == 2);
+    /* Again into the same card: the saves there are replaced. */
+    ZTEST_CHECK(save_files_export_all(&kGame, "", root + "all.ps2", "pack").good);
+    ZTEST_CHECK(zsv_card_check_image((root + "all.ps2").c_str(), &card) == Z_OK && card.folders == 2);
+    /* A damaged save is told and does not keep the others back. */
+    write_slot(6, 9);
+    all = save_files_export_all(&kGame, "", root + "some.ps2", "pack");
+    ZTEST_CHECK(!all.good && all.message.find("Exported 2 of 3 saves") == 0);
+    /* More saves than the card has room for: as many as fit, and the card stays whole. */
+    folder = root + "many";
+    for (int slot = 1; slot <= 12; slot++)
+        write_slot(slot, 7);
+    icon_size = 1000000;
+    all = save_files_export_all(&kGame, "", root + "full.ps2", "pack");
+    icon_size = 0;
+    ZTEST_CHECK(!all.good && all.message.find("Exported 8 of 12 saves") == 0);
+    ZTEST_CHECK(all.message.find("no room for the others") != std::string::npos);
+    ZTEST_CHECK(zsv_card_check_image((root + "full.ps2").c_str(), &card) == Z_OK && card.folders == 8);
+    /* Nothing to export writes no file. */
+    folder = root + "nothing";
+    ZTEST_CHECK(!save_files_export_all(&kGame, "", root + "nothing.ps2", "pack").good);
+    ZTEST_CHECK(!std::filesystem::exists(root + "nothing.ps2"));
 
     /* A used slot is kept until the player says otherwise; the others are in all the same. */
     folder = root + "to";
@@ -108,6 +166,9 @@ int main(int argc, char **argv) {
     ZTEST_CHECK(save_files_list(&kGame, "", &slots) && slots.size() == 2);
     r = save_files_import(&kGame, "", root + "card.MCD", true);
     ZTEST_CHECK(r.good && r.in_use == 0);
+    folder = root + "phone";
+    ZTEST_CHECK(save_files_import(&kGame, "", root + "phone.ps2", false).good);
+    ZTEST_CHECK(save_files_list(&kGame, "", &slots) && slots.size() == 2);
     ZTEST_CHECK(!save_files_import(&kGame, "", root + "absent.psu", false).good);
     ZTEST_END();
 }

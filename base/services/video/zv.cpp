@@ -3,12 +3,15 @@
 
 #include "zohar/zlog.h"
 #include "zohar/zmod.h"
+#include "zohar/zp.h"
+#include "zohar/zrt.h"
 
 #include <cstdio>
 #include <cstring>
 
 #ifdef ZOHAR_HAVE_FFMPEG
 
+#include "zv_convert.h"
 #include "zv_source.h"
 
 extern "C" {
@@ -19,6 +22,10 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace zv {
@@ -120,7 +127,17 @@ struct ZvMovie {
     bool draining = false;
     /* A movie the library's probing recognised, not one of the games' own kinds. */
     bool probed = false;
+    bool is_mpeg2 = false;
+    /* Stream metadata captured once at open_source() so zv_info/zv_display_aspect/frame_times
+     * never race with the decode-ahead worker. */
+    int info_width = 0, info_height = 0;
+    AVRational info_rate = {0, 1};
+    int64_t info_pictures = -1;
+    int aspect_num = 0, aspect_den = 0;
+    AVRational stream_time_base = {0, 1};
+    int64_t stream_start_time = AV_NOPTS_VALUE;
     int64_t index = 0;
+    zv::ConvertScratch convert_scratch;
     std::vector<uint8_t> rgba;
     /* Paced reading (zv_picture_at): the next picture decoded ahead, and the times of the one
      * shown in microseconds. */
@@ -131,88 +148,43 @@ struct ZvMovie {
     int64_t shown_time = 0, shown_end = 0;
     int64_t first_stamp = AV_NOPTS_VALUE;
     int64_t stamp_unit = 0; /* one unit of the video stream's time stamps in microseconds */
+
+    /* Bounded decode-ahead worker queue (used outside deterministic --step mode). */
+    bool threaded = false;
+    std::thread worker;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<AVFrame *> ready;
+    std::vector<AVFrame *> spare;
+    bool worker_stop = false;
+    bool worker_eof = false;
+    int worker_error = 0;
 };
 
 namespace {
 
-uint8_t clamp8(int v) {
-    return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v);
-}
-
-/* The coefficients of a matrix from YUV to RGB in units of 1/65536: the brightness scale, red from
- * Cr, green from Cb and Cr, blue from Cb. */
-struct Matrix {
-    int luma, r_cr, g_cb, g_cr, b_cb;
-    bool full_range;
-};
-
-/* Planar 4:2:0 or 4:2:2 or 4:4:4 video into RGBA. Samples of more than 8 bits (T uint16_t) are
- * brought to 8 by shift. */
-template <typename T>
-void convert(const AVFrame *f, int shift_x, int shift_y, int shift, const Matrix &k, std::vector<uint8_t> &out) {
-    out.resize(static_cast<size_t>(f->width) * static_cast<size_t>(f->height) * 4);
-    for (int y = 0; y < f->height; y++) {
-        const T *row_y = reinterpret_cast<const T *>(f->data[0] + static_cast<ptrdiff_t>(y) * f->linesize[0]);
-        const T *row_u = reinterpret_cast<const T *>(f->data[1] + static_cast<ptrdiff_t>(y >> shift_y) * f->linesize[1]);
-        const T *row_v = reinterpret_cast<const T *>(f->data[2] + static_cast<ptrdiff_t>(y >> shift_y) * f->linesize[2]);
-        uint8_t *dst = &out[static_cast<size_t>(y) * static_cast<size_t>(f->width) * 4];
-        for (int x = 0; x < f->width; x++) {
-            int luma = row_y[x] >> shift, cb = (row_u[x >> shift_x] >> shift) - 128, cr = (row_v[x >> shift_x] >> shift) - 128;
-            int r, g, b;
-            if (k.full_range) {
-                r = luma + ((k.r_cr * cr + 32768) >> 16);
-                g = luma - ((k.g_cb * cb + k.g_cr * cr + 32768) >> 16);
-                b = luma + ((k.b_cb * cb + 32768) >> 16);
-            } else {
-                int c = k.luma * (luma - 16);
-                r = (c + k.r_cr * cr + 32768) >> 16;
-                g = (c - k.g_cb * cb - k.g_cr * cr + 32768) >> 16;
-                b = (c + k.b_cb * cb + 32768) >> 16;
-            }
-            dst[0] = clamp8(r);
-            dst[1] = clamp8(g);
-            dst[2] = clamp8(b);
-            dst[3] = 128;
-            dst += 4;
-        }
-    }
-}
-
-/* The matrices of standard-definition video (the games' movies) and of HD video. */
-const Matrix kStudio601 = {76309, 104597, 25675, 53279, 132201, false};
-const Matrix kFull601 = {65536, 91881, 22554, 46802, 116130, true};
-const Matrix kStudio709 = {76309, 117489, 13954, 34903, 138438, false};
-const Matrix kFull709 = {65536, 103206, 12276, 30679, 121609, true};
+constexpr size_t kDecodeAhead = 4;
 
 /* Converts the decoded frame f into the movie's RGBA picture. */
 int convert_frame(ZvMovie *m, const AVFrame *f) {
-    int shift_x = 1, shift_y = 1, bits = 8;
-    bool full_range = f->color_range == AVCOL_RANGE_JPEG;
-    switch (f->format) {
-    case AV_PIX_FMT_YUVJ420P: full_range = true; break;
-    case AV_PIX_FMT_YUV420P: break;
-    case AV_PIX_FMT_YUV422P: shift_y = 0; break;
-    case AV_PIX_FMT_YUV444P: shift_x = shift_y = 0; break;
-    case AV_PIX_FMT_YUV420P10LE: bits = 10; break;
-    case AV_PIX_FMT_YUV422P10LE: shift_y = 0; bits = 10; break;
-    case AV_PIX_FMT_YUV444P10LE: shift_x = shift_y = 0; bits = 10; break;
-    default:
-        zlog_write(log_channel(), ZLOG_ERROR, "picture format %d is not handled", f->format);
-        return Z_ERROR_UNSUPPORTED;
-    }
-    /* High-definition pictures of a replacement movie use the HD matrix unless the file names the
-     * standard-definition one. */
-    const bool hd = m->probed && f->height >= 720 && f->colorspace != AVCOL_SPC_BT470BG &&
-                    f->colorspace != AVCOL_SPC_SMPTE170M;
-    const Matrix &k = hd ? (full_range ? kFull709 : kStudio709) : (full_range ? kFull601 : kStudio601);
-    if (bits == 8)
-        convert<uint8_t>(f, shift_x, shift_y, 0, k, m->rgba);
-    else
-        convert<uint16_t>(f, shift_x, shift_y, bits - 8, k, m->rgba);
-    return Z_OK;
+    return zv::convert_avframe(f, m->probed, m->is_mpeg2, m->convert_scratch, m->rgba);
 }
 
 void release(ZvMovie *m) {
+    if (m->worker.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(m->mutex);
+            m->worker_stop = true;
+            m->changed.notify_all();
+        }
+        m->worker.join();
+    }
+    for (AVFrame *f : m->ready)
+        av_frame_free(&f);
+    m->ready.clear();
+    for (AVFrame *f : m->spare)
+        av_frame_free(&f);
+    m->spare.clear();
     if (m->packet)
         av_packet_free(&m->packet);
     if (m->frame)
@@ -264,6 +236,69 @@ int decode_frame(ZvMovie *m, AVFrame *f) {
     }
 }
 
+void decode_worker(ZvMovie *m) {
+    for (;;) {
+        AVFrame *f = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(m->mutex);
+            m->changed.wait(lock, [m] { return m->worker_stop || m->ready.size() < kDecodeAhead; });
+            if (m->worker_stop)
+                return;
+            if (!m->spare.empty()) {
+                f = m->spare.back();
+                m->spare.pop_back();
+            }
+        }
+        if (!f)
+            f = av_frame_alloc();
+        if (!f) {
+            std::lock_guard<std::mutex> lock(m->mutex);
+            m->worker_error = Z_ERROR_OUT_OF_MEMORY;
+            m->changed.notify_all();
+            return;
+        }
+        const int got = decode_frame(m, f);
+        std::lock_guard<std::mutex> lock(m->mutex);
+        if (got == 0) {
+            m->ready.push_back(f);
+            m->changed.notify_all();
+            continue;
+        }
+        av_frame_unref(f);
+        m->spare.push_back(f);
+        if (got == -1)
+            m->worker_eof = true;
+        else
+            m->worker_error = got;
+        m->changed.notify_all();
+        return;
+    }
+}
+
+/* Pulls the next decoded frame into *slot. Returns 0 on frame, -1 on EOF, or < -1 on ZError. */
+int pull_frame(ZvMovie *m, AVFrame **slot) {
+    if (!m->threaded) {
+        if (!*slot)
+            *slot = av_frame_alloc();
+        if (!*slot)
+            return Z_ERROR_OUT_OF_MEMORY;
+        return decode_frame(m, *slot);
+    }
+    std::unique_lock<std::mutex> lock(m->mutex);
+    m->changed.wait(lock, [m] { return !m->ready.empty() || m->worker_eof || m->worker_error; });
+    if (m->ready.empty())
+        return m->worker_error ? m->worker_error : -1;
+    AVFrame *next = m->ready.front();
+    m->ready.pop_front();
+    if (*slot) {
+        av_frame_unref(*slot);
+        m->spare.push_back(*slot);
+    }
+    *slot = next;
+    m->changed.notify_all();
+    return 0;
+}
+
 void give_picture(ZvMovie *m, const AVFrame *f, ZvPicture *out) {
     out->width = f->width;
     out->height = f->height;
@@ -309,16 +344,35 @@ ZvMovie *open_source(ZvMovie *m, const ZvOpenParams *params) {
     }
     m->codec = avcodec_alloc_context3(decoder);
     avcodec_parameters_to_context(m->codec, m->format->streams[m->video_stream]->codecpar);
-    /* A replacement movie may be large: its decoder uses the processor's threads. */
-    if (m->probed)
-        m->codec->thread_count = 0;
+    /* Let FFmpeg parallelize decoding across CPU cores for all video codecs. */
+    m->codec->thread_count = 0;
     if (avcodec_open2(m->codec, decoder, nullptr) < 0) {
         release(m);
         return nullptr;
     }
     m->frame = av_frame_alloc();
     m->packet = av_packet_alloc();
-    m->stamp_unit = av_rescale_q(1, m->format->streams[m->video_stream]->time_base, AVRational{1, 1000000});
+    AVStream *stream = m->format->streams[m->video_stream];
+    m->is_mpeg2 = m->codec->codec_id == AV_CODEC_ID_MPEG2VIDEO || m->codec->codec_id == AV_CODEC_ID_IPU;
+    m->info_width = m->codec->width;
+    m->info_height = m->codec->height;
+    m->info_rate = stream->avg_frame_rate.num ? stream->avg_frame_rate : stream->r_frame_rate;
+    m->info_pictures = stream->nb_frames > 0 ? stream->nb_frames : -1;
+    m->stream_time_base = stream->time_base;
+    m->stream_start_time = stream->start_time;
+    AVRational pixel = av_guess_sample_aspect_ratio(m->format, stream, nullptr);
+    if (pixel.num <= 0 || pixel.den <= 0)
+        pixel = AVRational{1, 1};
+    av_reduce(&m->aspect_num, &m->aspect_den, static_cast<int64_t>(m->info_width) * pixel.num,
+              static_cast<int64_t>(m->info_height) * pixel.den, INT32_MAX);
+    m->stamp_unit = av_rescale_q(1, stream->time_base, AVRational{1, 1000000});
+    if (zrt_clock_mode() != ZRT_CLOCK_STEP) {
+        m->threaded = true;
+        m->worker = std::thread([m] {
+            zp_thread_set_name("video");
+            decode_worker(m);
+        });
+    }
     return m;
 }
 
@@ -342,38 +396,29 @@ ZvMovie *zv_open_memory(const void *data, int64_t size, const ZvOpenParams *para
 }
 
 int zv_info(ZvMovie *m, int *width, int *height, int *rate_num, int *rate_den, int64_t *pictures) {
-    const AVStream *stream = m->format->streams[m->video_stream];
     if (width)
-        *width = m->codec->width;
+        *width = m->info_width;
     if (height)
-        *height = m->codec->height;
-    AVRational rate = stream->avg_frame_rate.num ? stream->avg_frame_rate : stream->r_frame_rate;
+        *height = m->info_height;
     if (rate_num)
-        *rate_num = rate.num;
+        *rate_num = m->info_rate.num;
     if (rate_den)
-        *rate_den = rate.den;
+        *rate_den = m->info_rate.den;
     if (pictures)
-        *pictures = stream->nb_frames > 0 ? stream->nb_frames : -1;
+        *pictures = m->info_pictures;
     return Z_OK;
 }
 
 int zv_display_aspect(ZvMovie *m, int *num, int *den) {
-    AVStream *stream = m->format->streams[m->video_stream];
-    AVRational pixel = av_guess_sample_aspect_ratio(m->format, stream, nullptr);
-    if (pixel.num <= 0 || pixel.den <= 0)
-        pixel = AVRational{1, 1};
-    int n = 0, d = 0;
-    av_reduce(&n, &d, static_cast<int64_t>(m->codec->width) * pixel.num,
-              static_cast<int64_t>(m->codec->height) * pixel.den, INT32_MAX);
     if (num)
-        *num = n;
+        *num = m->aspect_num;
     if (den)
-        *den = d;
-    return n > 0 && d > 0 ? Z_OK : Z_ERROR_UNSUPPORTED;
+        *den = m->aspect_den;
+    return m->aspect_num > 0 && m->aspect_den > 0 ? Z_OK : Z_ERROR_UNSUPPORTED;
 }
 
 int zv_next_picture(ZvMovie *m, ZvPicture *out) {
-    int result = decode_frame(m, m->frame);
+    int result = pull_frame(m, &m->frame);
     if (result != 0)
         return result;
     result = convert_frame(m, m->frame);
@@ -387,8 +432,7 @@ namespace {
 
 /* The time of a decoded frame and its length in microseconds from the movie's first picture. */
 void frame_times(ZvMovie *m, const AVFrame *f, int64_t index, int64_t *start, int64_t *length) {
-    const AVStream *stream = m->format->streams[m->video_stream];
-    AVRational rate = stream->avg_frame_rate.num ? stream->avg_frame_rate : stream->r_frame_rate;
+    AVRational rate = m->info_rate;
     if (rate.num <= 0 || rate.den <= 0)
         rate = AVRational{30000, 1001};
     const int64_t period = av_rescale(1000000, rate.den, rate.num);
@@ -397,21 +441,19 @@ void frame_times(ZvMovie *m, const AVFrame *f, int64_t index, int64_t *start, in
         *start = index * period;
     } else {
         if (m->first_stamp == AV_NOPTS_VALUE)
-            m->first_stamp = stream->start_time != AV_NOPTS_VALUE ? std::min(stream->start_time, stamp) : stamp;
-        *start = av_rescale_q(stamp - m->first_stamp, stream->time_base, AVRational{1, 1000000});
+            m->first_stamp = m->stream_start_time != AV_NOPTS_VALUE ? std::min(m->stream_start_time, stamp) : stamp;
+        *start = av_rescale_q(stamp - m->first_stamp, m->stream_time_base, AVRational{1, 1000000});
     }
-    *length = f->duration > 0 ? av_rescale_q(f->duration, stream->time_base, AVRational{1, 1000000}) : period;
+    *length = f->duration > 0 ? av_rescale_q(f->duration, m->stream_time_base, AVRational{1, 1000000}) : period;
 }
 
 } // namespace
 
 int zv_picture_at(ZvMovie *m, int64_t time, ZvPicture *out) {
-    if (!m->ahead)
-        m->ahead = av_frame_alloc();
     bool taken = false;
     for (;;) {
         if (!m->ahead_ready && !m->ended) {
-            int result = decode_frame(m, m->ahead);
+            int result = pull_frame(m, &m->ahead);
             if (result == -1)
                 m->ended = true;
             else if (result != 0)

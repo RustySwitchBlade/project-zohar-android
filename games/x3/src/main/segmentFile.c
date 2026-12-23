@@ -23,6 +23,7 @@
 #include "main/xglFontDraw.h"
 #include "main/xgl_font.h"
 #include "main/xgl_pad.h"
+#include "x3_frame.h"
 #include "shared.h"
 
 int x3_sbNativeSegAddrOn(SbThread *thread, int *status);
@@ -361,7 +362,8 @@ void x3_segmentFileSetupFrames(void) {
     f32 planeX;
 
     x3_doorFrameInit(&screen->planeObjects[0]);
-    planeX = 520.0f;
+    /* PORT: park the door frames past the right edge of the wider picture while waiting to slide in. */
+    planeX = 520.0f + (f32)(x3_frame_picture_extend() > 0 ? x3_frame_picture_extend() : 0);
     x3_doorFrameInit(&screen->planeObjects[1]);
     x3_doorFrameInit(&screen->planeObjects[2]);
     screen->planeObjects[0].isLeftShifted = 1;
@@ -573,7 +575,8 @@ void x3_segmentFileSlideOutStart(void) {
     f32 y1;
     f32 y2;
 
-    right = 520.0f;
+    /* PORT: slide the door frames past the right edge of the wider picture when leaving the list. */
+    right = 520.0f + (f32)(x3_frame_picture_extend() > 0 ? x3_frame_picture_extend() : 0);
     left = 49.9f;
     top = 0.0f;
     y0 = x3_gDoorFrameBasePositions[1];

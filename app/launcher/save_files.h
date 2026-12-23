@@ -34,7 +34,10 @@ SaveFilesResult save_files_import(const ZsvTransfer *t, const std::string &progr
                                   bool replace);
 /* Writes a slot to a file: a .psu file or, for the name of a card image or with card_image, into that
  * image. main_pack: the game's main pack, which has the icons. */
-SaveFilesResult save_files_export(const ZsvTransfer *t, const std::string &program, int slot, std::string target,
+SaveFilesResult save_files_export(const ZsvTransfer *t, const std::string &program, int slot, const std::string &target,
                                   bool card_image, const std::string &main_pack);
+/* Writes every used slot into one card image, as many as it has room for. The automatic save stays out. */
+SaveFilesResult save_files_export_all(const ZsvTransfer *t, const std::string &program, const std::string &target,
+                                      const std::string &main_pack);
 
 #endif

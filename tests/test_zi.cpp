@@ -15,12 +15,129 @@ static void event(int type, int a = 0, int b = 0, int c = 0) {
     zi_handle_event(&e);
 }
 
-static void pad_added(int device, const char *model) {
+static void pad_added(int device, const char *model, int player_index = -1) {
     ZpEvent e = {};
     e.type = ZP_EVENT_GAMEPAD_ADDED;
     e.a = device;
+    e.b = player_index >= 0 ? player_index + 1 : 0;
     std::snprintf(e.text, sizeof(e.text), "%s", model);
     zi_handle_event(&e);
+}
+
+/* Platform player-index ordering (e.g. Steam Input virtual pad slots on a docked Steam Deck),
+ * fallback to connection order when unknown, explicit model rules, and disconnect/reconnect. */
+static void check_player_index_ordering() {
+    enum { PAD_SOUTH = 0, PAD_START = 6 };
+    const char kSteam[] = "pad-28de-11ff";
+    const char kXbox[] = "pad-045e-028e";
+    const char kShapes[] = "pad-054c-0ce6";
+    ZiPadState s;
+
+    /* Reversed connection order: Steam slot 1 connects before slot 0. */
+    zi_init();
+    ZTEST_CHECK_EQ(zi_gamepad_port(9999), -1);
+    pad_added(8, kSteam, 1); /* alone: still drives pad 1 */
+    ZTEST_CHECK_EQ(zi_gamepad_port(8), 0);
+    pad_added(9, kSteam, 0); /* slot 0 arrives: takes pad 1, slot 1 moves to pad 2 */
+    ZTEST_CHECK_EQ(zi_gamepad_port(9), 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(8), 1);
+
+    ZiDeviceInfo info[4];
+    ZTEST_CHECK_EQ(zi_gamepad_list(info, 4), 2);
+    ZTEST_CHECK_EQ(info[0].device, 8);
+    ZTEST_CHECK_EQ(info[0].port, 1);
+    ZTEST_CHECK_EQ(info[0].player_index, 1);
+    ZTEST_CHECK_EQ(info[1].device, 9);
+    ZTEST_CHECK_EQ(info[1].port, 0);
+    ZTEST_CHECK_EQ(info[1].player_index, 0);
+
+    event(ZP_EVENT_GAMEPAD_BUTTON, 9, PAD_SOUTH, 1);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 8, PAD_START, 1);
+    zi_frame_advance();
+    zi_pad_poll(0, &s);
+    ZTEST_CHECK_EQ(s.buttons, ZI_CROSS);
+    zi_pad_poll(1, &s);
+    ZTEST_CHECK(s.connected && s.buttons == ZI_START);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 9, PAD_SOUTH, 0);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 8, PAD_START, 0);
+
+    /* Disconnect primary pad (undocking), press button on remaining pad to claim empty auto pad 1,
+     * then reconnect slot 0 (redocking) to restore slot 0 on pad 1 and slot 1 on pad 2. */
+    event(ZP_EVENT_GAMEPAD_REMOVED, 9);
+    ZTEST_CHECK_EQ(zi_gamepad_port(9), -1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(8), 1); /* stays on pad 2 until used */
+    event(ZP_EVENT_GAMEPAD_BUTTON, 8, PAD_SOUTH, 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(8), 0); /* claimed empty auto pad 1 */
+    zi_frame_advance();
+    zi_pad_poll(0, &s);
+    ZTEST_CHECK_EQ(s.buttons, ZI_CROSS);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 8, PAD_SOUTH, 0);
+    pad_added(19, kSteam, 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(19), 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(8), 1);
+
+    /* Button symbols follow the displaced/promoted pad 1 device immediately. */
+    zi_init();
+    pad_added(21, kShapes, 1);
+    ZTEST_CHECK_EQ(zi_button_symbols(), ZI_SYMBOLS_ORIGINAL);
+    pad_added(22, kXbox, 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(22), 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(21), 1);
+    ZTEST_CHECK_EQ(zi_button_symbols(), ZI_SYMBOLS_XBOX);
+
+    /* Three controllers arriving in descending player-index order cascade cleanly. */
+    zi_init();
+    pad_added(30, kSteam, 2);
+    ZTEST_CHECK_EQ(zi_gamepad_port(30), 0);
+    pad_added(31, kSteam, 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(31), 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(30), 1);
+    pad_added(32, kSteam, 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(32), 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(31), 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(30), -1);
+
+    /* Unknown player index (-1) falls back to connection order; slot 1 does not displace an
+     * unknown pad on pad 1, while slot 0 does. */
+    zi_init();
+    pad_added(40, kXbox, -1);
+    pad_added(41, kShapes, -1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(40), 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(41), 1);
+    zi_init();
+    pad_added(42, kXbox, -1);
+    pad_added(43, kShapes, 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(42), 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(43), 1);
+    pad_added(44, kSteam, 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(44), 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(43), 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(42), -1);
+
+    /* Explicit model rule on pad 1 is preserved even when another model has player_index == 0;
+     * switching back to auto restores player-index priority. */
+    zi_init();
+    ZTEST_CHECK_EQ(zi_port_set_gamepad(0, kShapes), Z_OK);
+    pad_added(50, kXbox, 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(50), 1);
+    pad_added(51, kShapes, 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(51), 0);
+    ZTEST_CHECK_EQ(zi_port_set_gamepad(0, "auto"), Z_OK);
+    ZTEST_CHECK_EQ(zi_gamepad_port(50), 0);
+    ZTEST_CHECK_EQ(zi_gamepad_port(51), 1);
+
+    /* Pad 1 set to "none": pressing a button on pad 2 or an unassigned pad never claims pad 1. */
+    ZTEST_CHECK_EQ(zi_port_set_gamepad(0, "none"), Z_OK);
+    ZTEST_CHECK_EQ(zi_gamepad_port(51), 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(50), -1);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 51, PAD_SOUTH, 1);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 50, PAD_SOUTH, 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(51), 1);
+    ZTEST_CHECK_EQ(zi_gamepad_port(50), -1);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 51, PAD_SOUTH, 0);
+    event(ZP_EVENT_GAMEPAD_BUTTON, 50, PAD_SOUTH, 0);
+
+    zi_shutdown();
 }
 
 /* Which button symbols the games show: the setting, and auto following the device that last gave
@@ -291,6 +408,7 @@ int main(int argc, char **argv) {
     }
     std::remove(path.c_str());
     check_button_symbols(path);
+    check_player_index_ordering();
     zi_shutdown();
     ZTEST_END();
 }

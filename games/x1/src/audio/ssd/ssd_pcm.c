@@ -14,6 +14,7 @@ typedef struct SsdPcmStreamState {
     unsigned char reset_control;
     unsigned char active_buffer;
     unsigned char dma_channel;
+    unsigned char stop_on_fade;
     void *buffers[2];
     int buffer_bytes;
     void (*fill_callback)(void *context);
@@ -45,6 +46,7 @@ void x1_ssd_SsdInitPcmStream(int buffer_bytes, void (*callback)(void *), void *c
     x1_SsdPcmStrWork.reset_control = 0;
     x1_SsdPcmStrWork.active_buffer = 0;
     x1_SsdPcmStrWork.dma_channel = 1;
+    x1_SsdPcmStrWork.stop_on_fade = 0;
     x1_sound_hw_lock();
     x1_SsdPcmStrWork.buffers[0] = x1_SsdNewPtr(buffer_bytes * 2);
     x1_sound_hw_unlock();
@@ -81,6 +83,7 @@ void x1_ssd_SsdDisposePcmStream(void) {
         x1_SsdPcmStrWork.buffers[0] = 0;
     }
     x1_SsdPcmStrWork.flags = 0;
+    x1_SsdPcmStrWork.stop_on_fade = 0;
 }
 
 /* Clears the suspended flag and restarts the looped block input while playing. */
@@ -113,6 +116,7 @@ void x1_SsdSuspendPcmStream(void) {
  */
 void x1_ssd_SsdPlayPcmStream(int volume, int duration) {
     x1_SsdPcmStrWork.volume.remaining = 0;
+    x1_SsdPcmStrWork.stop_on_fade = 0;
     if (x1_SsdPcmStrWork.playing != SSD_STREAM_PLAYING) {
         x1_SsdStreamClearMemory(x1_SsdPcmStrWork.buffers[0], x1_SsdPcmStrWork.buffer_bytes * 2);
         x1_SsdPcmStrWork.transfer_busy = 1;
@@ -132,17 +136,20 @@ void x1_ssd_SsdPlayPcmStream(int volume, int duration) {
  * also stopped when the stream is playing.
  */
 void x1_ssd_SsdStopPcmStream(int duration) {
+    x1_sound_hw_lock();
     x1_ssd_SsdSetPcmStreamVolume(0, duration);
     if (!duration) {
-        x1_sound_hw_lock();
+        x1_SsdPcmStrWork.stop_on_fade = 0;
         if (x1_SsdPcmStrWork.playing == SSD_STREAM_PLAYING) {
             x1_SsdPcmStrWork.transfer_busy = 1;
             x1_SsdPcmStrWork.playing = SSD_STREAM_STOPPED;
             x1_sound_hw_block_stop();
             x1_SsdPcmStrWork.transfer_busy = 0;
         }
-        x1_sound_hw_unlock();
+    } else if (x1_SsdPcmStrWork.playing == SSD_STREAM_PLAYING) {
+        x1_SsdPcmStrWork.stop_on_fade = 1;
     }
+    x1_sound_hw_unlock();
 }
 
 int x1_ssd_SsdGetPcmStreamStatus(void) {
@@ -174,6 +181,7 @@ void x1_ssd_SsdSetPcmStreamData(const void *source) {
 /* Sets the volume at once when duration is 0, otherwise ramps to it over duration. */
 void x1_ssd_SsdSetPcmStreamVolume(int volume, int duration) {
     int target = volume << 16;
+    x1_SsdPcmStrWork.stop_on_fade = 0;
     if (!duration) {
         int level;
         x1_SsdPcmStrWork.volume.current.value = target;
@@ -202,6 +210,15 @@ void x1_SsdPcmStreamVolumeFadeProc(SsdGlobalWork *work, void *context) {
         level = volume >> 16;
         level = (level * level) << 1;
         x1_sound_hw_block_volume(level, level);
+        if (stream->volume.remaining == 0 && stream->stop_on_fade) {
+            stream->stop_on_fade = 0;
+            if (stream->playing == SSD_STREAM_PLAYING) {
+                stream->transfer_busy = 1;
+                stream->playing = SSD_STREAM_STOPPED;
+                x1_sound_hw_block_stop();
+                stream->transfer_busy = 0;
+            }
+        }
     }
 }
 

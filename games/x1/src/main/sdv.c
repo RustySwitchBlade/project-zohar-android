@@ -975,7 +975,18 @@ static int sdvTransOffset(SdvScreenPoint *screen, const SdvScreenPoint *offset, 
     if (x1_MMathRotTransPersClip(&projected.vector, camera, &view_matrix, &position) != 0)
         return 0;
     *screen = projected.point;
-    screen->x = (screen->x >> 4) - 1792;
+    {
+        int frameWidth = x1_frame_picture_width();
+        int projectedX = screen->x >> 4;
+
+        /* PORT: DefocusMainType07 draws in 512-wide space stretched via ZR_ANCHOR_FILL; remap wide
+         * projected X back into [0 .. 512] so off-center radial zoom aligns with the 3D scene. */
+        if (frameWidth > ZR_GAME_WIDTH) {
+            screen->x = ((projectedX - (2048 - frameWidth / 2)) * ZR_GAME_WIDTH) / frameWidth;
+        } else {
+            screen->x = projectedX - 1792;
+        }
+    }
     screen->y = (screen->y >> 4) - 1824;
     if (key->depth_step != 0) {
         screen->z += key->depth_step;

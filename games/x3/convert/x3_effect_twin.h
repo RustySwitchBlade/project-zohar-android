@@ -7,9 +7,10 @@
  * (engine/zgc_effect_twin.h), built by its builder, and the run time finds it the same way
  * (games/x3/port/x3_effect.c, the entry "twin:effect:<16 hexadecimal digits>" of the render pack).
  *
- * The common package is ef\esp\default.esp, or ef\esp\cfdef.esp in the field (characterResourceTable.c,
- * gXcNameDefaultEsp and gXcNameCfdefEsp): the pairs that the scripts of every effect file name with
- * the bit 0x100 are added to the twins of both. */
+ * The common package is ef\esp\<lang>\default.esp (e.g. ef\esp\us\default.esp), or
+ * ef\esp\<lang>\cfdef.esp in the field (characterResourceTable.c, gXcNameDefaultEsp and
+ * gXcNameCfdefEsp): the pairs that the scripts of every effect file name with the bit 0x100 are
+ * added to the twins of both. */
 #ifndef ZOHAR_X3_EFFECT_TWIN_H
 #define ZOHAR_X3_EFFECT_TWIN_H
 
@@ -23,7 +24,7 @@
 namespace x3 {
 
 /* Raised when the twins built from Episode III's effect files change, so that render.zpk is rebuilt. */
-const int kEffectTwinRevision = 2;
+const int kEffectTwinRevision = 3;
 
 /* True for the two files of the common package. */
 bool is_common_effect_package(const std::string &path);

@@ -237,12 +237,12 @@ static void run_mono(void) {
     CHECK_INT(status[1], status_word(SLOTS - 2, 1));
     CHECK_INT(status[2], 0);
 
-    /* First refill: the first chunk of each channel holds its 1 KiB blocks in order. Its
-     * recorded size is everything the channel had left, 8 KiB, as on the console. */
+    /* First refill: the first chunk of each channel holds its 1 KiB blocks in order, and
+     * records only the 4 KiB chunk written to the slot. */
     refill();
     for (side = 0; side < 2; side++) {
         CHECK(last_mono[side] != NULL);
-        CHECK_INT(last_mono_bytes[side], 2 * CHUNK);
+        CHECK_INT(last_mono_bytes[side], CHUNK);
         for (block = 0; block < CHUNK / BLOCK && last_mono[side] != NULL; block++)
             CHECK(memcmp(last_mono[side] + block * BLOCK, interleaved + (2 * block + side) * BLOCK, BLOCK) == 0);
     }

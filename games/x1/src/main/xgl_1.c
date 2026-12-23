@@ -290,6 +290,8 @@ static int movie_audio_stage(XglMovieInfo *info) {
         count = x1_movie_sound_read(info, audio_ahead + info->audioPending,
                                     (int)sizeof(audio_ahead) - info->audioPending);
         if (count < 0) {
+            zlog_write(log_channel(), ZLOG_WARN, "movie sound read failed (%d) at frame %d, stopping movie audio",
+                       count, info->mpeg.frameCount);
             info->audioEnded = 1;
             info->audioPending = 0;
             return 0;
@@ -305,12 +307,15 @@ static int movie_audio_stage(XglMovieInfo *info) {
 /*
  * Once per picture. With the first picture the voices start at full volume and at the pitch
  * (rate << 12) / 48000, which is one sample per output sample for the 48 kHz of every
- * movie. Then, when a piece of sound may go and the driver reports a free slot in its
- * ring, the piece is handed over. The driver copies it, and what was read behind it moves up.
+ * movie. Then, while a piece of sound may go and the driver reports a free slot in its
+ * ring (up to MPEG_AUDIO_CHUNK_SLOTS pieces per call), each piece is handed over so the ring
+ * stays topped off across stalls or fast-forward. The driver copies it, and what was read
+ * behind it moves up.
  */
 static void movie_audio_feed(XglMovieInfo *info) {
     int result;
     int status;
+    int fed;
 
     if (!info->audioOpen)
         return;
@@ -321,20 +326,24 @@ static void movie_audio_feed(XglMovieInfo *info) {
         if (info->audioSampleRate != 0)
             x1_movie_clock_follow_sound(info, 1);
     }
-    if (movie_audio_stage(info)) {
+    fed = 0;
+    while (fed < MPEG_AUDIO_CHUNK_SLOTS && movie_audio_stage(info)) {
         x1_SsdGetVagStreamStatusStereo();
         do {
         } while (x1_SsdGetResultValue(&status) < 0);
-        if (status >> MPEG_AUDIO_STATUS_FREE_SHIFT != 0) {
-            x1_SsdSetVagStreamDataStereo(0, audio_ahead, MPEG_AUDIO_CHUNK_BYTES);
-            /* A negative status means that the driver has no stream, which happens when
-             * the sound is not started. The piece is then dropped, as the original's call
-             * dropped it. */
-            if (status >= 0)
-                x1_movie_sound_queued(info, MPEG_AUDIO_CHUNK_BYTES);
-            info->audioPending -= MPEG_AUDIO_CHUNK_BYTES;
-            memmove(audio_ahead, audio_ahead + MPEG_AUDIO_CHUNK_BYTES, (size_t)info->audioPending);
-        }
+        if (status >> MPEG_AUDIO_STATUS_FREE_SHIFT == 0)
+            break;
+        x1_SsdSetVagStreamDataStereo(0, audio_ahead, MPEG_AUDIO_CHUNK_BYTES);
+        /* A negative status means that the driver has no stream, which happens when
+         * the sound is not started. The piece is then dropped, as the original's call
+         * dropped it. */
+        if (status >= 0)
+            x1_movie_sound_queued(info, MPEG_AUDIO_CHUNK_BYTES);
+        info->audioPending -= MPEG_AUDIO_CHUNK_BYTES;
+        memmove(audio_ahead, audio_ahead + MPEG_AUDIO_CHUNK_BYTES, (size_t)info->audioPending);
+        fed++;
+        if (status < 0)
+            break;
     }
 }
 

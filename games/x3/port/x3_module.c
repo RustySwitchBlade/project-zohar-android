@@ -3,11 +3,14 @@
  * The game has no threads of its own: one cooperative thread runs its entry point, and the
  * program gets its turn at every frame boundary (x3_xglSleep). */
 #include "x3_module.h"
+#include "x3_achievements.h"
 #include "x3_autosave.h"
 #include "x3_boot.h"
+#include "x3_cheats.h"
 #include "x3_files.h"
 #include "x3_frame.h"
 #include "x3_options.h"
+#include "x3_minimap.h"
 #include "x3_overlay.h"
 #include "x3_port.h"
 #include "x3_release.h"
@@ -79,6 +82,7 @@ static void main_turn(void *user) {
         zrt_coop_request_exit(Z_EXIT_QUIT);
     /* The game waits for this turn to end: the debug actions that touch no game record run here. */
     zdbg_actions_run_pending(ZDBG_AT_ANY_FRAME);
+    x3_cheats_turn();
     /* The program's settings the player changed in that page. */
     zsettings_page_main_turn();
     /* The options of the game's options page: what the game changed goes to the settings, and a setting the
@@ -96,6 +100,7 @@ static int run(const ZGameRunArgs *args) {
     ZrtCoop *threads;
 
     session = args;
+    x3_cheats_reset();
     /* The bytes of the game's text that start a code: $ a markup ($zoom13;), & an icon (&07), a
      * backslash a line break. The settings in the game's options page leave them out of their texts. */
     zsettings_page_set_reserved("$&\\");
@@ -118,6 +123,7 @@ static int run(const ZGameRunArgs *args) {
     x3_saves_set_program(args->program);
     x3_files_set_disc_service(args->look_for_discs, args->wait_for_disc, args->service_user);
     x3_files_set_system(args->files);
+    x3_minimap_init(args->files);
     /* The game text, before the overlays keep the initial values of their data. */
     x3_text_mount(args->files, X3_TEXT_LANGUAGE);
     x3_overlay_init();
@@ -250,4 +256,5 @@ const ZGameModule x3_game_module = {
     &x3_game_modding,
     &x3_save_transfer,
     ZGAME_PICTURE_REFLECTIONS | ZGAME_PICTURE_GLOW,
+    &x3_achievements,
 };

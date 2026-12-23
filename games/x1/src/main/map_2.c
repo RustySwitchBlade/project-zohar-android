@@ -291,7 +291,9 @@ void x1_MAP_drawUnitAt(MapUnitRecord *unit) {
             X1_KEY_OWNER_UNIT(unit);
             /* The render services' own shadows: the unit casts where its own shadow is drawn. A unit
              * a character carries (Unit.setParent) is part of the character, casting where its
-             * shadow is drawn and none on it. */
+             * shadow is drawn and none on it. Unparented units only draw a shadow on PS2 for
+             * texMapMode 5..10; mode 0 (skyboxes like MID_134, monitors, doors, room props) has no
+             * shadow and must not cast one. */
             if (unit->parent_peer != 0) {
                 Actor *root = (Actor *)unit->parent_peer;
                 for (i = 0; i < 8 && root->parent != 0; i++) {
@@ -299,7 +301,7 @@ void x1_MAP_drawUnitAt(MapUnitRecord *unit) {
                 }
                 x1_nmlModelSetShadowCaster(root->shadow_kind, root->shadowSize);
                 x1_key_group_actor(unit->parent_peer);
-            } else {
+            } else if (unit->texMapMode >= 5 && unit->texMapMode <= 10) {
                 x1_nmlModelSetShadowCaster(unit->texMapMode, unit->texMapSize);
             }
             x1_nmlModelEntry(model);

@@ -494,6 +494,29 @@ int main() {
     ZdbgActionRecord record;
     ZTEST_CHECK(zdbg_action_record(zdbg_action_record_count() - 1, &record) && record.status != Z_OK);
 
+    /* Gamepad sticks do not move the free camera while input is blocked (settings / bug note). */
+    setup();
+    zdbg_freecam_set_pad(true);
+    zdbg_freecam_enable(true, false, nullptr, 0);
+    zdbg_freecam_turn(1000, false);
+    ZpEvent blocked_axis = {};
+    blocked_axis.type = ZP_EVENT_GAMEPAD_AXIS;
+    blocked_axis.a = 7;
+    blocked_axis.b = 1;
+    blocked_axis.c = -32767;
+    zdbg_freecam_event(&blocked_axis, ZDBG_FREECAM_BEFORE_OVERLAY);
+    const ZdbgFreecamPose before_blocked = pose();
+    zdbg_freecam_turn(1000 + 500000000ull, true);
+    const ZdbgFreecamPose after_blocked = pose();
+    ZTEST_CHECK(near(before_blocked.position[0], after_blocked.position[0]) &&
+                near(before_blocked.position[2], after_blocked.position[2]));
+
+    /* Background gamepad events hint toggles cleanly. */
+    zp_gamepad_set_background_events(true);
+    ZTEST_CHECK(zp_gamepad_background_events());
+    zp_gamepad_set_background_events(false);
+    ZTEST_CHECK(!zp_gamepad_background_events());
+
     zi_shutdown();
     ZTEST_END();
 }

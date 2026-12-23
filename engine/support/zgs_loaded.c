@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define LOADED_SLOTS 256
+#define LOADED_SLOTS 1024
 
 typedef struct Loaded {
     const unsigned char *start; /* null: a free slot */
@@ -19,6 +19,7 @@ static unsigned long long next_serial = 1;
 void zgs_loaded_note(const void *data, size_t size, const char *game_path) {
     const unsigned char *start = data;
     Loaded *slot = 0;
+    Loaded *same = 0;
     int i;
 
     if (!start || size == 0 || !game_path)
@@ -29,10 +30,18 @@ void zgs_loaded_note(const void *data, size_t size, const char *game_path) {
 
         if (!entry->start)
             continue;
+        if (entry->start == start && entry->size == size && strcmp(entry->path, game_path) == 0) {
+            same = entry;
+            continue;
+        }
         overlaps = entry->start < start + size && start < entry->start + entry->size;
         holds = entry->start <= start && start + size <= entry->start + entry->size;
         if (overlaps && !(holds && (entry->start != start || entry->size != size)))
             entry->start = 0;
+    }
+    if (same) {
+        same->serial = next_serial++;
+        return;
     }
     for (i = 0; i < LOADED_SLOTS; i++) {
         if (!loaded[i].start) {

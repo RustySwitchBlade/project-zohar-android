@@ -5,8 +5,15 @@
 #include "x3_battle_report.h"
 #include "x3_battle_tools.h"
 #include "x3_effect_probe.h"
+#include "x3_files.h"
 #include "x3_pick.h"
+#include "x3_release.h"
 #include "x3_sound_probe.h"
+#include "main/srs.h"
+#include "main/xc_decode.h"
+#include "main/xglCdReadQueue.h"
+#include "main/xgl_cd.h"
+#include "zohar/zfs.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -203,12 +210,106 @@ static void test_sound_probe(void) {
     check(x3_sound_probe_read("bogus,1") == 0 && !x3_sound_probe_asked(), "a kind that is not one");
 }
 
-int main(void) {
+extern char *x3_srsBuildAssetName(char *name, int isLoaded);
+
+static int write_marker(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    fwrite(text, 1, strlen(text), f);
+    fclose(f);
+    return 1;
+}
+
+static int load_xc_sync(int key, char *buffer, size_t buffer_size) {
+    XcLoadCommand cmd;
+    memset(buffer, 0, buffer_size);
+    x3_xglCdReset();
+    x3_xglCdReadQueueClear();
+    x3_xcBlockClear(&cmd);
+    cmd.channel = 2;
+    cmd.key = key;
+    cmd.buffer = buffer;
+    if (x3_xcLoadFile(&cmd) == 0)
+        return 0;
+    x3_xglCdWaitQueueDrain(3, 0, 0);
+    return 1;
+}
+
+static void test_effect_package_fallback(const char *dir) {
+    char p_cfdef_root[512], p_def_root[512], p_cfdef_jp[512], p_cfdef_us[512], p_ce999_root[512], p_ce999_jp[512];
+    static char read_buf[4096];
+    ZfsSystem *fs;
+
+    snprintf(p_cfdef_root, sizeof(p_cfdef_root), "%s/x3_cfdef_root.esp", dir);
+    snprintf(p_def_root, sizeof(p_def_root), "%s/x3_default_root.esp", dir);
+    snprintf(p_cfdef_jp, sizeof(p_cfdef_jp), "%s/x3_cfdef_jp.esp", dir);
+    snprintf(p_cfdef_us, sizeof(p_cfdef_us), "%s/x3_cfdef_us.esp", dir);
+    snprintf(p_ce999_root, sizeof(p_ce999_root), "%s/x3_ce001_999_root.esd", dir);
+    snprintf(p_ce999_jp, sizeof(p_ce999_jp), "%s/x3_ce001_999_jp.esd", dir);
+
+    check(write_marker(p_cfdef_root, "CFDEF_ROOT"), "write cfdef_root");
+    check(write_marker(p_def_root, "DEFAULT_ROOT"), "write default_root");
+    check(write_marker(p_cfdef_jp, "CFDEF_JP"), "write cfdef_jp");
+    check(write_marker(p_cfdef_us, "CFDEF_US"), "write cfdef_us");
+    check(write_marker(p_ce999_root, "CE999_ROOT"), "write ce999_root");
+    check(write_marker(p_ce999_jp, "CE999_JP"), "write ce999_jp");
+
+    /* Japanese release with unlocalized ef\esp\cfdef.esp, ef\esp\default.esp, and ef\esd\ce000\ce001_999.esd. */
+    fs = zfs_create(0);
+    zfs_set_reads_complete_at_poll(fs, true);
+    {
+        const char *keys[] = {"ef\\esp\\cfdef.esp", "ef\\esp\\default.esp", "ef\\esd\\ce000\\ce001_999.esd"};
+        const char *paths[] = {p_cfdef_root, p_def_root, p_ce999_root};
+        check(zfs_mount_files(fs, keys, paths, 3, 1) == 0, "mount unlocalized jp effect files");
+    }
+    x3_files_set_system(fs);
+    x3_release_set(X3_PROGRAM_JAPAN);
+    check(load_xc_sync(0x04000002, read_buf, sizeof(read_buf)) == 1 && strcmp(read_buf, "CFDEF_ROOT") == 0,
+          "JP falls back to ef\\esp\\cfdef.esp when ef\\esp\\jp\\cfdef.esp is absent");
+    check(load_xc_sync(0x04000001, read_buf, sizeof(read_buf)) == 1 && strcmp(read_buf, "DEFAULT_ROOT") == 0,
+          "JP falls back to ef\\esp\\default.esp when ef\\esp\\jp\\default.esp is absent");
+    check(strcmp(x3_srsBuildAssetName("ce001_999.esd", 1), "ef\\esd\\ce000\\ce001_999.esd") == 0,
+          "JP falls back to ef\\esd\\ce000\\ce001_999.esd when ef\\esd\\jp\\ce001_999.esd is absent");
+
+    /* When localized jp copies exist, they take priority over unlocalized ones. */
+    {
+        const char *keys[] = {"ef\\esp\\jp\\cfdef.esp", "ef\\esd\\jp\\ce001_999.esd"};
+        const char *paths[] = {p_cfdef_jp, p_ce999_jp};
+        check(zfs_mount_files(fs, keys, paths, 2, 2) == 0, "mount localized jp effect files");
+    }
+    check(load_xc_sync(0x04000002, read_buf, sizeof(read_buf)) == 1 && strcmp(read_buf, "CFDEF_JP") == 0,
+          "JP prefers ef\\esp\\jp\\cfdef.esp when present");
+    check(strcmp(x3_srsBuildAssetName("ce001_999.esd", 1), "ef\\esd\\jp\\ce001_999.esd") == 0,
+          "JP prefers ef\\esd\\jp\\ce001_999.esd when present");
+
+    /* North American release loads ef\esp\us\cfdef.esp. */
+    {
+        const char *keys[] = {"ef\\esp\\us\\cfdef.esp"};
+        const char *paths[] = {p_cfdef_us};
+        check(zfs_mount_files(fs, keys, paths, 1, 3) == 0, "mount us effect file");
+    }
+    x3_release_set(X3_PROGRAM_NORTH_AMERICA);
+    check(load_xc_sync(0x04000002, read_buf, sizeof(read_buf)) == 1 && strcmp(read_buf, "CFDEF_US") == 0,
+          "NA loads ef\\esp\\us\\cfdef.esp");
+
+    x3_files_set_system(0);
+    zfs_destroy(fs);
+    remove(p_cfdef_root);
+    remove(p_def_root);
+    remove(p_cfdef_jp);
+    remove(p_cfdef_us);
+    remove(p_ce999_root);
+    remove(p_ce999_jp);
+}
+
+int main(int argc, char **argv) {
     test_report();
     test_tools();
     test_effect_probe();
     test_pick_key();
     test_sound_probe();
+    test_effect_package_fallback(argc > 1 ? argv[1] : ".");
     if (failures)
         printf("%d checks failed\n", failures);
     return failures ? 1 : 0;

@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include "common.h"
+#include "x2_cheats.h"
 #include "x2_frame.h"
 #include "main/pad.h"
 #include "main/menu_draw.h"
@@ -2388,7 +2389,7 @@ void x2_menuDrawMemberItemList(int x, int y, ListCursor *cursor, unsigned char *
         rowStyle = (firstRow + i) == cursor->cursor;
         x2_textDrawDecimalShadow(x + 0xB9, y + i * 0x14 + 0x32, count, 2,
                               rowStyle ? MENU_LIST_COLOR_SELECTED : MENU_LIST_COLOR_IDLE);
-        if (x2_calcTotalParaMenu(x2_ptGetMenuMember()->id)->ep < count) {
+        if (!x2_cheat_infinite_ep() && x2_calcTotalParaMenu(x2_ptGetMenuMember()->id)->ep < count) {
             rowStyle |= 2;
         }
         x2_textDrawSegment(x + 0x18, y + i * 0x14 + 0x30, x2_battleLookupTextGet(items[i], 0), rowStyle);
@@ -5006,6 +5007,19 @@ int x2_msgRangeIsRevealed(const MsgRange *range) {
         return 0;
     }
     return 1;
+}
+
+/* PORT: finishes revealing a MsgRange immediately and clears any stale high-FPS interpolation record. */
+void x2_msgRangeRevealAll(MsgRange *range) {
+    int i;
+
+    range->drawn = range->glyph_count;
+    range->reveal_pos = range->glyph_count;
+    for (i = 0; i < MSG_RANGE_SHOWN_COUNT; i++) {
+        if (msgRangeShown[i].range == range) {
+            memset(&msgRangeShown[i], 0, sizeof(msgRangeShown[i]));
+        }
+    }
 }
 
 /* Draws the whole message at (x, y) between the style reset strings. */

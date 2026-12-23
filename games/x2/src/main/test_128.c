@@ -494,7 +494,7 @@ void x2_RgHeapDump_sub(struct RgHeap *pHeap, const char *pComment, const char *p
     printf(x2_heapDumpAllocMapFormat, pBlock, pComment);
     if (pBlock != 0) {
         do {
-            printf(x2_heapDumpAllocBlockFormat, pBlock, pBlock->size - sizeof(struct RgHeapBlock), pBlock->size,
+            printf(x2_heapDumpAllocBlockFormat, pBlock, (u32)(pBlock->size - sizeof(struct RgHeapBlock)), pBlock->size,
                    pBlock->next, pBlock->module + 1, pBlock->line);
             pBlock = pBlock->next;
         } while (pBlock != pHeap->allocHead);

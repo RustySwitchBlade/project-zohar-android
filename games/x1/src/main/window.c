@@ -5,6 +5,7 @@
 #include "main/tslider_create.h"
 #include "main/twsys_init.h"
 #include "x1_script_mem.h"
+#include "x1_utic_question.h"
 
 /*
  * The natives of xeno/util/Window. Every native receives the calling script thread, the
@@ -188,6 +189,8 @@ void x1_Java_xeno_util_Window_print__aLjava_lang_String_I(JThread *thread, VMSlo
             x1_MSG_print2(window, bytes, length);
         }
     }
+    /* PORT: an optional fix (ORIGINAL_DEFECTS.txt, C2). */
+    x1_utic_question_printed(thread, window, elements, (unsigned int)array->length);
 }
 
 /* Empty native: does nothing. */

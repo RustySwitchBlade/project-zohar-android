@@ -799,6 +799,49 @@ int main(int argc, char **argv) {
         std::string error;
         ZTEST_CHECK_EQ(verify_pack((x2_folder / "disc1.zpk").string(), control, error), Z_OK);
         ZTEST_CHECK_EQ(verify_pack((x3_folder / "disc1.zpk").string(), control, error), Z_OK);
+        /* Episode III disc render packs carry a .twins1/.twins2 marker entry: both the fixed
+         * entry_count (including the marker) and existing packs built before the fix must verify. */
+        {
+            const uint8_t id[16] = {3};
+            const std::string legacy_render = (dir / "legacy_render1.zpk").string();
+            ZpkWriter *w = zpk_writer_create(legacy_render.c_str(), ZPK_KIND_RENDER, id, 0);
+            ZTEST_CHECK(w != nullptr);
+            if (w) {
+                const char payload[] = "twin";
+                const char manifest[] = "entry_count = 1\n";
+                ZTEST_CHECK_EQ(zpk_writer_add(w, "a", payload, 4, 1, 0), Z_OK);
+                ZTEST_CHECK_EQ(zpk_writer_add(w, ".manifest", manifest, sizeof(manifest) - 1, 0, 0), Z_OK);
+                ZTEST_CHECK_EQ(zpk_writer_add(w, ".twins1", "", 0, 1, 0), Z_OK);
+                ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_OK);
+            }
+            ZTEST_CHECK_EQ(verify_pack(legacy_render, control, error), Z_OK);
+
+            const std::string fixed_render = (dir / "fixed_render1.zpk").string();
+            w = zpk_writer_create(fixed_render.c_str(), ZPK_KIND_RENDER, id, 0);
+            ZTEST_CHECK(w != nullptr);
+            if (w) {
+                const char payload[] = "twin";
+                const char manifest[] = "entry_count = 2\n";
+                ZTEST_CHECK_EQ(zpk_writer_add(w, "a", payload, 4, 1, 0), Z_OK);
+                ZTEST_CHECK_EQ(zpk_writer_add(w, ".manifest", manifest, sizeof(manifest) - 1, 0, 0), Z_OK);
+                ZTEST_CHECK_EQ(zpk_writer_add(w, ".twins1", "", 0, 1, 0), Z_OK);
+                ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_OK);
+            }
+            ZTEST_CHECK_EQ(verify_pack(fixed_render, control, error), Z_OK);
+
+            const std::string bad_render = (dir / "bad_render.zpk").string();
+            w = zpk_writer_create(bad_render.c_str(), ZPK_KIND_RENDER, id, 0);
+            ZTEST_CHECK(w != nullptr);
+            if (w) {
+                const char payload[] = "twin";
+                const char manifest[] = "entry_count = 1\n";
+                ZTEST_CHECK_EQ(zpk_writer_add(w, "a", payload, 4, 0, 0), Z_OK);
+                ZTEST_CHECK_EQ(zpk_writer_add(w, "b", payload, 4, 0, 0), Z_OK);
+                ZTEST_CHECK_EQ(zpk_writer_add(w, ".manifest", manifest, sizeof(manifest) - 1, 0, 0), Z_OK);
+                ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_OK);
+            }
+            ZTEST_CHECK(verify_pack(bad_render, control, error) != Z_OK);
+        }
         std::ifstream in(x2_folder / "disc1.zpk", std::ios::binary);
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         in.close();
@@ -809,8 +852,18 @@ int main(int argc, char **argv) {
         ZTEST_CHECK(!error.empty());
     }
 
-    /* ---- Episode III nested map effect packages (efNNNN.esp with kind-10 parts) ---- */
+    /* ---- Episode III common and nested map effect packages (ef\esp\<lang>\*, efNNNN.esp) ---- */
     {
+        ZTEST_CHECK(x3::is_common_effect_package("ef\\esp\\us\\cfdef.esp"));
+        ZTEST_CHECK(x3::is_common_effect_package("ef\\esp\\us\\default.esp"));
+        ZTEST_CHECK(x3::is_common_effect_package("ef\\esp\\jp\\cfdef.esp"));
+        ZTEST_CHECK(x3::is_common_effect_package("ef\\esp\\jp\\default.esp"));
+        ZTEST_CHECK(x3::is_common_effect_package("ef\\esp\\default.esp"));
+        ZTEST_CHECK(x3::is_common_effect_package("ef\\esp\\cfdef.esp"));
+        ZTEST_CHECK(!x3::is_common_effect_package("ef\\esp\\ce301.esp"));
+        ZTEST_CHECK(!x3::is_common_effect_package("ef\\map\\us\\ef1010.esp"));
+        ZTEST_CHECK(!x3::is_common_effect_package("ef\\esp\\us\\sub\\cfdef.esp"));
+
         ZTEST_CHECK(x3::is_nested_effect_package("ef\\map\\us\\ef1010.esp"));
         ZTEST_CHECK(x3::is_nested_effect_package("ef\\map\\ef8680.esp"));
         ZTEST_CHECK(!x3::is_nested_effect_package("ef\\esp\\default.esp"));

@@ -17,6 +17,7 @@ void x1_JNT_offSmoothHair(void);
 void *x1_JNT_getAccessories(JntMoveResource *move);
 void x1_JNT_readAttribute(void *work_address, void *attribute_buffer);
 void x1_JNT_setModelMatrix(void);
+void x1_JNT_applyModelMatrix(void);
 int x1_JNT_getMoveElement(void *move);
 void x1_JNT_setModel(void *model, JntHairIdSource *joint);
 void x1_JNT_setFCurve(void *pack, unsigned int channel_index);

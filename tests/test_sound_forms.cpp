@@ -175,6 +175,248 @@ void codec_checks() {
     std::printf("ADX: a tone comes back at %.1f dB\n", adx_snr);
     ZTEST_CHECK(adx_snr > 25.0);
 
+    /* ADX raw scale 0 means effective scale 1 (13-bit raw_scale = scale - 1). */
+    {
+        uint8_t raw_zero[18] = {};
+        raw_zero[2] = 0x1F; /* +1, -1 */
+        raw_zero[3] = 0x2E; /* +2, -2 */
+        raw_zero[4] = 0x78; /* +7, -8 */
+        const int16_t zero_coeff[2] = {0, 0};
+        int16_t h[2] = {0, 0};
+        int16_t out[32] = {};
+        zgc::adx_decode_frame(raw_zero, zero_coeff, h, out);
+        ZTEST_CHECK_EQ(out[0], 1);
+        ZTEST_CHECK_EQ(out[1], -1);
+        ZTEST_CHECK_EQ(out[2], 2);
+        ZTEST_CHECK_EQ(out[3], -2);
+        ZTEST_CHECK_EQ(out[4], 7);
+        ZTEST_CHECK_EQ(out[5], -8);
+
+        int16_t tiny[32] = {};
+        for (size_t i = 0; i < 32; i++)
+            tiny[i] = static_cast<int16_t>((static_cast<int>(i) % 15) - 7);
+        uint8_t enc[18] = {};
+        int16_t eh[2] = {0, 0}, dh[2] = {0, 0};
+        int16_t dec[32] = {};
+        zgc::adx_encode_frame(tiny, zero_coeff, eh, enc);
+        ZTEST_CHECK_EQ(enc[0], 0);
+        ZTEST_CHECK_EQ(enc[1], 0);
+        zgc::adx_decode_frame(enc, zero_coeff, dh, dec);
+        ZTEST_CHECK(std::memcmp(tiny, dec, sizeof(tiny)) == 0);
+        ZTEST_CHECK(eh[0] == dh[0] && eh[1] == dh[1]);
+
+        int16_t loud[32];
+        for (size_t i = 0; i < 32; i++)
+            loud[i] = (i & 1) ? 32767 : -32768;
+        int16_t lh[2] = {0, 0};
+        zgc::adx_encode_frame(loud, coefficient, lh, enc);
+        ZTEST_CHECK((enc[0] & 0xE0) == 0);
+    }
+
+    /* Partial-edit ADPCM: editing the head must not corrupt the unedited tail's IIR predictor state. */
+    {
+        zgc::Sound orig_sound;
+        orig_sound.rate = 22050;
+        orig_sound.channels = 1;
+        orig_sound.samples.resize(28 * 60);
+        for (size_t i = 0; i < orig_sound.samples.size(); i++) {
+            const double v = 10000.0 * std::sin(2.0 * kPi * 317.0 * i / 22050.0) +
+                             5000.0 * std::sin(2.0 * kPi * 1231.0 * i / 22050.0);
+            orig_sound.samples[i] = static_cast<int16_t>(std::lrint(v));
+        }
+        zgc::AdpcmSample orig_adpcm, edited_adpcm;
+        ZTEST_CHECK(zgc::adpcm_sample_encode(none, {}, orig_sound, orig_adpcm, error));
+        std::vector<int16_t> orig_pcm;
+        zgc::adpcm_sample_decode(orig_adpcm, orig_pcm);
+
+        zgc::Sound partial = orig_sound;
+        partial.samples = orig_pcm;
+        for (size_t i = 0; i < 28 * 20; i++)
+            partial.samples[i] = static_cast<int16_t>(std::clamp<long>(
+                std::lrint(20000.0 * std::sin(2.0 * kPi * 880.0 * i / 22050.0) + 10000.0), -32768, 32767));
+        ZTEST_CHECK(zgc::adpcm_sample_encode(orig_adpcm, orig_pcm, partial, edited_adpcm, error));
+        std::vector<int16_t> rebuilt_pcm;
+        zgc::adpcm_sample_decode(edited_adpcm, rebuilt_pcm);
+
+        std::vector<int16_t> want_boundary(orig_pcm.begin() + 28 * 20, orig_pcm.begin() + 28 * 25);
+        std::vector<int16_t> got_boundary(rebuilt_pcm.begin() + 28 * 20, rebuilt_pcm.begin() + 28 * 25);
+        const double adpcm_boundary_snr = snr(want_boundary, got_boundary);
+        std::vector<int16_t> want_tail(orig_pcm.begin() + 28 * 20, orig_pcm.end());
+        std::vector<int16_t> got_tail(rebuilt_pcm.begin() + 28 * 20, rebuilt_pcm.end());
+        const double adpcm_tail_snr = snr(want_tail, got_tail);
+        std::printf("ADPCM partial edit: boundary %.1f dB, tail %.1f dB\n", adpcm_boundary_snr, adpcm_tail_snr);
+        ZTEST_CHECK(adpcm_boundary_snr > 25.0);
+        ZTEST_CHECK(adpcm_tail_snr > 35.0);
+        ZTEST_CHECK(std::equal(orig_adpcm.blocks.begin() + 16 * 40, orig_adpcm.blocks.end(),
+                               edited_adpcm.blocks.begin() + 16 * 40));
+
+        /* Case-insensitive .WAV import lookup for Episode I voice streams. */
+        std::vector<uint8_t> vdm = orig_adpcm.blocks;
+        Forms x1_exp;
+        std::string x1_err;
+        ZTEST_CHECK_EQ(
+            x1::sound_export_forms("test.vdm", vdm.data(), vdm.size(),
+                                   [&](const std::string &n, const std::vector<uint8_t> &d) { x1_exp[n] = d; }, x1_err),
+            1);
+        ZGameFormFile upper_vdm = {"SOUND.WAV", x1_exp["sound.wav"].data(), x1_exp["sound.wav"].size()};
+        std::vector<uint8_t> vdm_back;
+        ZTEST_CHECK_EQ(x1::sound_import_forms("test.vdm", vdm.data(), vdm.size(), &upper_vdm, 1, vdm_back, x1_err),
+                       Z_OK);
+        ZTEST_CHECK(vdm_back == vdm);
+    }
+
+    /* Synthetic ADX checks for Episode II and Episode III: partial-edit IIR history, v4 loop upgrade,
+     * early 0x8001 loop clamping, and case-insensitive .WAV import lookup. */
+    {
+        auto put_be16 = [](uint8_t *p, uint32_t v) {
+            p[0] = static_cast<uint8_t>(v >> 8);
+            p[1] = static_cast<uint8_t>(v);
+        };
+        auto put_be32 = [](uint8_t *p, uint32_t v) {
+            for (int i = 0; i < 4; i++)
+                p[i] = static_cast<uint8_t>(v >> (24 - 8 * i));
+        };
+        auto build_adx = [&](const std::vector<int16_t> &pcm_in, uint32_t rate, size_t data_offset, bool looped,
+                             uint32_t loop_start, uint32_t loop_end, const int16_t init_hist[2],
+                             size_t end_mark_frames) {
+            const size_t total_frames = (pcm_in.size() + 31) / 32;
+            const size_t written_frames = std::min(total_frames, end_mark_frames);
+            std::vector<uint8_t> adx(data_offset, 0);
+            put_be16(adx.data(), 0x8000);
+            put_be16(adx.data() + 2, static_cast<uint32_t>(data_offset - 4));
+            adx[4] = 3;
+            adx[5] = 18;
+            adx[6] = 4;
+            adx[7] = 1;
+            put_be32(adx.data() + 0x08, rate);
+            put_be32(adx.data() + 0x0C, static_cast<uint32_t>(pcm_in.size()));
+            put_be16(adx.data() + 0x10, 500);
+            adx[0x12] = 4;
+            adx[0x13] = 0;
+            if (data_offset >= 0x20) {
+                put_be16(adx.data() + 0x18, static_cast<uint16_t>(init_hist[0]));
+                put_be16(adx.data() + 0x1A, static_cast<uint16_t>(init_hist[1]));
+            }
+            if (data_offset >= 0x38 && looped) {
+                put_be16(adx.data() + 0x22, 1);
+                put_be32(adx.data() + 0x24, 1);
+                put_be32(adx.data() + 0x28, loop_start);
+                put_be32(adx.data() + 0x2C, static_cast<uint32_t>(data_offset + loop_start / 32 * 18));
+                put_be32(adx.data() + 0x30, loop_end);
+                put_be32(adx.data() + 0x34, static_cast<uint32_t>(data_offset + ((loop_end + 31) / 32) * 18));
+            }
+            std::memcpy(adx.data() + data_offset - 6, "(c)CRI", 6);
+            int16_t coeff[2];
+            zgc::adx_coefficients(500, rate, coeff);
+            int16_t h[2] = {init_hist[0], init_hist[1]};
+            for (size_t f = 0; f < written_frames; f++) {
+                int16_t blk[32] = {};
+                for (size_t i = 0; i < 32 && f * 32 + i < pcm_in.size(); i++)
+                    blk[i] = pcm_in[f * 32 + i];
+                uint8_t frame[18];
+                zgc::adx_encode_frame(blk, coeff, h, frame);
+                adx.insert(adx.end(), frame, frame + 18);
+            }
+            adx.push_back(0x80);
+            adx.push_back(0x01);
+            adx.push_back(0x00);
+            adx.push_back(0x00);
+            return adx;
+        };
+
+        std::vector<int16_t> rich(32 * 120);
+        for (size_t i = 0; i < rich.size(); i++)
+            rich[i] = static_cast<int16_t>(std::lrint(10000.0 * std::sin(2.0 * kPi * 317.0 * i / 48000.0) +
+                                                      5000.0 * std::sin(2.0 * kPi * 1231.0 * i / 48000.0)));
+        const int16_t zero_hist[2] = {0, 0};
+        const int16_t nonzero_hist[2] = {1200, -800};
+
+        auto check_game_adx = [&](const char *tag, auto exp_fn, auto imp_fn) {
+            /* 1. Partial-edit ADX: unedited tail right after edited boundary has high SNR. */
+            const std::vector<uint8_t> adx = build_adx(rich, 48000, 0x40, false, 0, 0, zero_hist, 120);
+            Forms exp_forms, reexp_forms;
+            std::string err;
+            ZTEST_CHECK_EQ(exp_fn("test.adx", adx, exp_forms, err), 1);
+            const zgc::Sound orig = sound_of(exp_forms["sound.wav"]);
+            zgc::Sound edited = orig;
+            for (size_t i = 0; i < 32 * 30; i++)
+                edited.samples[i] = static_cast<int16_t>(std::clamp<long>(
+                    std::lrint(20000.0 * std::sin(2.0 * kPi * 880.0 * i / 48000.0) + 10000.0), -32768, 32767));
+            const std::vector<uint8_t> edited_wav = wav_of(edited);
+            ZGameFormFile upper_form = {"SOUND.WAV", edited_wav.data(), edited_wav.size()};
+            std::vector<uint8_t> rebuilt;
+            /* Also exercises case-insensitive ".WAV" lookup. */
+            ZTEST_CHECK_EQ(imp_fn("test.adx", adx, &upper_form, 1, rebuilt, err), Z_OK);
+            ZTEST_CHECK_EQ(exp_fn("test.adx", rebuilt, reexp_forms, err), 1);
+            const zgc::Sound back_sound = sound_of(reexp_forms["sound.wav"]);
+            std::vector<int16_t> want_b(orig.samples.begin() + 32 * 30, orig.samples.begin() + 32 * 35);
+            std::vector<int16_t> got_b(back_sound.samples.begin() + 32 * 30, back_sound.samples.begin() + 32 * 35);
+            std::vector<int16_t> want_t(orig.samples.begin() + 32 * 30, orig.samples.end());
+            std::vector<int16_t> got_t(back_sound.samples.begin() + 32 * 30, back_sound.samples.end());
+            const double b_snr = snr(want_b, got_b);
+            const double t_snr = snr(want_t, got_t);
+            std::printf("%s ADX partial edit: boundary %.1f dB, tail %.1f dB\n", tag, b_snr, t_snr);
+            ZTEST_CHECK(b_snr > 20.0);
+            ZTEST_CHECK(t_snr > 35.0);
+            ZTEST_CHECK(std::equal(adx.begin() + 0x40 + 18 * 60, adx.begin() + 0x40 + 18 * 120,
+                                   rebuilt.begin() + 0x40 + 18 * 60));
+
+            /* 2. Adding a loop to a short v4 ADX preserves header[0x18..0x1F] initial history. */
+            const std::vector<uint8_t> short_v4 = build_adx(rich, 48000, 0x28, false, 0, 0, nonzero_hist, 120);
+            Forms v4_exp, v4_reexp;
+            ZTEST_CHECK_EQ(exp_fn("short.adx", short_v4, v4_exp, err), 1);
+            zgc::Sound with_loop = sound_of(v4_exp["sound.wav"]);
+            with_loop.looped = true;
+            with_loop.loop_start = 64;
+            with_loop.loop_end = 640;
+            const std::vector<uint8_t> loop_wav = wav_of(with_loop);
+            ZGameFormFile loop_form = {"Sound.Wav", loop_wav.data(), loop_wav.size()};
+            std::vector<uint8_t> upgraded;
+            ZTEST_CHECK_EQ(imp_fn("short.adx", short_v4, &loop_form, 1, upgraded, err), Z_OK);
+            ZTEST_CHECK(upgraded.size() >= 0x40 && std::memcmp(upgraded.data() + 0x18, short_v4.data() + 0x18, 8) == 0);
+            ZTEST_CHECK_EQ(exp_fn("short.adx", upgraded, v4_reexp, err), 1);
+            const zgc::Sound upgraded_sound = sound_of(v4_reexp["sound.wav"]);
+            ZTEST_CHECK(upgraded_sound.looped && upgraded_sound.loop_start == 64 && upgraded_sound.loop_end == 640);
+            ZTEST_CHECK(upgraded_sound.samples == with_loop.samples);
+
+            /* 3. Early 0x8001 end mark clamps loop_end (or disables loop when loop_start >= played). */
+            const std::vector<uint8_t> clamped_adx = build_adx(rich, 48000, 0x40, true, 64, 2560, zero_hist, 40);
+            Forms clamped_forms;
+            ZTEST_CHECK_EQ(exp_fn("clamped.adx", clamped_adx, clamped_forms, err), 1);
+            const zgc::Sound clamped_sound = sound_of(clamped_forms["sound.wav"]);
+            ZTEST_CHECK(clamped_sound.frames() == 40 * 32 && clamped_sound.looped && clamped_sound.loop_start == 64 &&
+                        clamped_sound.loop_end == 40 * 32);
+
+            const std::vector<uint8_t> past_adx = build_adx(rich, 48000, 0x40, true, 1600, 2560, zero_hist, 40);
+            Forms past_forms;
+            ZTEST_CHECK_EQ(exp_fn("past.adx", past_adx, past_forms, err), 1);
+            const zgc::Sound past_sound = sound_of(past_forms["sound.wav"]);
+            ZTEST_CHECK(past_sound.frames() == 40 * 32 && !past_sound.looped);
+        };
+
+        check_game_adx(
+            "x2",
+            [](const std::string &p, const std::vector<uint8_t> &d, Forms &f, std::string &e) {
+                return x2::sound_export_forms(
+                    nullptr, p, d.data(), d.size(), [&](const std::string &n, const std::vector<uint8_t> &b) { f[n] = b; },
+                    e);
+            },
+            [](const std::string &p, const std::vector<uint8_t> &d, const ZGameFormFile *f, int n,
+               std::vector<uint8_t> &o, std::string &e) {
+                return x2::sound_import_forms(p, d.data(), d.size(), f, n, o, e);
+            });
+        check_game_adx(
+            "x3",
+            [](const std::string &p, const std::vector<uint8_t> &d, Forms &f, std::string &e) {
+                return x3::sound_export_forms(
+                    p, d.data(), d.size(), [&](const std::string &n, const std::vector<uint8_t> &b) { f[n] = b; }, e);
+            },
+            [](const std::string &p, const std::vector<uint8_t> &d, const ZGameFormFile *f, int n,
+               std::vector<uint8_t> &o, std::string &e) {
+                return x3::sound_import_forms(p, d.data(), d.size(), f, n, o, e);
+            });
+    }
+
     /* Twice the rate and back. */
     zgc::Sound up, down;
     zgc::resample(back, 44100, up);

@@ -801,14 +801,11 @@ static void DefocusMainType08(DefocusLayer *layer, ZrFrame *frame) {
 }
 
 /*
- * Scan line interpolation with a trail. The first call saves the interpolation mode and the
- * display switch of the first output circuit in the layer and selects the packet
- * interpolation unless parameters[2] is set. Later calls select it in any case and show the
- * picture through the first circuit only.
- *
- * In every call the original also had the display write the picture it showed back into the
- * flip buffer, so that the effects reading the flip buffer saw the frame before. The port
- * captures the picture into the flip slot when DefocusMain ends instead (sFlipWriteBack).
+ * Monochrome luminance display filter (used e.g. in ev1190 / SCE01019, SCE02045, SCE02050).
+ * On PS2 hardware this programmed GS EXTBUF with EMODC=1 (BT.601 luminance Y) into flip_base
+ * and displayed RC1 (DISPFB1 = flip_base, PMODE.EN1 = 1, ALP = 255). The port reproduces this
+ * at the end of DefocusMainPass by running a ZR_LAYER_POST BT.601 luminance pass over the
+ * rendered frame and capturing the result into X1_FRAME_CAPTURE_FLIP (sFlipWriteBack).
  */
 static void DefocusMainType09(DefocusLayer *layer, ZrFrame *frame) {
     (void)frame;
@@ -1085,6 +1082,24 @@ static void DefocusMainPass(XglPacket *packet) {
         layer++;
     } while (remaining >= 0);
     if (frame != NULL) {
+        if (sFlipWriteBack) {
+            ZrState mono;
+
+            zr_state_default(&mono);
+            mono.depth_test = ZR_DEPTH_ALWAYS;
+            mono.depth_write = 0;
+            mono.color_mask = ZR_WRITE_RGB;
+            mono.mask_write = ZR_MASK_KEEP;
+            mono.texture_function = ZR_TFX_DECAL;
+            mono.texture_alpha = 0;
+            mono.luma_weights[0] = 0x26;
+            mono.luma_weights[1] = 0x4B;
+            mono.luma_weights[2] = 0x0F;
+            zr_frame_layer_begin(frame, ZR_LAYER_POST);
+            zr_target_capture(frame, X1_FRAME_CAPTURE_SCREEN_WORK);
+            zr_fx_draw_capture(frame, X1_FRAME_CAPTURE_SCREEN_WORK, &mono, NULL, DEFOCUS_COLOR_NEUTRAL);
+            zr_frame_layer_end(frame);
+        }
         zr_target_capture(frame, sNextSlot);
         sLastCaptureFlip = x1_frame_flips();
         if (sFlipWriteBack) {

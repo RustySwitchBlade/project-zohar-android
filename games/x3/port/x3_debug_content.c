@@ -4,6 +4,7 @@
 #include "x3_debug_content.h"
 
 #include "x3_battle_tools.h"
+#include "x3_cheats.h"
 #include "x3_debug_actions.h"
 #include "x3_debug_panels.h"
 #include "x3_debug_places.h"
@@ -25,6 +26,7 @@ void x3_debug_register(void) {
     x3_debug_tester_register();
     x3_debug_places_register();
     x3_battle_tools_register();
+    x3_cheats_register();
     x3_debug_world_register();
     x3_freecam_register();
     x3_pick_register();

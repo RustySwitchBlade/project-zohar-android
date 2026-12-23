@@ -62,16 +62,36 @@ int64_t find_texture_window(const std::vector<TextureWindow> &sorted, const Text
     return at - sorted.begin();
 }
 
-void TextureSetSource::reset() {
-    memory_.clear();
-    written_.assign(memory_.word_count() / TextureMemory::kWordsPerBlock, 0);
+TextureSetSource::TextureSetSource(size_t word_count)
+    : memory_(word_count), written_(word_count / TextureMemory::kWordsPerBlock, 0) {}
+
+void TextureSetSource::reset(size_t word_count) {
+    if (word_count != 0 && word_count != memory_.word_count()) {
+        memory_ = TextureMemory(word_count);
+        written_.assign(word_count / TextureMemory::kWordsPerBlock, 0);
+        dirty_blocks_.clear();
+    } else {
+        const size_t block_count = memory_.word_count() / TextureMemory::kWordsPerBlock;
+        if (written_.size() != block_count) {
+            memory_.clear();
+            written_.assign(block_count, 0);
+            dirty_blocks_.clear();
+        } else if (!dirty_blocks_.empty()) {
+            memory_.clear_blocks(dirty_blocks_.data(), dirty_blocks_.size());
+            for (uint32_t b : dirty_blocks_)
+                written_[b] = 0;
+            dirty_blocks_.clear();
+        }
+    }
     uploads_.clear();
 }
 
 void TextureSetSource::mark(uint32_t word) {
     size_t block = word / TextureMemory::kWordsPerBlock;
-    if (block < written_.size())
+    if (block < written_.size() && !written_[block]) {
         written_[block] = 1;
+        dirty_blocks_.push_back(static_cast<uint32_t>(block));
+    }
 }
 
 bool TextureSetSource::load_xtx(const uint8_t *data, size_t size, std::string &error) {
@@ -81,14 +101,17 @@ bool TextureSetSource::load_xtx(const uint8_t *data, size_t size, std::string &e
         return false;
     }
     reset();
-    if (!file.load_into(memory_)) {
+    bool all = true;
+    for (const XtxRect &r : file.rects()) {
+        all &= memory_.write_rect_ct32(r.vram_offset, r.buffer_width, r.width, r.height, r.pixels.data(),
+                                       written_.data(), &dirty_blocks_);
+    }
+    if (!all) {
         error = "a rectangle of the set reaches outside the texture memory";
         return false;
     }
+    uploads_.reserve(file.rects().size());
     for (const XtxRect &r : file.rects()) {
-        for (uint32_t y = 0; y < r.height; y++)
-            for (uint32_t x = 0; x < r.width; x++)
-                mark(r.vram_offset + place_ct32(r.buffer_width, x, y).word);
         uploads_.push_back(
             {r.vram_offset / TextureMemory::kWordsPerBlock, r.buffer_width, r.width, r.height, kPixelFormatCt32});
     }
@@ -161,21 +184,15 @@ bool TextureSetSource::covers(const TextureWindow &w) const {
 bool TextureSetSource::decode(const TextureWindow &w, uint8_t *rgba) const {
     if (!window_in_range(w))
         return false;
-    size_t count = static_cast<size_t>(w.width) * w.height;
-    if (w.pixel_format == kPixelFormatCt32) {
-        std::vector<uint32_t> pixels(count);
-        bool inside = memory_.read_ct32(w.base_block, w.buffer_width, w.x, w.y, w.width, w.height, pixels.data());
-        decode_ct32(pixels.data(), count, rgba);
-        return inside;
-    }
+    if (w.pixel_format == kPixelFormatCt32)
+        return memory_.read_ct32_rgba(w.base_block, w.buffer_width, w.x, w.y, w.width, w.height, rgba);
     bool four_bit = w.pixel_format == kPixelFormatT4;
-    std::vector<uint8_t> indices(count);
     uint32_t palette[256];
-    bool inside = four_bit ? memory_.read_t4(w.base_block, w.buffer_width, w.x, w.y, w.width, w.height, indices.data())
-                           : memory_.read_t8(w.base_block, w.buffer_width, w.x, w.y, w.width, w.height, indices.data());
-    inside = memory_.read_palette(w.palette_block, four_bit, palette) && inside;
-    decode_indexed(indices.data(), count, palette, rgba);
-    return inside;
+    bool pal_inside = memory_.read_palette(w.palette_block, four_bit, palette);
+    bool pix_inside = four_bit
+                          ? memory_.read_t4_rgba(w.base_block, w.buffer_width, w.x, w.y, w.width, w.height, palette, rgba)
+                          : memory_.read_t8_rgba(w.base_block, w.buffer_width, w.x, w.y, w.width, w.height, palette, rgba);
+    return pal_inside && pix_inside;
 }
 
 void TextureSetSource::default_windows(std::vector<TextureWindow> &windows, std::vector<uint32_t> &flags) const {
@@ -318,7 +335,7 @@ bool build_texture_twin_levels(const TextureSetSource &source, const TextureWind
 
 bool build_texture_twin(const uint8_t *data, size_t size, const TextureWindow *windows, size_t window_count,
                         std::vector<uint8_t> &twin, std::string &error) {
-    TextureSetSource source;
+    thread_local TextureSetSource source;
     if (!source.load_xtx(data, size, error))
         return false;
     return build_texture_twin(source, windows, nullptr, window_count, twin, error);

@@ -198,14 +198,6 @@ void x1_tskUmnPluginPas(UmnObjectTask *task, void *work_opaque) {
 /* Prints the text of the description bar. The bar spans the picture and its text is laid out from the
  * bar's left end, so the text keeps that edge: a text that crossed the middle would be torn apart by the
  * span. */
-static void pluginInfoText(WindowDX *window, void *argument) {
-    int outer = x1_frame_anchor();
-
-    x1_frame_anchor_set(ZR_ANCHOR_LEFT);
-    x1_MenuInfoWindow(window, argument);
-    x1_frame_anchor_set(outer);
-}
-
 /* Object task for the plug-in description bar. It shows the description of the selected plug-in and slides with the tab
  * state. */
 void x1_tskUmnPluginInfo(UmnObjectTask *task, void *work_opaque) {
@@ -228,7 +220,7 @@ void x1_tskUmnPluginInfo(UmnObjectTask *task, void *work_opaque) {
             work->window.y = 480;
             work->window.width = 544;
             work->window.height = 54;
-            work->window.close_callback = pluginInfoText;
+            work->window.close_callback = x1_MenuInfoWindow;
             work->window.style = work->color;
             work->window.close_callback_arg = &work->info;
             work->info.x = 0;

@@ -35,6 +35,8 @@ class TextureMemory {
     explicit TextureMemory(size_t word_count = kTextureAreaWords);
 
     void clear();
+    /* Clears only the listed 64-word blocks. */
+    void clear_blocks(const uint32_t *blocks, size_t count);
     size_t word_count() const { return words_.size(); }
     const uint32_t *words() const { return words_.data(); }
     uint32_t *words() { return words_.data(); }
@@ -44,6 +46,16 @@ class TextureMemory {
      * when the rectangle reaches outside the memory or the offset is not a block boundary. */
     bool write_rect_ct32(uint32_t base_word_offset, uint32_t buffer_width, uint32_t width, uint32_t height,
                          const uint32_t *pixels);
+    /* Same as write_rect_ct32, marking each written block in written (sized word_count / 64)
+     * and appending newly dirtied block indices to dirty_blocks when non-null. */
+    bool write_rect_ct32(uint32_t base_word_offset, uint32_t buffer_width, uint32_t width, uint32_t height,
+                         const uint32_t *pixels, uint8_t *written, std::vector<uint32_t> *dirty_blocks);
+    /* Writes an 8-bit or 4-bit indexed rectangle at tbp_block (origin 0, 0), optionally marking
+     * written blocks. Stops and returns false on the first pixel outside the memory. */
+    bool write_rect_t8(uint32_t tbp_block, uint32_t tbw, uint32_t width, uint32_t height, const uint8_t *pixels,
+                       uint8_t *written = nullptr, std::vector<uint32_t> *dirty_blocks = nullptr);
+    bool write_rect_t4(uint32_t tbp_block, uint32_t tbw, uint32_t width, uint32_t height, const uint8_t *pixels,
+                       uint8_t *written = nullptr, std::vector<uint32_t> *dirty_blocks = nullptr);
 
     /* Read a window in one format. The base is in blocks from the start of the area. The
      * output is row by row, w * h elements. Pixels outside the memory read as zero and make
@@ -52,6 +64,14 @@ class TextureMemory {
                    uint32_t *out) const;
     bool read_t8(uint32_t tbp_block, uint32_t tbw, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *out) const;
     bool read_t4(uint32_t tbp_block, uint32_t tbw, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *out) const;
+
+    /* Direct-to-RGBA window reads, avoiding intermediate index/pixel buffers. */
+    bool read_ct32_rgba(uint32_t tbp_block, uint32_t tbw, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                        uint8_t *rgba) const;
+    bool read_t8_rgba(uint32_t tbp_block, uint32_t tbw, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                      const uint32_t palette[256], uint8_t *rgba) const;
+    bool read_t4_rgba(uint32_t tbp_block, uint32_t tbw, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                      const uint32_t palette[256], uint8_t *rgba) const;
 
     /* Reads a palette stored as 32-bit colors in the CSM1 order: 256 colors in a 16 x 16
      * area where index i sits at position i with bits 3 and 4 swapped, or 16 colors in an

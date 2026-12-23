@@ -21,6 +21,8 @@ typedef enum X1Option {
     /* The card game's direct attack effect without the colours of atac_b.bin in its last
      * picture (bool). */
     X1_OPTION_FIX_CARD_ATTACK_PALETTE,
+    /* The question of the U-TIC Card closes on a return visit too (bool, x1_utic_question.h). */
+    X1_OPTION_FIX_UTIC_CARD_QUESTION,
     /* The original's debug tools, as the game argument debug=1 opens them (bool,
      * x1_debug_tools.h). */
     X1_OPTION_DEBUG_MENUS,

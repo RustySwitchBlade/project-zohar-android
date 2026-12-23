@@ -3,15 +3,18 @@
  * The game has no threads of its own: one cooperative thread runs its entry point, and the
  * program gets its turn at every frame boundary (x2_xglSleep). */
 #include "x2_module.h"
+#include "x2_achievements.h"
 #include "x2_autosave.h"
 #include "x2_battle_report.h"
 #include "x2_battle_tools.h"
 #include "x2_boot.h"
+#include "x2_cheats.h"
 #include "x2_debug_content.h"
 #include "x2_debug_tools.h"
 #include "x2_files.h"
 #include "x2_frame.h"
 #include "x2_options.h"
+#include "x2_minimap.h"
 #include "x2_overlay.h"
 #include "x2_port.h"
 #include "x2_release.h"
@@ -62,6 +65,8 @@ static void main_turn(void *user) {
         zrt_coop_request_exit(Z_EXIT_QUIT);
     /* The game waits for this turn to end: the debug actions that touch no game record run here. */
     zdbg_actions_run_pending(ZDBG_AT_ANY_FRAME);
+    /* Runtime cheats: drain queued value edits and mid-battle toggle refreshes safely. */
+    x2_cheats_turn();
     /* The options the player chose in the game's options page become settings. */
     x2_system_options_main_turn();
     /* The program's settings the player changed in that page. */
@@ -85,6 +90,7 @@ static int run(const ZGameRunArgs *args) {
         zlog_write(zlog_channel("x2"), ZLOG_INFO, "the debug option is on (game.x2.debug.menus)");
     x2_boot_read_arguments(args->argc, args->argv);
     /* The script debugger starts from its start state; --debug-break gives it a breakpoint. */
+    x2_cheats_reset();
     x2_script_debug_reset();
     if (args->debug_break && x2_script_debug_set_break(args->debug_break) < 0)
         zlog_write(zlog_channel("x2"), ZLOG_WARN, "the breakpoint '%s' is not understood", args->debug_break);
@@ -93,6 +99,7 @@ static int run(const ZGameRunArgs *args) {
     x2_saves_set_program(args->program);
     x2_files_set_disc_service(args->look_for_discs, args->wait_for_disc, args->service_user);
     x2_files_set_system(args->files);
+    x2_minimap_init(args->files);
     /* The game text, before the overlays keep the initial values of their data. */
     x2_text_mount(args->files, X2_TEXT_LANGUAGE);
     x2_overlay_init();
@@ -229,4 +236,5 @@ const ZGameModule x2_game_module = {
     &x2_game_modding,
     &x2_save_transfer,
     ZGAME_PICTURE_REFLECTIONS | ZGAME_PICTURE_GLOW,
+    &x2_achievements,
 };

@@ -30,7 +30,7 @@
 #include "ov02/robo_res.h"
 #include "ov02/sound_effect.h"
 #include "x3_memory.h"
-#include "zohar/zmem.h"
+#include "x3_sb_ref.h"
 #include "ov02/robo_attackseq.h"
 #include "ov02/robo_battle.h"
 #include "ov02/battle_text.h"
@@ -433,12 +433,9 @@ void x3_roboAttackSeqStartSwappedFlagsTwo(void) {
 
 
 /* The 32-bit word of a technique record that the request to the battle script carries (the script cannot hold a
- * 64-bit pointer): its reference in game memory, or 0 for a record outside it. */
+ * 64-bit pointer): its script reference number (x3_sb_ref), read back by tecParaGet via x3_sb_deref. */
 static s32 x3_roboTechRequestWord(const CombatCommand *tech) {
-    if (x3_memInWindow(tech) == 0 && x3_memInUpper(tech) == 0) {
-        return 0;
-    }
-    return (s32)zref_from_ptr(tech);
+    return x3_sb_ref((void *)tech);
 }
 
 /* Spawns the effect of an attack from actor to target: the request takes both motion actors, the attack's effect

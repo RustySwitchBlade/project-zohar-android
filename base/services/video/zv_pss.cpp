@@ -4,6 +4,7 @@
 
 #include "zohar/zlog.h"
 #include "zohar/zp.h"
+#include "zv_convert.h"
 #include "zv_pss_reader.h"
 
 #include <cstring>
@@ -38,6 +39,7 @@ struct ZvPss {
     AVFrame *frame = nullptr;
     AVPacket *packet = nullptr;
     std::vector<uint8_t> scratch;
+    zv::ConvertScratch convert_scratch;
     int video_stream_id = -1;
     std::thread worker;
 
@@ -67,46 +69,11 @@ struct ZvPss {
 namespace {
 
 /* How many decoded pictures wait for the caller. The worker holds one more while it waits. */
-constexpr size_t kPicturesAhead = 1;
+constexpr size_t kPicturesAhead = 4;
 
 int log_channel() {
     static const int channel = zlog_channel("video");
     return channel;
-}
-
-uint8_t clamp8(int v) {
-    return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v);
-}
-
-/* Planar video with the studio range and the matrix of standard-definition video into RGBA
- * with the alpha byte at 128. The same arithmetic as the other movies of the module. */
-void convert(const AVFrame *f, int shift_x, int shift_y, bool full_range, std::vector<uint8_t> &out) {
-    out.resize(static_cast<size_t>(f->width) * static_cast<size_t>(f->height) * 4);
-    for (int y = 0; y < f->height; y++) {
-        const uint8_t *row_y = f->data[0] + static_cast<ptrdiff_t>(y) * f->linesize[0];
-        const uint8_t *row_u = f->data[1] + static_cast<ptrdiff_t>(y >> shift_y) * f->linesize[1];
-        const uint8_t *row_v = f->data[2] + static_cast<ptrdiff_t>(y >> shift_y) * f->linesize[2];
-        uint8_t *dst = &out[static_cast<size_t>(y) * static_cast<size_t>(f->width) * 4];
-        for (int x = 0; x < f->width; x++) {
-            int luma = row_y[x], cb = row_u[x >> shift_x] - 128, cr = row_v[x >> shift_x] - 128;
-            int r, g, b;
-            if (full_range) {
-                r = luma + ((91881 * cr + 32768) >> 16);
-                g = luma - ((22554 * cb + 46802 * cr + 32768) >> 16);
-                b = luma + ((116130 * cb + 32768) >> 16);
-            } else {
-                int c = 76309 * (luma - 16);
-                r = (c + 104597 * cr + 32768) >> 16;
-                g = (c - 25675 * cb - 53279 * cr + 32768) >> 16;
-                b = (c + 132201 * cb + 32768) >> 16;
-            }
-            dst[0] = clamp8(r);
-            dst[1] = clamp8(g);
-            dst[2] = clamp8(b);
-            dst[3] = 128;
-            dst += 4;
-        }
-    }
 }
 
 void fail(ZvPss *m, int error) {
@@ -120,18 +87,6 @@ void fail(ZvPss *m, int error) {
  * or the frame cannot be shown. */
 bool deliver(ZvPss *m) {
     const AVFrame *f = m->frame;
-    int shift_x = 1, shift_y = 1;
-    bool full_range = f->color_range == AVCOL_RANGE_JPEG;
-    switch (f->format) {
-    case AV_PIX_FMT_YUVJ420P: full_range = true; break;
-    case AV_PIX_FMT_YUV420P: break;
-    case AV_PIX_FMT_YUV422P: shift_y = 0; break;
-    case AV_PIX_FMT_YUV444P: shift_x = shift_y = 0; break;
-    default:
-        zlog_write(log_channel(), ZLOG_ERROR, "picture format %d is not handled", f->format);
-        fail(m, Z_ERROR_UNSUPPORTED);
-        return false;
-    }
     std::vector<uint8_t> pixels;
     {
         std::lock_guard<std::mutex> lock(m->mutex);
@@ -140,7 +95,11 @@ bool deliver(ZvPss *m) {
             m->spare.pop_back();
         }
     }
-    convert(f, shift_x, shift_y, full_range, pixels);
+    const int converted = zv::convert_avframe(f, false, true, m->convert_scratch, pixels);
+    if (converted != Z_OK) {
+        fail(m, converted);
+        return false;
+    }
     std::unique_lock<std::mutex> lock(m->mutex);
     if (!m->width) {
         m->width = f->width;
@@ -311,6 +270,8 @@ int audio_advance(ZvPss *m) {
             m->audio_error = result;
             return result;
         }
+        if (m->audio_total < 0)
+            m->audio_total = m->audio_position;
         /* A looping movie's sound starts over like its pictures, and so do its positions.
          * A stream without any sound ends instead. */
         if (!m->loop || m->audio_position == 0) {
@@ -339,6 +300,8 @@ ZvPss *zv_pss_open(ZfsFile *file, const ZvOpenParams *params) {
     const AVCodec *decoder = avcodec_find_decoder(AV_CODEC_ID_MPEG2VIDEO);
     if (decoder) {
         m->codec = avcodec_alloc_context3(decoder);
+        if (m->codec)
+            m->codec->thread_count = 0;
         m->parser = av_parser_init(AV_CODEC_ID_MPEG2VIDEO);
         m->frame = av_frame_alloc();
         m->packet = av_packet_alloc();

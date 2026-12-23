@@ -6,6 +6,7 @@
 
 #include "engine/zgs_sound_clock.h"
 #include "zohar/za.h"
+#include "zohar/za_dev.h"
 #include "zohar/zp.h"
 #include "zohar/zrt.h"
 
@@ -58,6 +59,37 @@ int main(void) {
         waited = zp_time_ns() - start;
         fprintf(stderr, "frame after the pause: %llu ms\n", (unsigned long long)(waited / 1000000));
         ZTEST_CHECK(waited < pause_ns / 2);
+    }
+
+    /* Scaled playback: interpolation advances proportionally to za_dev_effective_rate(). */
+    {
+        uint64_t start, waited_2x, waited_4x;
+
+        zgs_sound_clock_follow(&owner, 0, test_bank);
+        zgs_sound_clock_follow(&owner, 1, test_bank);
+        za_dev_set_speed_scale(2.0);
+        zrt_clock_set_speed(200);
+        zrt_clock_wait_frame(2, 0);
+        start = zp_time_ns();
+        zrt_clock_wait_frame(2, 0);
+        waited_2x = zp_time_ns() - start;
+
+        zgs_sound_clock_follow(&owner, 0, test_bank);
+        zgs_sound_clock_follow(&owner, 1, test_bank);
+        za_dev_set_speed_scale(4.0);
+        zrt_clock_set_speed(400);
+        zrt_clock_wait_frame(2, 0);
+        start = zp_time_ns();
+        zrt_clock_wait_frame(2, 0);
+        waited_4x = zp_time_ns() - start;
+
+        za_dev_set_speed_scale(1.0);
+        zrt_clock_set_speed(ZRT_SPEED_NORMAL);
+        fprintf(stderr, "scaled 2-field frames: 2x=%llu ms, 4x=%llu ms\n",
+                (unsigned long long)(waited_2x / 1000000), (unsigned long long)(waited_4x / 1000000));
+        ZTEST_CHECK(waited_2x >= 10000000ull && waited_2x < 26000000ull);
+        ZTEST_CHECK(waited_4x >= 4000000ull && waited_4x < 16000000ull);
+        ZTEST_CHECK(waited_4x < waited_2x);
     }
 
     zgs_sound_clock_follow(&owner, 0, test_bank);

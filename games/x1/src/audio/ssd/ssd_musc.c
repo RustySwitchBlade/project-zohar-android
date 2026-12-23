@@ -59,21 +59,28 @@ int x1_ssd_SsdAddSequenceData(SsdMusicData *data) {
     /* Copy the data into memory the sequence owns. */
     size = data->size;
     data = x1_SsdNewPtr(size);
+    if (data == 0) {
+        x1_SsdErrorProc(SSD_ERROR_NO_MEMORY, x1_SsdPtrToOffset(source));
+        return SSD_ERROR_NO_MEMORY;
+    }
     x1_SsdMemoryCopy(data, source, size);
     size = x1_SsdGetSeqWorkSize(data);
     if (x1_ssd_SsdGetMemoryFreeSize() < size) {
         x1_SsdErrorProc(SSD_ERROR_NO_MEMORY, x1_SsdPtrToOffset(data));
+        x1_SsdDisposePtr(data);
         return SSD_ERROR_NO_MEMORY;
     }
     sequence = x1_SsdNewPtr(sizeof(SsdSequence));
     if (sequence == 0) {
         x1_SsdErrorProc(SSD_ERROR_NO_SEQUENCE_MEMORY, x1_SsdPtrToOffset(data));
+        x1_SsdDisposePtr(data);
         return SSD_ERROR_NO_SEQUENCE_MEMORY;
     }
     sequence->signature = SSD_MUSIC_SEQUENCE_SIGNATURE;
     sequence->next = 0;
     sequence->data = data;
     sequence->tracks = 0;
+    sequence->device = 0;
     sequence->tracks = x1_SsdNewPtr(data->track_count * sizeof(SsdTrack));
     if (sequence->tracks == 0) {
         x1_SsdErrorProc(SSD_ERROR_NO_TRACK_MEMORY, x1_SsdPtrToOffset(data));

@@ -318,24 +318,30 @@ static struct {
     unsigned char linear;
 } fontGs;
 
+static void fontBatchFlush(void);
+
 static void fontGsBlend(unsigned char abcd, unsigned char fix) {
+    fontBatchFlush();
     fontGs.alpha_abcd = abcd;
     fontGs.alpha_fix = fix;
     x3_ui2d_blend(abcd & 3, (abcd >> 2) & 3, (abcd >> 4) & 3, (abcd >> 6) & 3, fix);
 }
 
 static void fontGsTest(int alphaTest, int ztst) {
+    fontBatchFlush();
     fontGs.alpha_test = (unsigned char)alphaTest;
     fontGs.ztst = (unsigned char)ztst;
     x3_ui2d_test(alphaTest, alphaTest ? FONT_ATST_NOTEQUAL : 0, 0, 0, 0, 0, 1, ztst);
 }
 
 static void fontGsDepthWrite(int on) {
+    fontBatchFlush();
     fontGs.depth_write = (unsigned char)on;
     x3_ui2d_depth_write(on);
 }
 
 static void fontGsFilter(int linear) {
+    fontBatchFlush();
     fontGs.linear = (unsigned char)linear;
     x3_ui2d_filter(linear);
 }
@@ -1751,26 +1757,157 @@ extern signed char x3_fontEffectBoldOffsets[];
 /* The draw cursor of the flush (the original kept it at the base of the scratchpad). */
 static FontDrawCursor fontCursor;
 
-/* The colour of the draws: the cursor's red, green and blue with the alpha given. */
-static void fontColor(unsigned char red, unsigned char green, unsigned char blue, unsigned char alpha) {
-    x3_ui2d_color((unsigned int)red | (unsigned int)green << 8 | (unsigned int)blue << 16 | (unsigned int)alpha << 24);
-}
-
-/* A corner of a glyph or a mark: its position as the original's register value, moved to the texel centre. */
-static void fontCorner(X3DrawVertex *vertex, unsigned int x, unsigned int y, unsigned int depth, int u, int v) {
-    x3_ui2d_vertex(vertex, x + FONT_PIXEL_CENTER, y + FONT_PIXEL_CENTER, depth, u, v);
-}
-
 /* PORT: the button whose Xbox glyph the next glyph is drawn as, or -1 (x3_symbols.h). Set by x3_xglFontFlushCore
  * around the draw of a symbol that names a button. */
 static int fontSymbolButton = -1;
+/* PORT: nonzero when the next x3_xglFontFlushSub call draws a proportional glyph (eligible for mod.toml font_margin). */
+static int fontGlyphProportional = 0;
+
+/* 12 evenly spaced unit circle directions (k * 30 deg), scaled by 256 for smooth HD outlines. */
+static const short fontHdOutlineRing[12][2] = {
+    {256, 0},   {222, 128},   {128, 222},   {0, 256},    {-128, 222}, {-222, 128},
+    {-256, 0},  {-222, -128}, {-128, -222}, {0, -256},   {128, -222}, {222, -128},
+};
+
+/* Batched glyph vertex buffers keyed by (pass, sheet, kind, blend).
+ * Pass 0 is flushed before Pass 1:
+ *   HD mode (fontBatchHdMode == 1): pass 0 = outline/shadow (depth - 1), pass 1 = glyph faces (depth)
+ *   SD mode (fontBatchHdMode == 0): pass 0 = glyph faces (depth), pass 1 = shadow/outline/bold (depth - 1) */
+#define FONT_BATCH_PASSES 2
+#define FONT_BATCH_BUCKETS 8
+#define FONT_BATCH_VERTS 3072
+
+typedef struct FontBatchBucket {
+    ZrImage *sheet;
+    int width;
+    int height;
+    int kind;
+    int blend;
+    int count;
+    X3DrawVertex verts[FONT_BATCH_VERTS];
+} FontBatchBucket;
+
+static FontBatchBucket fontBatch[FONT_BATCH_PASSES][FONT_BATCH_BUCKETS];
+static int fontBatchCount[FONT_BATCH_PASSES];
+static int fontBatchHdMode = -1;
+static unsigned int fontBatchDepth = 0;
+
+static uint32_t fontPackRgba(unsigned char red, unsigned char green, unsigned char blue, unsigned char alpha) {
+    return (uint32_t)red | ((uint32_t)green << 8) | ((uint32_t)blue << 16) | ((uint32_t)alpha << 24);
+}
+
+static void fontSetCorner(X3DrawVertex *vertex, unsigned int x, unsigned int y, unsigned int depth, int u, int v,
+                          uint32_t rgba) {
+    vertex->x = (int32_t)((x + FONT_PIXEL_CENTER) & 0xFFFF);
+    vertex->y = (int32_t)((y + FONT_PIXEL_CENTER) & 0xFFFF);
+    vertex->z = depth;
+    vertex->rgba = rgba;
+    vertex->u = u;
+    vertex->v = v;
+}
+
+static void fontBatchFlush(void) {
+    int pass;
+    int i;
+
+    if (fontBatchHdMode < 0) {
+        return;
+    }
+    for (pass = 0; pass < FONT_BATCH_PASSES; pass++) {
+        for (i = 0; i < fontBatchCount[pass]; i++) {
+            FontBatchBucket *b = &fontBatch[pass][i];
+
+            if (b->count > 0) {
+                int flags = b->blend;
+
+                if (b->kind == X3_DRAW_TRIANGLES) {
+                    flags |= X3_UI2D_GOURAUD;
+                }
+                x3_ui2d_draw_image(b->sheet, b->width, b->height, b->kind, flags, b->verts, b->count);
+                b->count = 0;
+            }
+        }
+        fontBatchCount[pass] = 0;
+    }
+    fontBatchHdMode = -1;
+}
+
+static FontBatchBucket *fontBatchAcquire(int hdMode, int pass, unsigned int depth, ZrImage *sheet, int sheetWidth,
+                                         int sheetHeight, int kind, int blend, int neededVerts) {
+    int i;
+    FontBatchBucket *b;
+
+    if (fontBatchHdMode >= 0 && (fontBatchHdMode != hdMode || fontBatchDepth != depth)) {
+        fontBatchFlush();
+    }
+    /* When depth test is disabled (FONT_ZTST_ALWAYS), painter's order matters: do not reorder
+     * across different sheets/kinds/blends within a pass, and flush whenever the single active
+     * bucket does not match. */
+    if (xglFontState.depth_test == 0 && fontBatchCount[pass] > 0) {
+        b = &fontBatch[pass][fontBatchCount[pass] - 1];
+        if (b->sheet != sheet || b->kind != kind || b->blend != blend || b->count + neededVerts > FONT_BATCH_VERTS) {
+            fontBatchFlush();
+        } else {
+            fontBatchHdMode = hdMode;
+            fontBatchDepth = depth;
+            return b;
+        }
+    }
+    for (i = 0; i < fontBatchCount[pass]; i++) {
+        b = &fontBatch[pass][i];
+        if (b->sheet == sheet && b->kind == kind && b->blend == blend) {
+            if (b->count + neededVerts > FONT_BATCH_VERTS) {
+                fontBatchFlush();
+                break;
+            }
+            fontBatchHdMode = hdMode;
+            fontBatchDepth = depth;
+            return b;
+        }
+    }
+    if (fontBatchCount[pass] >= FONT_BATCH_BUCKETS) {
+        fontBatchFlush();
+    }
+    b = &fontBatch[pass][fontBatchCount[pass]++];
+    b->sheet = sheet;
+    b->width = sheetWidth;
+    b->height = sheetHeight;
+    b->kind = kind;
+    b->blend = blend;
+    b->count = 0;
+    fontBatchHdMode = hdMode;
+    fontBatchDepth = depth;
+    return b;
+}
+
+static void fontEmitQuadTriangles(FontBatchBucket *b, unsigned int left, unsigned int top, unsigned int right,
+                                  unsigned int bottom, unsigned int depth, int u0, int v0, int u1, int v1,
+                                  uint32_t rgba) {
+    X3DrawVertex *v = &b->verts[b->count];
+
+    fontSetCorner(&v[0], left, top, depth, u0, v0, rgba);
+    fontSetCorner(&v[1], right, top, depth, u1, v0, rgba);
+    fontSetCorner(&v[2], left, bottom, depth, u0, v1, rgba);
+    v[3] = v[2];
+    v[4] = v[1];
+    fontSetCorner(&v[5], right, bottom, depth, u1, v1, rgba);
+    b->count += 6;
+}
+
+static void fontEmitSprite(FontBatchBucket *b, unsigned int left, unsigned int top, unsigned int right,
+                           unsigned int bottom, unsigned int depth, int u0, int v0, int u1, int v1, uint32_t rgba) {
+    X3DrawVertex *v = &b->verts[b->count];
+
+    fontSetCorner(&v[0], left, top, depth, u0, v0, rgba);
+    fontSetCorner(&v[1], right, bottom, depth, u1, v1, rgba);
+    b->count += 2;
+}
 
 /* Draws one glyph at the draw cursor: uploads its image (index and CLUT from code) and sends a textured sprite
  * (a slanted strip with the horizontal shift) of size texels from (textureU, 0) to (textureU + size, height),
  * then the shadow, outline or bold copies of the cursor's effect. The cursor advances by the drawn width. */
 void x3_xglFontFlushSub(int code, int textureU, int size, int height) {
     FontDrawCursor *cursor = &fontCursor;
-    X3DrawVertex corners[4];
     ZrImage *sheet;
     signed char *offset;
     int sheetWidth;
@@ -1786,6 +1923,23 @@ void x3_xglFontFlushSub(int code, int textureU, int size, int height) {
     int shiftedLeft;
     int depth;
     int blend;
+    const ZGameRunArgs *session;
+    int margin;
+    int padLeft = 0;
+    int padRight = 0;
+    int padULeft;
+    int padURight;
+    int drawPadLeft;
+    int drawPadRight;
+    int u0;
+    int u1;
+    unsigned int quadLeft;
+    unsigned int quadShiftedLeft;
+    unsigned int quadRight;
+    unsigned int quadShiftedRight;
+    uint32_t faceRgba;
+    uint32_t effectRgba;
+    int hdEffect;
 
     /* kept: the original clamps size itself to the texture span and keeps the unclamped copy in drawWidth. */
     drawWidth = size;
@@ -1800,6 +1954,59 @@ void x3_xglFontFlushSub(int code, int textureU, int size, int height) {
     if (left > FONT_GLYPH_CLIP_LIMIT || top > FONT_GLYPH_CLIP_LIMIT) {
         return;
     }
+    session = x3_frame_session();
+    margin = (session != 0 && session->font_margin > 0) ? (session->font_margin > 4 ? 4 : session->font_margin) : 0;
+    if (margin > 0 && fontGlyphProportional && fontSymbolButton < 0 && cursor->effect != FONT_EFFECT_PLAIN) {
+        int spanStart = textureU >> 4;
+        int spanEnd = (textureU + size) >> 4;
+
+        if (spanStart > 0) {
+            padLeft = spanStart < margin ? spanStart : margin;
+        }
+        if (spanEnd < X3_FONT_GLYPH_WIDTH) {
+            int availRight = X3_FONT_GLYPH_WIDTH - spanEnd;
+            padRight = availRight < margin ? availRight : margin;
+        }
+    }
+    padULeft = padLeft << 4;
+    padURight = padRight << 4;
+    drawPadLeft = (padULeft * (short)cursor->scale_x) >> 4;
+    drawPadRight = (padURight * (short)cursor->scale_x) >> 4;
+    shiftedLeft = (int)left + (xglFontState.horizontal_shift << 4);
+    quadLeft = left - drawPadLeft;
+    quadShiftedLeft = (unsigned int)shiftedLeft - drawPadLeft;
+    quadRight = left + drawWidth + drawPadRight;
+    quadShiftedRight = (unsigned int)shiftedLeft + drawWidth + drawPadRight;
+
+    /* Scissor and viewport culling before looking up sheets or emitting outline/shadow/face quads. */
+    {
+        int absEffX = effectX < 0 ? -effectX : effectX;
+        int absEffY = effectY < 0 ? -effectY : effectY;
+        int maxEffX = cursor->effect >= FONT_EFFECT_SHADOW ? absEffX + 16 : 0;
+        int maxEffY = cursor->effect >= FONT_EFFECT_SHADOW ? absEffY + 16 : 0;
+        int minRawX = (int)(quadLeft < quadShiftedLeft ? quadLeft : quadShiftedLeft) - maxEffX;
+        int maxRawX = (int)(quadRight > quadShiftedRight ? quadRight : quadShiftedRight) + maxEffX;
+        int minRawY = (int)top - maxEffY;
+        int maxRawY = (int)(top + drawHeight) + maxEffY;
+
+        if (minRawX >= 0 && maxRawX < 0x10000 && minRawY >= 0 && maxRawY < 0x10000) {
+            int gx0 = (minRawX + FONT_PIXEL_CENTER) - (X3_DRAW_ORIGIN_X << 4);
+            int gx1 = (maxRawX + FONT_PIXEL_CENTER) - (X3_DRAW_ORIGIN_X << 4);
+            int gy0 = (minRawY + FONT_PIXEL_CENTER) - (X3_DRAW_ORIGIN_Y << 4);
+            int gy1 = (maxRawY + FONT_PIXEL_CENTER) - (X3_DRAW_ORIGIN_Y << 4);
+            int sx0, sy0, sx1, sy1;
+
+            if (x3_ui2d_get_scissor(&sx0, &sy0, &sx1, &sy1)) {
+                if (sx0 >= sx1 || sy0 >= sy1 || gx1 <= (sx0 << 4) || gx0 >= (sx1 << 4) || gy1 <= (sy0 << 4) ||
+                    gy0 >= (sy1 << 4)) {
+                    return;
+                }
+            } else if (gy1 <= 0 || gy0 >= (ZR_GAME_HEIGHT << 4) || gx1 <= (-512 * 16) || gx0 >= (1024 * 16)) {
+                return;
+            }
+        }
+    }
+
     xglFontState.glyph_upload_count++;
     sheet = x3_font_glyph_sheet((code & FONT_GLYPH_CLUT_MASK) >> FONT_GLYPH_CLUT_SHIFT, &sheetWidth, &sheetHeight);
     if (sheet == 0) {
@@ -1821,29 +2028,114 @@ void x3_xglFontFlushSub(int code, int textureU, int size, int height) {
     }
     glyphU = (glyphU << 4) + textureU;
     glyphV <<= 4;
-    shiftedLeft = left + (xglFontState.horizontal_shift << 4);
+    u0 = glyphU - padULeft;
+    u1 = glyphU + size + padURight;
     depth = cursor->depth;
-    fontColor(cursor->red, cursor->green, cursor->blue, cursor->alpha);
+    faceRgba = fontPackRgba(cursor->red, cursor->green, cursor->blue, cursor->alpha);
     if (xglFontState.horizontal_shift != 0) {
-        /* The slanted glyph: a strip whose top corners are moved right by the shift. */
-        fontCorner(&corners[0], shiftedLeft, top, depth, glyphU, glyphV);
-        fontCorner(&corners[1], shiftedLeft + drawWidth, top, depth, glyphU + size, glyphV);
-        fontCorner(&corners[2], left, top + drawHeight, depth, glyphU, glyphV + height);
-        fontCorner(&corners[3], left + drawWidth, top + drawHeight, depth, glyphU + size, glyphV + height);
-        x3_ui2d_draw_image(sheet, sheetWidth, sheetHeight, X3_DRAW_TRIANGLE_STRIP, X3_UI2D_BLEND, corners, 4);
+        /* The slanted glyph: two triangles whose top corners are moved right by the shift. */
+        FontBatchBucket *b =
+            fontBatchAcquire(0, 0, depth, sheet, sheetWidth, sheetHeight, X3_DRAW_TRIANGLES, X3_UI2D_BLEND, 6);
+        X3DrawVertex *v = &b->verts[b->count];
+
+        fontSetCorner(&v[0], quadShiftedLeft, top, depth, u0, glyphV, faceRgba);
+        fontSetCorner(&v[1], quadShiftedRight, top, depth, u1, glyphV, faceRgba);
+        fontSetCorner(&v[2], quadLeft, top + drawHeight, depth, u0, glyphV + height, faceRgba);
+        v[3] = v[2];
+        v[4] = v[1];
+        fontSetCorner(&v[5], quadRight, top + drawHeight, depth, u1, glyphV + height, faceRgba);
+        b->count += 6;
         return;
     }
-    fontCorner(&corners[0], shiftedLeft, top, depth, glyphU, glyphV);
-    fontCorner(&corners[1], left + drawWidth, top + drawHeight, depth, glyphU + size, glyphV + height);
-    x3_ui2d_draw_image(sheet, sheetWidth, sheetHeight, X3_DRAW_SPRITES, X3_UI2D_BLEND, corners, 2);
+    hdEffect = zr_image_scale(sheet) > 1 &&
+               (cursor->effect == FONT_EFFECT_SHADOW || cursor->effect == FONT_EFFECT_OUTLINE) &&
+               !(session != 0 && session->disable_font_shadow);
+    if (hdEffect) {
+        /* High-res replacement font with built-in shadow/outline: emit effect copies into pass 0
+         * at depth - 1 using X3_DRAW_TRIANGLES (preserving sub-console-pixel offsets and preventing
+         * AA edge halos; X3 already uses FONT_ZTST_GEQUAL), then emit the main glyph into pass 1 at depth. */
+        FontBatchBucket *effBucket;
+        FontBatchBucket *faceBucket;
+
+        blend = cursor->effect_alpha == 1 ? 0 : X3_UI2D_BLEND;
+        effectRgba = fontPackRgba(cursor->effect_red, cursor->effect_green, cursor->effect_blue, cursor->alpha);
+        if (cursor->effect == FONT_EFFECT_SHADOW) {
+            int shadowCount = 0;
+
+            for (offset = x3_fontEffectShadowOffsets; offset[0] != 0 || offset[1] != 0; offset += 2) {
+                shadowCount++;
+            }
+            if (shadowCount > 0) {
+                effBucket = fontBatchAcquire(1, 0, depth, sheet, sheetWidth, sheetHeight, X3_DRAW_TRIANGLES, blend,
+                                             shadowCount * 6);
+                for (offset = x3_fontEffectShadowOffsets; offset[0] != 0 || offset[1] != 0; offset += 2) {
+                    int offsetX = offset[0] * effectX;
+                    int offsetY = offset[1] * effectY;
+
+                    fontEmitQuadTriangles(effBucket, quadShiftedLeft + offsetX, top + offsetY, quadRight + offsetX,
+                                          top + drawHeight + offsetY, depth - 1, u0, glyphV, u1, glyphV + height,
+                                          effectRgba);
+                }
+            }
+        } else {
+            int absX = effectX < 0 ? -effectX : effectX;
+            int absY = effectY < 0 ? -effectY : effectY;
+            int maxR = absX > absY ? absX : absY;
+            int rings = maxR > 0 ? (maxR + 15) / 16 : 0;
+            int r;
+            int k;
+
+            if (rings > 0) {
+                effBucket =
+                    fontBatchAcquire(1, 0, depth, sheet, sheetWidth, sheetHeight, X3_DRAW_TRIANGLES, blend, rings * 12 * 6);
+                for (r = 1; r <= rings; r++) {
+                    int rx = effectX * r / rings;
+                    int ry = effectY * r / rings;
+
+                    for (k = 0; k < 12; k++) {
+                        int sx = fontHdOutlineRing[k][0] * rx;
+                        int sy = fontHdOutlineRing[k][1] * ry;
+                        int offsetX = (sx + (sx >= 0 ? 128 : -128)) / 256;
+                        int offsetY = (sy + (sy >= 0 ? 128 : -128)) / 256;
+
+                        if (effBucket->count + 6 > FONT_BATCH_VERTS) {
+                            effBucket =
+                                fontBatchAcquire(1, 0, depth, sheet, sheetWidth, sheetHeight, X3_DRAW_TRIANGLES, blend, 6);
+                        }
+                        fontEmitQuadTriangles(effBucket, quadShiftedLeft + offsetX, top + offsetY, quadRight + offsetX,
+                                              top + drawHeight + offsetY, depth - 1, u0, glyphV, u1, glyphV + height,
+                                              effectRgba);
+                    }
+                }
+            }
+        }
+        faceBucket = fontBatchAcquire(1, 1, depth, sheet, sheetWidth, sheetHeight, X3_DRAW_TRIANGLES, X3_UI2D_BLEND, 6);
+        fontEmitQuadTriangles(faceBucket, quadShiftedLeft, top, quadRight, top + drawHeight, depth, u0, glyphV, u1,
+                              glyphV + height, faceRgba);
+        if (xglFontState.depth_test == 0) {
+            fontBatchFlush();
+        }
+        return;
+    }
+    {
+        FontBatchBucket *faceBucket =
+            fontBatchAcquire(0, 0, depth, sheet, sheetWidth, sheetHeight, X3_DRAW_SPRITES, X3_UI2D_BLEND, 2);
+
+        fontEmitSprite(faceBucket, quadShiftedLeft, top, quadRight, top + drawHeight, depth, u0, glyphV, u1,
+                       glyphV + height, faceRgba);
+    }
     if (cursor->effect < FONT_EFFECT_SHADOW) {
         return;
     }
     blend = X3_UI2D_BLEND;
     if (cursor->effect == FONT_EFFECT_BOLD) {
         offset = x3_fontEffectBoldOffsets;
+        effectRgba = faceRgba;
     } else {
-        fontColor(cursor->effect_red, cursor->effect_green, cursor->effect_blue, cursor->alpha);
+        if (session != 0 && session->disable_font_shadow) {
+            return;
+        }
+        effectRgba = fontPackRgba(cursor->effect_red, cursor->effect_green, cursor->effect_blue, cursor->alpha);
         if (cursor->effect == FONT_EFFECT_SHADOW) {
             offset = x3_fontEffectShadowOffsets;
         } else {
@@ -1855,14 +2147,28 @@ void x3_xglFontFlushSub(int code, int textureU, int size, int height) {
         }
     }
     /* The copies lie one depth step behind the glyph. */
-    for (; offset[0] != 0 || offset[1] != 0; offset += 2) {
-        int offsetX = offset[0] * effectX;
-        int offsetY = offset[1] * effectY;
+    {
+        int effCount = 0;
+        signed char *scan;
 
-        fontCorner(&corners[0], shiftedLeft + offsetX, top + offsetY, depth - 1, glyphU, glyphV);
-        fontCorner(&corners[1], left + drawWidth + offsetX, top + drawHeight + offsetY, depth - 1, glyphU + size,
-                   glyphV + height);
-        x3_ui2d_draw_image(sheet, sheetWidth, sheetHeight, X3_DRAW_SPRITES, blend, corners, 2);
+        for (scan = offset; scan[0] != 0 || scan[1] != 0; scan += 2) {
+            effCount++;
+        }
+        if (effCount > 0) {
+            FontBatchBucket *effBucket =
+                fontBatchAcquire(0, 1, depth, sheet, sheetWidth, sheetHeight, X3_DRAW_SPRITES, blend, effCount * 2);
+
+            for (; offset[0] != 0 || offset[1] != 0; offset += 2) {
+                int offsetX = offset[0] * effectX;
+                int offsetY = offset[1] * effectY;
+
+                fontEmitSprite(effBucket, quadShiftedLeft + offsetX, top + offsetY, quadRight + offsetX,
+                               top + drawHeight + offsetY, depth - 1, u0, glyphV, u1, glyphV + height, effectRgba);
+            }
+            if (xglFontState.depth_test == 0) {
+                fontBatchFlush();
+            }
+        }
     }
 }
 
@@ -1876,7 +2182,6 @@ void x3_xglFontFlushSub(int code, int textureU, int size, int height) {
  * scale, and moves the cursor on by the drawn width. */
 void x3_xglFontDrawMark(int code, int width) {
     FontDrawCursor *cursor = &fontCursor;
-    X3DrawVertex corners[2];
     ZrImage *sheet;
     int sheetWidth;
     int sheetHeight;
@@ -1886,17 +2191,17 @@ void x3_xglFontDrawMark(int code, int width) {
     int texture_v = (code & FONT_MARK_ROW_MASK) << 1;
     int draw_width = (width * (short)cursor->scale_x) >> 3;
     int advance = draw_width / 16;
+    FontBatchBucket *bucket;
 
     cursor->x += advance;
     sheet = x3_font_mark_sheet(&sheetWidth, &sheetHeight);
     if (sheet == 0) {
         return;
     }
-    fontColor(cursor->red, cursor->green, cursor->blue, 0x80);
-    fontCorner(&corners[0], left, top, cursor->depth, texture_u, texture_v);
-    fontCorner(&corners[1], left + draw_width, top + (short)cursor->scale_y * 16, cursor->depth, texture_u + width,
-               texture_v + FONT_MARK_HEIGHT);
-    x3_ui2d_draw_image(sheet, sheetWidth, sheetHeight, X3_DRAW_SPRITES, 0, corners, 2);
+    bucket = fontBatchAcquire(0, 0, cursor->depth, sheet, sheetWidth, sheetHeight, X3_DRAW_SPRITES, 0, 2);
+    fontEmitSprite(bucket, left, top, left + draw_width, top + (short)cursor->scale_y * 16, cursor->depth, texture_u,
+                   texture_v, texture_u + width, texture_v + FONT_MARK_HEIGHT,
+                   fontPackRgba(cursor->red, cursor->green, cursor->blue, 0x80));
 }
 
 /* Draws the mark markIndex as a 128-texel mark. */
@@ -2346,6 +2651,7 @@ unsigned char *x3_xglFontFlushCore(FontDrawCursor *cursor, unsigned char *text) 
                                     ((unsigned int)command->argument_mid_low << 8) + command->argument_low;
 
             text += sizeof(*command);
+            fontBatchFlush();
             if (function & FONT_EXT_QUEUED_CALL) {
                 unsigned int call = function & ~FONT_EXT_QUEUED_CALL;
 
@@ -2447,7 +2753,9 @@ unsigned char *x3_xglFontFlushCore(FontDrawCursor *cursor, unsigned char *text) 
 
                     code = (unsigned short)x3_xglFontGetProportionalSize(code);
                     width = x3_xglFontGetGlyphWidth(code, &left);
+                    fontGlyphProportional = 1;
                     x3_xglFontFlushSub(code + FONT_GLYPH_SPAN_BASE, left, width << 4, FONT_GLYPH_COMPACT_HEIGHT);
+                    fontGlyphProportional = 0;
                 } else if ((cursor->drawFlags & FONT_CURSOR_PROPORTIONAL) &&
                            code < (unsigned int)(x3_release_is_japanese() ? FONT_PROPORTIONAL_GLYPHS_JP
                                                                           : FONT_PROPORTIONAL_GLYPHS)) {
@@ -2455,7 +2763,9 @@ unsigned char *x3_xglFontFlushCore(FontDrawCursor *cursor, unsigned char *text) 
                     int width = x3_xglFontGetGlyphWidth(code, &left);
 
                     fontSymbolButton = symbolButton;
+                    fontGlyphProportional = 1;
                     x3_xglFontFlushSub(code + FONT_GLYPH_SPAN_BASE, left, width << 4, FONT_GLYPH_HEIGHT);
+                    fontGlyphProportional = 0;
                     fontSymbolButton = -1;
                 } else {
                     fontSymbolButton = symbolButton;
@@ -2524,7 +2834,7 @@ void x3_xglFontSetColorPatterns(const unsigned int *colors);
  * bytes. reloadMode: the flush passes 0; this build does not read it. */
 void x3_xglFontBuildPacket(FontDrawCursor *cursor, int reloadMode) {
     (void)reloadMode;
-    if (xglFontState.fontFlags & 0x80) {
+    if ((xglFontState.fontFlags & 0x80) && x3_font_bytes() != xglFontState.texture_buffer) {
         x3_xglFontUploadPlane();
     }
     fontGsBlend(cursor->alpha_abcd, cursor->alpha_fix);
@@ -2570,10 +2880,21 @@ void x3_xglFontFlush(void) {
     x3_xglFontBuildPacket(cursor, 0);
     xglFontState.glyph_upload_count = 0;
     text = xglFontState.queue;
-    while (*text != 0) {
-        x3_frame_anchor_apply(fontQueueAnchor[text - xglFontState.queue]);
-        text = x3_xglFontFlushCore(cursor, text) + 1;
+    {
+        int prevAnchor = -1;
+
+        while (*text != 0) {
+            int anchor = fontQueueAnchor[text - xglFontState.queue];
+
+            if (anchor != prevAnchor) {
+                fontBatchFlush();
+                x3_frame_anchor_apply(anchor);
+                prevAnchor = anchor;
+            }
+            text = x3_xglFontFlushCore(cursor, text) + 1;
+        }
     }
+    fontBatchFlush();
     x3_frame_anchor_apply(x3_frame_anchor());
     x3_ui2d_blend(0, 1, 0, 1, 0);
     x3_frame_layer_end();
@@ -2623,6 +2944,7 @@ void x3_xglFontSetColorPatterns(const unsigned int *colors) {
 
 /* The font texture file name; the language code goes in at +4 and the font digit at +0xB. */
 char x3_xglFontTexturePath[] = "mnu\\xx\\font0.bin";
+static char fontLoadedPath[sizeof(x3_xglFontTexturePath)];
 #define FONT_PATH_LANGUAGE_OFFSET 4
 #define FONT_PATH_DIGIT_OFFSET 0xB
 
@@ -2637,6 +2959,12 @@ unsigned char x3_xglFontLoad(int fontIndex, CdCompletionCallback *notify) {
     if (fontIndex < 0) {
         return previousFont;
     }
+    x3_xglGetLanguageCode(x3_xglFontTexturePath + FONT_PATH_LANGUAGE_OFFSET);
+    x3_xglFontTexturePath[FONT_PATH_DIGIT_OFFSET] = fontIndex + '0';
+    if (notify == CD_NOTIFY_CURRENT && fontIndex == (int)previousFont && xglFontState.texture_buffer != 0 &&
+        x3_font_bytes() == xglFontState.texture_buffer && strcmp(fontLoadedPath, x3_xglFontTexturePath) == 0) {
+        return previousFont;
+    }
     xglFontState.font_selection = fontIndex;
     if (notify != CD_NOTIFY_CURRENT) {
         readMode = CD_READ_ASYNC;
@@ -2644,9 +2972,8 @@ unsigned char x3_xglFontLoad(int fontIndex, CdCompletionCallback *notify) {
         readMode = 0;
         notify = CD_NOTIFY_DUMMY;
     }
-    x3_xglGetLanguageCode(x3_xglFontTexturePath + FONT_PATH_LANGUAGE_OFFSET);
-    x3_xglFontTexturePath[FONT_PATH_DIGIT_OFFSET] = fontIndex + '0';
     x3_xglCdReadFile(x3_xglFontTexturePath, xglFontState.texture_buffer, readMode, notify);
+    strcpy(fontLoadedPath, x3_xglFontTexturePath);
     /* Every caller waits for the read (CD_NOTIFY_CURRENT): the bytes are there now. */
     x3_xglFontUploadPlane();
     return previousFont;
@@ -2669,6 +2996,7 @@ static unsigned char fontTextureBuffer[(FONT_TEXTURE_BYTES + FONT_TEXTURE_SECTOR
 /* Resets the font state, loads the default font and sets the default layout (X2 xglFontInitial). */
 void x3_xglFontInitial(void) {
     xglFontState.font_selection = FONT_SELECTION_NONE;
+    fontLoadedPath[0] = '\0';
     xglFontState.texture_buffer = fontTextureBuffer;
     x3_xglFontLoad(FONT_DEFAULT_FONT, CD_NOTIFY_CURRENT);
     x3_xglFontBufferReset();

@@ -175,6 +175,90 @@ int main() {
         zrt_clock_set_audio_source(nullptr, nullptr);
     }
 
+    /* In audio mode, a minor late frame keeps frame_start at the original deadline so the next
+     * frame catches right back up to the audio timeline instead of falling permanently behind.
+     * Also verify the extended catch-up window (~1 s = 60 fields <= 120 fields) catches up
+     * cleanly, while a huge stall (> 120 fields) re-anchors to now. */
+    {
+        uint64_t fake_audio_ns = 0;
+        const uint64_t field_ns = zrt_clock_field_period_ns();
+        auto manual_audio = [](void *user) -> uint64_t { return *static_cast<uint64_t *>(user); };
+        zrt_clock_set_audio_source(manual_audio, &fake_audio_ns);
+        zrt_clock_set_mode(ZRT_CLOCK_AUDIO);
+        /* Frame 0 starts the clock at 0. */
+        zrt_clock_wait_frame(2, &late);
+        ZTEST_CHECK_EQ(late, 0);
+        /* Frame 1 arrives 1.5 fields past its 2-field deadline (2 extra fields late). */
+        fake_audio_ns = field_ns * 7 / 2;
+        zrt_clock_wait_frame(2, &late);
+        ZTEST_CHECK_EQ(late, 2);
+        /* Frame 2 arrives right at 4 fields: because next_start stayed at 2*field_ns, its
+         * deadline is 4*field_ns and it completes immediately without falling behind. */
+        fake_audio_ns = field_ns * 4;
+        const uint64_t catchup_start = zp_time_ns();
+        zrt_clock_wait_frame(2, &late);
+        ZTEST_CHECK_EQ(late, 0);
+        ZTEST_CHECK(zp_time_ns() - catchup_start < 50000000ull);
+
+        /* A 60-field (~1 s) focus-loss hitch in whole-frame audio mode preserves catch-up debt. */
+        fake_audio_ns = field_ns * 66; /* 60 fields past deadline (6 * field_ns) */
+        zrt_clock_wait_frame(2, &late);
+        ZTEST_CHECK_EQ(late, 60);
+        /* Next call advances deadline to 8 * field_ns (still behind 66 * field_ns -> late = 58). */
+        zrt_clock_wait_frame(2, &late);
+        ZTEST_CHECK_EQ(late, 58);
+
+        /* Same in span audio mode (zrt_clock_wait_span): a 60-field stall carries debt instead of dropping sync. */
+        fake_audio_ns = field_ns * 66;
+        const uint32_t span_m = zrt_clock_wait_span(2, 1, 2, true, &late);
+        ZTEST_CHECK_EQ(span_m, 1000000u);
+        ZTEST_CHECK(late > 30);
+        /* frame_start moved by 2 fields to 10 * field_ns, so another immediate span still sees debt. */
+        const uint32_t span_m2 = zrt_clock_wait_span(2, 1, 2, false, &late);
+        ZTEST_CHECK_EQ(span_m2, 1000000u);
+        ZTEST_CHECK(late > 30);
+
+        /* A huge stall (> 120 fields) re-anchors to now instead of catching up forever. */
+        fake_audio_ns = field_ns * 300;
+        zrt_clock_wait_frame(2, &late);
+        ZTEST_CHECK(late > 120);
+        /* Next frame at fake_audio_ns + 2 fields completes on time (late == 0). */
+        fake_audio_ns = field_ns * 302;
+        zrt_clock_wait_frame(2, &late);
+        ZTEST_CHECK_EQ(late, 0);
+
+        zrt_clock_set_mode(ZRT_CLOCK_TIMER);
+        zrt_clock_set_audio_source(nullptr, nullptr);
+    }
+
+    /* Audio clock waits sleep in the kernel instead of busy-spinning 100% CPU. */
+    {
+        struct FakeAudio {
+            uint64_t origin_wall_ns;
+        } fake_audio = {zp_time_ns()};
+        auto audio_played = [](void *user) -> uint64_t {
+            const uint64_t now = zp_time_ns();
+            const uint64_t origin = static_cast<FakeAudio *>(user)->origin_wall_ns;
+            return now > origin ? now - origin : 0;
+        };
+        zrt_clock_set_audio_source(audio_played, &fake_audio);
+        zrt_clock_set_mode(ZRT_CLOCK_AUDIO);
+        zrt_clock_wait_frame(2, &late);
+        const uint64_t audio_wall_start = zp_time_ns();
+        const double audio_cpu_start = cpu_seconds();
+        for (int i = 0; i < 15; i++) {
+            zrt_clock_wait_frame(2, &late);
+            ZTEST_CHECK_EQ(late, 0);
+        }
+        const double audio_wall_s = static_cast<double>(zp_time_ns() - audio_wall_start) / 1e9;
+        const double audio_cpu_s = cpu_seconds() - audio_cpu_start;
+        std::printf("audio clock: 15 frames in %.3f s wall, %.3f s processor\n", audio_wall_s, audio_cpu_s);
+        ZTEST_CHECK(audio_wall_s > 0.45 && audio_wall_s < 0.65);
+        ZTEST_CHECK(audio_cpu_s < audio_wall_s * 0.5);
+        zrt_clock_set_mode(ZRT_CLOCK_TIMER);
+        zrt_clock_set_audio_source(nullptr, nullptr);
+    }
+
     zp_shutdown();
     ZTEST_END();
 }

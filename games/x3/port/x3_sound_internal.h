@@ -25,10 +25,21 @@ typedef struct X3SndTone {
     bool used;           /* tone: the in-use byte. Key record: always */
     uint8_t sample;      /* index into the samples of the bank that owns the samples */
     int16_t tune;        /* cents against 48 kHz */
-    uint8_t volume;      /* 0 to 127 */
-    int8_t pan;          /* offset, 0 in the data */
+    int16_t detune;      /* T1 +0x3C / T4 +0x0C: random pitch detune range in cents */
+    uint8_t volume;      /* 0 to 255 (T1 +0x39 / T4 +0x09) */
+    uint8_t pan;         /* 0 to 127 when !pan_from_midi (T1 +0x37 / T4 +0x07) */
+    bool pan_from_midi;  /* bit 7 of T1 +0x37 / T4 +0x07: follow MIDI/channel pan */
+    uint8_t mix;         /* T1 +0x38 / T4 +0x08: bit 7 = follow T0 channel mix, else low nibble */
+    uint8_t vel_curve;   /* T2 velocity curve index (T1 +0x16 / T4 +0x16) */
+    uint8_t bend_up;     /* T1 +0x29: pitch bend up range in semitones */
+    uint8_t bend_down;   /* T1 +0x2A: pitch bend down range in semitones */
+    uint8_t priority_byte; /* T1 +0x46 / T4 +0x16: priority offset (bit 7 = prio 0 + stop-immune) */
     uint16_t envelope1;  /* the envelope words of the voice */
     uint16_t envelope2;
+    bool has_group;      /* T4 voice-limit group active (+0x14 & 0x8F != 0, +0x17 > 0) */
+    uint8_t poly_flags;  /* T4 +0x14 & 0x8F: voice-limit scope and priority mode */
+    uint8_t voice_group; /* T4 +0x15: voice-limit / choke group id */
+    uint8_t max_voices;  /* T4 +0x17: max simultaneous held voices in voice_group */
 } X3SndTone;
 
 typedef struct X3SndBankSlot {
@@ -40,7 +51,15 @@ typedef struct X3SndBankSlot {
     uint32_t link_id;
     uint8_t *table;       /* copy of the bank from its first byte to its table size */
     uint32_t table_size;
+    uint32_t t2;          /* offset of the velocity curve table T2, 0 when the bank has none */
+    uint32_t t2_curves;   /* number of 128-byte curves in T2 */
     uint32_t t3;          /* offset of the cue table, 0 when the bank has none */
+    uint8_t midi_mix[X3_SND_MIDI_CHANNELS];     /* T0 per-MIDI-channel dry/wet mix (0x03 dry, 0x0F dry+wet) */
+    uint8_t midi_program[X3_SND_MIDI_CHANNELS]; /* T0 per-MIDI-channel initial program (+0x03), 0xFF when unset */
+    bool has_reverb;                            /* T6 reverb preset present in this bank */
+    int reverb_mode[ZA_CORES];
+    int reverb_delay[ZA_CORES];
+    int reverb_feedback[ZA_CORES];
     uint32_t address;     /* the slot's range of sound memory */
     uint32_t sample_bytes;
     int sample_count;
@@ -81,6 +100,7 @@ typedef struct X3SndChannel {
     uint8_t running_status;
     uint32_t clock_ms;   /* time since the stream started */
     uint32_t event_ms;   /* time of the next event */
+    bool t0_applied;     /* T0 channel defaults have been applied for this cue */
     X3SndMidiChannel midi[X3_SND_MIDI_CHANNELS];
 } X3SndChannel;
 
@@ -89,18 +109,28 @@ typedef struct X3SndVoice {
     bool used;           /* started and not seen idle since */
     bool held;           /* key on, no note off yet */
     bool frozen;         /* held by the pause command: pitch and volume at 0 */
-    uint8_t channel;     /* game channel */
-    uint8_t midi;        /* channel of the event stream, 0 for a tone cue */
+    bool stop_immune;    /* bit 7 of T1 +0x46 / T4 +0x16: immune to STOP_ALL / STOP_SLOT */
+    uint8_t channel;     /* game channel, 0 when detached */
+    uint8_t midi;        /* channel of the event stream, 15 for a tone cue */
     uint8_t note;
     uint8_t slot;        /* the bank slot of the cue */
     uint8_t sample_slot; /* the bank slot that owns the sample */
     bool sequence;       /* started by an event stream, else by a tone cue layer */
-    uint8_t priority;
+    uint8_t priority;    /* 0 = highest, 255 = lowest (SNDFI.IRX) */
+    uint8_t base_mix;    /* resolved dry/wet mix before x3_snd.enabled[channel] override */
     uint8_t level;       /* velocity, or the layer level of a tone cue */
-    uint8_t tone_volume;
-    int8_t tone_pan;
-    int32_t cents;       /* the tone's tune and the note's distance from the reference */
+    uint8_t tone_volume; /* 0 to 255 (T1 +0x39 / T4 +0x09) */
+    uint8_t tone_pan;    /* 0 to 127 when !tone_pan_from_midi */
+    bool tone_pan_from_midi;
+    uint8_t vel_curve;   /* T2 velocity curve index */
+    uint8_t bend_up;     /* T1 +0x29: bend up range in semitones */
+    uint8_t bend_down;   /* T1 +0x2A: bend down range in semitones */
+    int32_t cents;       /* the tone's tune, random detune, and the note's distance from the reference */
     uint32_t age;
+    bool has_group;      /* belongs to a T4 voice-limit group */
+    uint8_t poly_flags;  /* T4 +0x14 & 0x8F */
+    uint8_t voice_group; /* T4 +0x15 group id */
+    uint16_t key_index;  /* T4 key index for 0x80-only polyphony cap */
 } X3SndVoice;
 
 /* A queued channel call. */
@@ -141,9 +171,17 @@ typedef struct X3SndState {
     X3SndVoice voices[X3_SND_VOICES];
     uint32_t voice_age;
     uint8_t enabled[256];
+    uint8_t seq_priority_base; /* set by 0xA0320000, default 0x7D */
+    uint32_t rng_state;
 
     uint32_t mix_bits[ZA_CORES];
+    uint32_t voice_wet_mask[ZA_CORES];
+    uint32_t voice_dry_mask[ZA_CORES];
     int16_t effect_return[ZA_CORES][2];
+    bool reverb_loaded;
+    int reverb_mode[ZA_CORES];
+    int reverb_delay[ZA_CORES];
+    int reverb_feedback[ZA_CORES];
 
     X3SndQueued queue[X3_SND_QUEUE];
     int queue_head;
@@ -166,17 +204,21 @@ int x3_snd_log_channel(void);
 void x3_snd_queue_flush(void);
 
 /* Starts a voice for a tone or key record of a bank: slot is the cue's bank slot and sample_slot
- * is the slot whose samples (or linked bank's samples) the tone names. The caller holds the lock. */
+ * is the slot whose samples (or linked bank's samples) the tone names. key_index is the T4 key
+ * index for tone cues (0 for sequence notes). The caller holds the lock. */
 void x3_snd_voice_start(int channel, int midi, int note, int level, int slot, int sample_slot, const X3SndTone *tone,
-                        bool sequence);
+                        bool sequence, int key_index);
 /* Releases the held voices of a channel's stream channel that play note. */
 void x3_snd_voice_note_off(int channel, int midi, int note);
 /* Applies a channel's volume and pan (midi -1: every stream channel) or pitch to its voices. */
 void x3_snd_channel_levels(int channel, int midi);
 void x3_snd_channel_pitch(int channel, int midi);
-/* Releases every voice of a channel, or of a bank slot. */
+/* Releases every voice of a channel, all sequence voices of a slot, or silences a bank slot. */
 void x3_snd_channel_release(int channel);
+void x3_snd_slot_seq_key_off(int slot);
 void x3_snd_slot_silence(int slot);
+/* Reapplies the active reverb settings to both cores. The caller holds the lock. */
+void x3_snd_reverb_apply_all(void);
 
 /* ---- x3_sound_bank.c ---- */
 

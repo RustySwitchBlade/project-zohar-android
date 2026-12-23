@@ -492,7 +492,7 @@ static int cmd_twins(const char *main_pack_path, const char *output, bool verbos
     return 0;
 }
 
-static int cmd_convert(const char *path, const char *output, bool skip_checks) {
+static int cmd_convert(const char *path, const char *output, bool skip_checks, int level) {
     /* The output folder is made when it does not exist yet, with its parents. */
     std::error_code made;
     std::filesystem::create_directories(output, made);
@@ -529,6 +529,7 @@ static int cmd_convert(const char *path, const char *output, bool skip_checks) {
     ConvertControl control;
     control.progress = print_progress;
     control.skip_checks = skip_checks;
+    control.compression_level = level;
     ConvertResult result = convert_game_disc(match, games()[static_cast<size_t>(match.game)], output, control);
     switch (result.outcome) {
     case ConvertOutcome::Ready: break;
@@ -1266,7 +1267,7 @@ static int usage() {
                  "  zconv list <disc> [--totals] list the files of the three archive groups\n"
         "  zconv identify <disc>        say which game, release, program and variant a disc is,\n"
         "                               and whether it is complete (status 1 when not, or of no game)\n"
-        "  zconv convert <disc> <folder> [--skip-checks]\n"
+        "  zconv convert <disc> <folder> [--skip-checks] [--level <1-22>]\n"
                  "                               write and verify the packs of the disc, then the render\n"
         "                               pack when the one in the folder is not current;\n"
         "                               --skip-checks converts a disc that is not complete as far\n"
@@ -1317,8 +1318,21 @@ int main(int argc, char **argv) {
         return cmd_list(argv[2], argc >= 4 && !std::strcmp(argv[3], "--totals"));
     if (argc >= 3 && !std::strcmp(argv[1], "identify"))
         return cmd_identify(argv[2]);
-    if (argc >= 4 && !std::strcmp(argv[1], "convert"))
-        return cmd_convert(argv[2], argv[3], argc >= 5 && !std::strcmp(argv[4], "--skip-checks"));
+    if (argc >= 4 && !std::strcmp(argv[1], "convert")) {
+        bool skip = false;
+        int level = 0;
+        for (int i = 4; i < argc; i++) {
+            if (!std::strcmp(argv[i], "--skip-checks"))
+                skip = true;
+            else if (!std::strcmp(argv[i], "--level") && i + 1 < argc)
+                level = std::atoi(argv[++i]);
+        }
+        if (level < 0 || level > 22) {
+            std::fprintf(stderr, "zconv: --level takes 1 to 22\n");
+            return 1;
+        }
+        return cmd_convert(argv[2], argv[3], skip, level);
+    }
     if (argc >= 3 && !std::strcmp(argv[1], "verify"))
         return cmd_verify(argv[2]);
     if (argc >= 4 && !std::strcmp(argv[1], "hash"))

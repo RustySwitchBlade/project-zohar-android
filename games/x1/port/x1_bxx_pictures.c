@@ -1,6 +1,7 @@
 /* The pictures of the picture archives of the shooting game, see x1_bxx_pictures.h. */
 #include "x1_bxx_pictures.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,28 +40,39 @@ typedef struct BxxSet {
     ZrTextureSet *set;
     unsigned int count;
     Window *windows;
+    uint64_t last_used;
     /* For the Xbox buttons (x1_buttons.h): the twin's key, the game path of the pictures (asked
      * once, path_asked) and per window the copy with the buttons painted, or that it has none. */
     unsigned char key[TWIN_KEY_BYTES];
     char path[ZGS_LOADED_PATH_BYTES];
     int path_asked;
+    int buttons_mode;
     ZrImage **buttons;
     unsigned char *buttons_none;
 } BxxSet;
 
-/* The hash of the set that a pointer led to in the frame that was last drawn: the pictures
- * of a frame are many and the hash is as long as the set. */
-typedef struct HashMemo {
+/* Persistent pointer-keyed hash cache (64 slots, 32 buckets x 2 ways) validated by address,
+ * header size, and head/mid/tail content samples so repeated draws across frames avoid
+ * re-hashing megabytes of XTX data while still catching in-place buffer reuse. */
+#define HASH_CACHE_BUCKETS 32
+#define HASH_CACHE_WAYS 2
+
+typedef struct HashCacheEntry {
     const void *xtx;
-    uint32_t frame;
+    unsigned int size;
+    uint64_t head1;
+    uint64_t mid;
+    uint64_t tail;
     uint64_t hash;
-} HashMemo;
+    uint64_t last_used;
+} HashCacheEntry;
 
 static BxxSet sets[SET_SLOTS];
-static HashMemo memo[8];
+static uint64_t set_tick;
+static HashCacheEntry hash_cache[HASH_CACHE_BUCKETS][HASH_CACHE_WAYS];
+static uint64_t hash_cache_tick;
 static uint64_t missing[MISSING_SLOTS];
 static int missing_count;
-static int next_memo;
 
 static int log_channel(void) {
     static int channel = -1;
@@ -100,19 +112,52 @@ uint64_t x1_bxx_set_hash(const void *xtx) {
     return hash;
 }
 
-static uint64_t memo_hash(const void *xtx) {
-    uint32_t frame = x1_frame_flips();
-    int i;
+static uint64_t get64(const unsigned char *p) {
+    return (uint64_t)get32(p) | (uint64_t)get32(p + 4) << 32;
+}
 
-    for (i = 0; i < 8; i++)
-        if (memo[i].xtx == xtx && memo[i].frame == frame)
-            return memo[i].hash;
-    memo[next_memo].xtx = xtx;
-    memo[next_memo].frame = frame;
-    memo[next_memo].hash = x1_bxx_set_hash(xtx);
-    i = next_memo;
-    next_memo = (next_memo + 1) & 7;
-    return memo[i].hash;
+static uint64_t memo_hash(const void *xtx) {
+    const unsigned char *bytes = xtx;
+    unsigned int size;
+    unsigned int bucket;
+    uint64_t head1, mid, tail, hash;
+    int way, victim = 0;
+
+    if (!bytes || bytes[0] != 'X' || bytes[1] != 'T' || bytes[2] != 'X' || bytes[3] != 0)
+        return 0;
+    size = get32(bytes + 4);
+    if (size < SET_HEADER_BYTES || size > SET_SIZE_LIMIT)
+        return 0;
+    head1 = get64(bytes + 8);
+    mid = get64(bytes + ((size / 2u) & ~7u));
+    tail = get64(bytes + (size - 8u));
+    bucket = (unsigned int)((((uintptr_t)xtx >> 4) * (uintptr_t)0x9E3779B97F4A7C15ull) >> 20) &
+             (HASH_CACHE_BUCKETS - 1);
+
+    for (way = 0; way < HASH_CACHE_WAYS; way++) {
+        HashCacheEntry *e = &hash_cache[bucket][way];
+
+        if (e->xtx == xtx && e->size == size && e->head1 == head1 && e->mid == mid && e->tail == tail) {
+            e->last_used = ++hash_cache_tick;
+            return e->hash;
+        }
+    }
+    if (hash_cache[bucket][0].xtx == 0)
+        victim = 0;
+    else if (hash_cache[bucket][1].xtx == 0)
+        victim = 1;
+    else
+        victim = hash_cache[bucket][0].last_used <= hash_cache[bucket][1].last_used ? 0 : 1;
+
+    hash = x1_bxx_set_hash(xtx);
+    hash_cache[bucket][victim].xtx = xtx;
+    hash_cache[bucket][victim].size = size;
+    hash_cache[bucket][victim].head1 = head1;
+    hash_cache[bucket][victim].mid = mid;
+    hash_cache[bucket][victim].tail = tail;
+    hash_cache[bucket][victim].hash = hash;
+    hash_cache[bucket][victim].last_used = ++hash_cache_tick;
+    return hash;
 }
 
 static void set_close(BxxSet *set) {
@@ -208,6 +253,7 @@ static int set_open(BxxSet *set, uint64_t hash, const void *xtx) {
  * the window's index, which a mod replaces apart from the picture. */
 static ZrImage *buttons_image(BxxSet *set, unsigned int i, const void *xtx, ZrImage *drawn) {
     const ZGameRunArgs *session = x1_frame_session();
+    const int mode = x1_buttons_xbox();
     const Window *window = &set->windows[i];
     const void *twin = 0;
     const unsigned char *record;
@@ -215,8 +261,19 @@ static ZrImage *buttons_image(BxxSet *set, unsigned int i, const void *xtx, ZrIm
     size_t twin_size = 0, offset, bytes;
     int painted;
 
-    if (!session || session->render != set->context)
+    if (!session || session->render != set->context || !mode)
         return drawn;
+    if (set->buttons && set->buttons_mode != mode) {
+        unsigned int k;
+        for (k = 0; k < set->count; k++) {
+            if (set->buttons[k]) {
+                zr_image_destroy(set->buttons[k]);
+                set->buttons[k] = 0;
+            }
+            set->buttons_none[k] = 0;
+        }
+        set->buttons_mode = mode;
+    }
     if (!set->buttons) {
         set->buttons = calloc(set->count ? set->count : 1, sizeof(set->buttons[0]));
         set->buttons_none = calloc(set->count ? set->count : 1, 1);
@@ -227,6 +284,7 @@ static ZrImage *buttons_image(BxxSet *set, unsigned int i, const void *xtx, ZrIm
             set->buttons_none = 0;
             return drawn;
         }
+        set->buttons_mode = mode;
     }
     if (set->buttons[i])
         return set->buttons[i];
@@ -261,11 +319,12 @@ static ZrImage *buttons_image(BxxSet *set, unsigned int i, const void *xtx, ZrIm
     if (painted > 0)
         set->buttons[i] = zr_image_create(session->render, (int)window->width, (int)window->height);
     if (set->buttons[i]) {
-        char name[ZGS_LOADED_PATH_BYTES + 8];
+        static const char *const kSuffixes[4] = {"", "#xbox", "#swap", "#xbox-swap"};
+        char name[ZGS_LOADED_PATH_BYTES + 16];
         char description[96];
         ZrTwinImage image;
 
-        snprintf(name, sizeof(name), "%s#xbox", set->path);
+        snprintf(name, sizeof(name), "%s%s", set->path, kSuffixes[mode & 3]);
         snprintf(description, sizeof(description), "width %u format 0x%02X x %u y %u palette 0x%X",
                  window->buffer_width, window->pixel_format, window->x, window->y, window->palette_block);
         image.path = name;
@@ -280,24 +339,31 @@ static ZrImage *buttons_image(BxxSet *set, unsigned int i, const void *xtx, ZrIm
 
 static BxxSet *set_find(uint64_t hash, const void *xtx) {
     const ZGameRunArgs *session = x1_frame_session();
-    int i, free_slot = -1;
+    int i, free_slot = -1, oldest_slot = -1;
 
     for (i = 0; i < SET_SLOTS; i++) {
         if (sets[i].set && sets[i].hash == hash) {
-            if (session && sets[i].context == session->render)
+            if (session && sets[i].context == session->render) {
+                sets[i].last_used = ++set_tick;
                 return &sets[i];
+            }
             set_close(&sets[i]);
         }
-        if (!sets[i].set && free_slot < 0)
-            free_slot = i;
+        if (!sets[i].set) {
+            if (free_slot < 0)
+                free_slot = i;
+        } else if (oldest_slot < 0 || sets[i].last_used < sets[oldest_slot].last_used) {
+            oldest_slot = i;
+        }
     }
     if (free_slot < 0) {
-        /* A full table means a new screen: the oldest goes. */
-        set_close(&sets[0]);
-        free_slot = 0;
+        /* Evict the least recently used set. */
+        set_close(&sets[oldest_slot]);
+        free_slot = oldest_slot;
     }
     if (set_open(&sets[free_slot], hash, xtx) != 0)
         return 0;
+    sets[free_slot].last_used = ++set_tick;
     return &sets[free_slot];
 }
 
@@ -349,7 +415,9 @@ void x1_bxx_pictures_release(void) {
         if (sets[i].set)
             set_close(&sets[i]);
     missing_count = 0;
-    memset(memo, 0, sizeof(memo));
+    set_tick = 0;
+    hash_cache_tick = 0;
+    memset(hash_cache, 0, sizeof(hash_cache));
 }
 
 int x1_bxx_pictures_open_count(void) {

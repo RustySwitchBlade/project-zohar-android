@@ -58,6 +58,10 @@ State *create();
 void destroy(ZrGpuDevice *gpu, State *state);
 /* Frees what the passes keep (their textures) once the option is off. */
 void release(ZrGpuDevice *gpu, State *state);
+/* Precompiles the contact-shadow programs for target_format (ZR_GPU_FORMAT_) and either the packed
+ * R16UI or legacy RG32UI path without allocating render targets. Returns the number of programs
+ * built. */
+int prepare(ZrGpuDevice *gpu, State *state, int target_format, bool packed);
 /* Records the passes into the device's work, outside any pass. False when they could not run (a
  * program the device cannot build, a view without a depth that is known, a frame without receivers). */
 bool run(ZrGpuDevice *gpu, State *state, const Inputs &in);

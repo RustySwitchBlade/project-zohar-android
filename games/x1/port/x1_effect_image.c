@@ -18,16 +18,26 @@
 #define TWIN_HEADER_BYTES 32
 #define TWIN_RECORD_BYTES 48
 
+#define EFFECT_FIND_CACHE_SIZE 32
+#define EFFECT_FIND_CACHE_MASK (EFFECT_FIND_CACHE_SIZE - 1)
+
 typedef struct Picture {
     unsigned int image_block;
     unsigned int palette_block;
     unsigned short width, height;
 } Picture;
 
+typedef struct PictureCacheSlot {
+    unsigned int image_block;
+    unsigned int palette_block;
+    int index; /* -1 = empty */
+} PictureCacheSlot;
+
 struct X1EffectImages {
     ZrContext *context;
     ZrTextureSet *set;
     int count;
+    PictureCacheSlot cache[EFFECT_FIND_CACHE_SIZE];
     Picture pictures[];
 };
 
@@ -75,7 +85,7 @@ uint64_t x1_effect_file_key(const void *file) {
     return hash;
 }
 
-X1EffectImages *x1_effect_images_open(const void *file) {
+X1EffectImages *x1_effect_images_open_keyed(const void *file, uint64_t file_key) {
     const ZGameRunArgs *session = x1_frame_session();
     X1EffectImages *images = 0;
     char name[48];
@@ -87,7 +97,7 @@ X1EffectImages *x1_effect_images_open(const void *file) {
 
     if (!file || !session || !session->render || !session->files)
         return 0;
-    snprintf(name, sizeof(name), "twin:effect:%016llx", (unsigned long long)x1_effect_file_key(file));
+    snprintf(name, sizeof(name), "twin:effect:%016llx", (unsigned long long)file_key);
     entry = zfs_open(session->files, name);
     if (!entry)
         return 0;
@@ -112,6 +122,8 @@ X1EffectImages *x1_effect_images_open(const void *file) {
             unsigned int i;
 
             images->count = (int)count;
+            for (i = 0; i < EFFECT_FIND_CACHE_SIZE; i++)
+                images->cache[i].index = -1;
             for (i = 0; i < count; i++) {
                 const unsigned char *record = bytes + TWIN_HEADER_BYTES + (size_t)i * TWIN_RECORD_BYTES;
 
@@ -145,6 +157,12 @@ X1EffectImages *x1_effect_images_open(const void *file) {
     return images;
 }
 
+X1EffectImages *x1_effect_images_open(const void *file) {
+    if (!file)
+        return 0;
+    return x1_effect_images_open_keyed(file, x1_effect_file_key(file));
+}
+
 void x1_effect_images_close(X1EffectImages *images) {
     const ZGameRunArgs *session = x1_frame_session();
 
@@ -159,14 +177,30 @@ void x1_effect_images_close(X1EffectImages *images) {
 
 ZrImage *x1_effect_images_find(X1EffectImages *images, unsigned int image_block, unsigned int palette_block,
                                int *width, int *height) {
+    unsigned int slot;
     int i;
 
     if (!images)
         return 0;
+    slot = ((image_block * 2654435761u) ^ (palette_block * 40503u)) & EFFECT_FIND_CACHE_MASK;
+    i = images->cache[slot].index;
+    if (i >= 0 && images->cache[slot].image_block == image_block &&
+        images->cache[slot].palette_block == palette_block) {
+        const Picture *picture = &images->pictures[i];
+
+        if (width)
+            *width = picture->width;
+        if (height)
+            *height = picture->height;
+        return zr_texture_set_image(images->set, (uint32_t)i);
+    }
     for (i = 0; i < images->count; i++) {
         const Picture *picture = &images->pictures[i];
 
         if (picture->image_block == image_block && picture->palette_block == palette_block) {
+            images->cache[slot].image_block = image_block;
+            images->cache[slot].palette_block = palette_block;
+            images->cache[slot].index = i;
             if (width)
                 *width = picture->width;
             if (height)

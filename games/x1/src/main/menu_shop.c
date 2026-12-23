@@ -651,14 +651,6 @@ static int MenuShopPopupAnchor(const MenuShopSelectWork *work) {
 /* Prints the text of the description bar. The bar spans the picture and its text is laid out from the
  * bar's left end, so the text keeps that edge: a text that crossed the middle would be torn apart by
  * the span. */
-static void MenuShopInfoText(WindowDX *window, void *argument) {
-    int outer = x1_frame_anchor();
-
-    x1_frame_anchor_set(ZR_ANCHOR_LEFT);
-    x1_MenuInfoWindow(window, argument);
-    x1_frame_anchor_set(outer);
-}
-
 static void MenuShopPas(TskObject *task, void *data);
 static void MenuShopInfo(TskObject *task, void *data);
 static void MenuShopList(TskObject *task, void *data);
@@ -1116,7 +1108,7 @@ static void MenuShopInfo(TskObject *task, void *data) {
         work->window.width = 544;
         work->window.height = SHOP_INFO_HEIGHT;
         work->window.style = work->depth;
-        work->window.close_callback = MenuShopInfoText;
+        work->window.close_callback = x1_MenuInfoWindow;
         work->window.state = WINDOW_STATE_OPEN_REQUEST;
         panel = &work->panel;
         work->window.close_callback_arg = panel;
@@ -2133,7 +2125,10 @@ static void MenuShopEx(TskObject *task, void *data) {
                     x1_eSpriteMain(&work->parties[i].sprites[j]);
                 }
             }
-            work->parties[i].label.x = work->parties[i].sprites[0].x - 8;
+            /* Place the label relative to the ribbon rather than sprites[0].x, which stays 0
+             * when unitCount (or partyCount) is 0 and would float "Target" onto the left side
+             * of a widescreen viewport under ZR_ANCHOR_RIGHT. */
+            work->parties[i].label.x = work->parties[i].ribbon.x + 0x38;
             work->parties[i].label.y = work->parties[i].ribbon.y + i * 28 + 16;
             x1_eTagFontMain(&work->parties[i].label);
         }

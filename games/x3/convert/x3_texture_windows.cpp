@@ -44,6 +44,16 @@ const PaletteSheet kPaletteSheets[] = {
     {"mg1\\**\\picture.xtx", 512, 256,
      {768, 772, 776, 780, 784, 788, 792, 796, 800, 804, 808, 812, 816, 820, 824, 832, 836, 840, 844, 848, 852, 864, 868,
       880}},
+    /* The controller diagram of the controller guide screen (main/controllerScreen.c, x3_controllerScreenDraw). */
+    {"mnu\\ctrl.xtx", 256, 256, {776}},
+    /* The small location thumbnails of the Segment File (main/segmentFile.c, main/njPlane.c,
+     * x3_gNjPlaneSmallRectTable). */
+    {"mnu\\segcap.xtx", 492, 256,
+     {776, 780, 792, 796, 808, 812, 824, 828, 840, 844, 856, 860, 872, 876, 888}},
+    /* The large detail previews of the Segment File (main/segmentFile.c, main/njPlane.c,
+     * x3_gNjPlaneLargeRectTable). */
+    {"mnu\\itemcap.xtx", 640, 512,
+     {1800, 1804, 1816, 1820, 1832, 1836, 1864, 1868, 1880, 1884, 1896, 1900, 1928, 1932, 1944}},
 };
 
 /* True when path is the table's path, whatever its case, with any character at a '*'. */

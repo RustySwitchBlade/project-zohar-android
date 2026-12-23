@@ -71,6 +71,7 @@ void x3_xglMatrixInverse(Matrix4 destination, Matrix4 source);
 #include "zohar/zlog.h"
 #include "zohar/zr_scene.h"
 #include "x3_options.h"
+#include <stdlib.h>
 
 /* The camera's part of a scene view (the camera module, as Episode II's x2_xglCameraViewParams). */
 void x3_xglCameraViewParams(const XglCamera *camera, unsigned int id, ZrViewParams *view);
@@ -109,7 +110,24 @@ static int x3_pxyModeThreeEnabled;
 static int x3_pxyModeFourEnabled;
 static int x3_gPxyLastUploadMode;
 static PxyPacket *x3_pxyUploadedPacket;
-static PxyPacket *x3_pxyBoneCachePacket;
+static struct {
+    PxyPacket *packet;
+    const void *jointMatrices;
+    int matrixIndex;
+    unsigned int serial;
+    const float *bones;
+    int boneCount;
+} x3_pxyBoneCache;
+static struct {
+    unsigned int serial;
+    const PxyPacket *actor_packet;
+    const PxyPacket *actor_root;
+    int is_actor;
+    const PxyPacket *casts_packet;
+    const PxyPacket *casts_root;
+    int casts_mark_count;
+    int casts;
+} packet_prop_cache;
 static TxyBlock *x3_pxyTextureTableCache;
 static int x3_pxyTextureChannelCache = -1;
 
@@ -274,7 +292,9 @@ void x3_nmlPacketClrTextureCache(void) {
 }
 
 void x3_nmlPacketClrMatrixCache(void) {
-    x3_pxyBoneCachePacket = 0;
+    x3_pxyBoneCache.packet = 0;
+    x3_pxyBoneCache.bones = 0;
+    x3_pxyBoneCache.boneCount = 0;
 }
 
 void x3_xglPacketModeReset(void) {
@@ -286,6 +306,8 @@ void x3_xglPacketModeReset(void) {
 
 void x3_nmlPacketClrModelCache(void) {
     x3_pxyUploadedPacket = 0;
+    packet_prop_cache.actor_packet = 0;
+    packet_prop_cache.casts_packet = 0;
 }
 
 void x3_xglPacketInitVuStateArg(int value) {
@@ -823,7 +845,8 @@ void x3_pxyPacketUploadFlagsWithStrength(s32 mode, u8 value) {
 void x3_pxyPacketUploadBoneMatrices(void) {
     PxyPacket *packet = CURRENT_PXY;
     PxyPart *part = CURRENT_PART;
-    int joints, count = 0, i;
+    unsigned int serial;
+    int joints, cacheMatrixIndex, count = 0, i;
     float *list;
 
     draw.bones = 0;
@@ -831,6 +854,17 @@ void x3_pxyPacketUploadBoneMatrices(void) {
     if (packet == 0 || packet->modelHeader->nJointMatrix == 0 || packet->jointMatrices == 0)
         return;
     joints = packet->modelHeader->nJointMatrix;
+    if (joints > 0x40 && (part == 0 || packet->headerTable6C == 0))
+        return;
+    serial = x3_nml_frame_serial();
+    cacheMatrixIndex = joints <= 0x40 ? -1 : part->matrixIndex;
+    if (x3_pxyBoneCache.packet == packet && x3_pxyBoneCache.jointMatrices == packet->jointMatrices &&
+        x3_pxyBoneCache.matrixIndex == cacheMatrixIndex && x3_pxyBoneCache.serial == serial &&
+        x3_pxyBoneCache.bones != 0) {
+        draw.bones = x3_pxyBoneCache.bones;
+        draw.bone_count = x3_pxyBoneCache.boneCount;
+        return;
+    }
     if (joints <= 0x40) {
         list = x3_nml_frame_alloc(((size_t)joints + 1) * sizeof(Matrix4));
         if (list == 0)
@@ -838,11 +872,8 @@ void x3_pxyPacketUploadBoneMatrices(void) {
         memcpy(list + 16, packet->jointMatrices, (size_t)joints * sizeof(Matrix4));
         count = joints;
     } else {
-        const u8 *ids;
+        const u8 *ids = packet->headerTable6C + (size_t)part->matrixIndex * 0x70 + 0x30;
 
-        if (part == 0 || packet->headerTable6C == 0)
-            return;
-        ids = packet->headerTable6C + (size_t)part->matrixIndex * 0x70 + 0x30;
         while (count < 0x40 && ids[count] != 0)
             count++;
         list = x3_nml_frame_alloc(((size_t)count + 1) * sizeof(Matrix4));
@@ -854,7 +885,12 @@ void x3_pxyPacketUploadBoneMatrices(void) {
     x3_xglMatrixUnit((float (*)[4])list);
     draw.bones = list;
     draw.bone_count = count + 1;
-    x3_pxyBoneCachePacket = packet;
+    x3_pxyBoneCache.packet = packet;
+    x3_pxyBoneCache.jointMatrices = packet->jointMatrices;
+    x3_pxyBoneCache.matrixIndex = cacheMatrixIndex;
+    x3_pxyBoneCache.serial = serial;
+    x3_pxyBoneCache.bones = list;
+    x3_pxyBoneCache.boneCount = count + 1;
 }
 
 /* Uploaded the texture set of the part's layer when it was not the one in texture memory, and set
@@ -950,6 +986,9 @@ static struct {
     u8 (*scroll_slot)[4];
     float (*scroll_scale)[4];
     int scrolls; /* a material has a scroll value from the table */
+    int has_unlit_kind;
+    int has_env_program;
+    int has_black_exempt;
     uint32_t count;
 } materials;
 
@@ -1253,6 +1292,9 @@ static int material_tables(ZrModel *model, const ZrModelInfo *info, const PxyPas
     }
     materials.scrolls = 0;
     materials.translucent = 0;
+    materials.has_unlit_kind = 0;
+    materials.has_env_program = 0;
+    materials.has_black_exempt = 0;
     for (i = 0; i < info->material_count; i++) {
         ZrModelMaterialInfo material;
         int k;
@@ -1271,6 +1313,12 @@ static int material_tables(ZrModel *model, const ZrModelInfo *info, const PxyPas
         material_state(&materials.states[i], &material, base);
         material_program(&materials.programs[i], &material, base, vertex_color);
         materials.flags[i] = material.flags;
+        if (material.flags & 1)
+            materials.has_unlit_kind = 1;
+        if (material.flags & 0x400)
+            materials.has_black_exempt = 1;
+        if (materials.programs[i].program == ZR_MATERIAL_PROGRAM_ENVIRONMENT)
+            materials.has_env_program = 1;
         materials.opacity[i] = material.alpha_scale;
         if (material.alpha_scale != 1.0f || material.alpha_scale != materials.file_opacity[i])
             materials.translucent = 1;
@@ -1303,7 +1351,13 @@ static const ZrLightParams **material_lights(int black) {
     ZrLightParams *made_lights[2][2][2] = {{{0}}}; /* by field routine, unlit kind and cleared */
     uint32_t i;
     int k;
+    int any_unlit = materials.has_unlit_kind && x3_xglPacketMode != 1 && x3_xglPacketMode != 2;
+    int any_field = x3_xglPacketMode == 4 && materials.has_env_program;
 
+    if (!black && !any_unlit && !any_field)
+        return 0;
+    if (black && x3_xglPacketMode == 1 && !materials.has_black_exempt)
+        return 0;
     lights = x3_nml_frame_alloc((size_t)materials.count * sizeof(*lights));
     if (lights == 0)
         return 0;
@@ -1776,10 +1830,26 @@ static const void *packet_pack(const PxyPacket *packet) {
 
 static int packet_casts(const PxyPacket *packet) {
     const PxyPacket *root = batch_root_packet(packet);
+    unsigned int serial = x3_nml_frame_serial();
+    int casts;
 
+    if (packet_prop_cache.serial != serial) {
+        packet_prop_cache.serial = serial;
+        packet_prop_cache.actor_packet = 0;
+        packet_prop_cache.casts_packet = 0;
+    } else if (packet_prop_cache.casts_packet == packet && packet_prop_cache.casts_root == root &&
+               packet_prop_cache.casts_mark_count == caster_mark_count) {
+        return packet_prop_cache.casts;
+    }
     if ((packet->modelHeader->flags & 1) || (root->modelHeader->flags & 1))
-        return 0;
-    return packet->shadowMode != 0 || root->shadowMode != 0 || packet_pack(packet) != 0 || packet_pack(root) != 0;
+        casts = 0;
+    else
+        casts = packet->shadowMode != 0 || root->shadowMode != 0 || packet_pack(packet) != 0 || packet_pack(root) != 0;
+    packet_prop_cache.casts_packet = packet;
+    packet_prop_cache.casts_root = root;
+    packet_prop_cache.casts_mark_count = caster_mark_count;
+    packet_prop_cache.casts = casts;
+    return casts;
 }
 
 int x3_pxyPacketIsShadowCaster(const PxyPacket *packet) {
@@ -1795,16 +1865,29 @@ extern int x3_XenoActorPoolCount;
 /* Whether a model is the model of an actor of the pool (a character, an enemy or a mech). */
 static int packet_is_actor(const PxyPacket *packet) {
     const PxyPacket *root = batch_root_packet(packet);
-    int i;
+    unsigned int serial = x3_nml_frame_serial();
+    int i, found = 0;
 
+    if (packet_prop_cache.serial != serial) {
+        packet_prop_cache.serial = serial;
+        packet_prop_cache.actor_packet = 0;
+        packet_prop_cache.casts_packet = 0;
+    } else if (packet_prop_cache.actor_packet == packet && packet_prop_cache.actor_root == root) {
+        return packet_prop_cache.is_actor;
+    }
     for (i = 0; x3_XenoActorActiveTable != 0 && i < x3_XenoActorPoolCount; i++) {
         const XenoActor *actor = x3_XenoActorActiveTable[i];
 
         if (actor != 0 && (actor->rsrc[XAct_Rsrc_MDL] == (const void *)packet->modelHeader ||
-                           actor->rsrc[XAct_Rsrc_MDL] == (const void *)root->modelHeader))
-            return 1;
+                           actor->rsrc[XAct_Rsrc_MDL] == (const void *)root->modelHeader)) {
+            found = 1;
+            break;
+        }
     }
-    return 0;
+    packet_prop_cache.actor_packet = packet;
+    packet_prop_cache.actor_root = root;
+    packet_prop_cache.is_actor = found;
+    return found;
 }
 
 /* The object of a model's parts for the shadows: the batch's root instance packet so distinct
@@ -1887,6 +1970,7 @@ void x3_pxyShadowCastersEnd(void) {
 /* The marks hold for the frame they were made in. */
 void x3_pxyShadowCastersClear(void) {
     caster_mark_count = 0;
+    packet_prop_cache.casts_packet = 0;
 }
 
 /* ---- The break-up program (status bit 0x8000) ---- */
@@ -1900,6 +1984,33 @@ void x3_pxyShadowCastersClear(void) {
 #define BREAK_BATCH_QUADWORDS 1024u
 
 static int break_up_warned;
+
+#define BREAK_UP_CACHE_SLOTS 128
+
+typedef struct BreakUpCacheEntry {
+    const PxyModelHeader *header;
+    int entry_index;
+    uint32_t run_count;
+    int valid;
+    int32_t *counts;
+} BreakUpCacheEntry;
+
+static BreakUpCacheEntry break_up_cache[BREAK_UP_CACHE_SLOTS];
+static int break_up_cache_used;
+static int break_up_cache_next;
+static uint32_t break_up_cache_gen;
+
+static void break_up_cache_clear(void) {
+    int i;
+    for (i = 0; i < break_up_cache_used; i++) {
+        free(break_up_cache[i].counts);
+        break_up_cache[i].counts = 0;
+        break_up_cache[i].header = 0;
+        break_up_cache[i].valid = 0;
+    }
+    break_up_cache_used = 0;
+    break_up_cache_next = 0;
+}
 
 /*
  * The number of the first triangle of each strip of the part's block, in the order of the twin's
@@ -1916,10 +2027,24 @@ static const int32_t *break_up_counts(const PxyPacket *packet, const PxyPart *pa
     const u8 *at, *end;
     int32_t *counts;
     uint32_t runs = 0;
-    int open = 0, over = 0;
+    uint32_t gen;
+    int open = 0, over = 0, i;
 
     if (run_count == 0)
         return 0;
+    gen = x3_models_generation();
+    if (break_up_cache_gen != gen) {
+        break_up_cache_clear();
+        break_up_cache_gen = gen;
+    }
+    for (i = 0; i < break_up_cache_used; i++) {
+        if (break_up_cache[i].header == header && break_up_cache[i].entry_index == part->entryIndex &&
+            break_up_cache[i].run_count == run_count) {
+            if (break_up_cache[i].valid <= 0 || break_up_cache[i].counts == 0)
+                return 0;
+            return x3_nml_frame_copy(break_up_cache[i].counts, (size_t)run_count * sizeof(*counts));
+        }
+    }
     entry = (const PxyTableEntry *)((const u8 *)header + header->offset3C) + part->entryIndex;
     at = (const u8 *)header + entry->offset;
     end = at + (size_t)entry->count * 16;
@@ -1994,15 +2119,41 @@ static const int32_t *break_up_counts(const PxyPacket *packet, const PxyPart *pa
             }
         }
     }
-    if (over || runs != run_count) {
-        if (!break_up_warned) {
-            break_up_warned = 1;
-            zlog_write(zlog_channel("x3.draw"), ZLOG_WARN,
-                       "the break-up of '%s' found %u%s strips in part %d's stream where its twin has %u runs: every "
-                       "strip of it counts its triangles from 0",
-                       header->name, runs, over ? " or more" : "", part->entryIndex, run_count);
+    {
+        int slot;
+        BreakUpCacheEntry *ce;
+
+        if (break_up_cache_used < BREAK_UP_CACHE_SLOTS) {
+            slot = break_up_cache_used++;
+        } else {
+            slot = break_up_cache_next;
+            break_up_cache_next = (break_up_cache_next + 1) % BREAK_UP_CACHE_SLOTS;
+            free(break_up_cache[slot].counts);
+            break_up_cache[slot].counts = 0;
         }
-        return 0;
+        ce = &break_up_cache[slot];
+        ce->header = header;
+        ce->entry_index = part->entryIndex;
+        ce->run_count = run_count;
+        if (over || runs != run_count) {
+            ce->valid = -1;
+            ce->counts = 0;
+            if (!break_up_warned) {
+                break_up_warned = 1;
+                zlog_write(zlog_channel("x3.draw"), ZLOG_WARN,
+                           "the break-up of '%s' found %u%s strips in part %d's stream where its twin has %u runs: "
+                           "every strip of it counts its triangles from 0",
+                           header->name, runs, over ? " or more" : "", part->entryIndex, run_count);
+            }
+            return 0;
+        }
+        ce->counts = malloc((size_t)run_count * sizeof(*counts));
+        if (ce->counts != 0) {
+            memcpy(ce->counts, counts, (size_t)run_count * sizeof(*counts));
+            ce->valid = 1;
+        } else {
+            ce->valid = 0;
+        }
     }
     return counts;
 }

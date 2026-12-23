@@ -61,7 +61,7 @@ static void destroy_images(void) {
 }
 
 void x2_font_twin_drop(void) {
-    x2_symbols_forget();
+    x2_symbols_forget_font();
     if (twin.data)
         zfs_twin_release(twin.files, twin.data);
     twin.data = 0;
@@ -81,6 +81,8 @@ int x2_font_twin_select(const char *game_path) {
     unsigned int sheet_offset, sheet_bytes;
     int result;
 
+    if (twin.data && twin.files == files && game_path && strcmp(twin.path, game_path) == 0)
+        return Z_OK;
     x2_font_twin_drop();
     if (!files)
         return Z_ERROR_NOT_FOUND;

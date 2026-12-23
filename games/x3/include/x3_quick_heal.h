@@ -15,8 +15,10 @@ int x3_quick_heal_priority(void);
  * priority order. Writes the summary to out (when non-null) and returns ZGAME_QUICK_HEAL_*. */
 int x3_quick_heal_run(int priority, ZgsQuickHealResult *out);
 
-/* Runs x3_quick_heal_run, plays the field sound effect for the outcome and reports the result to
- * the session's notice line. */
-void x3_quick_heal_trigger(void);
+/* Runs quick heal (showing the native in-game confirmation dialog when field.quick_heal_confirm
+ * is on), plays the field sound effect for the outcome and reports the result to the session's
+ * notice line. Returns 1 if the confirmation dialog ran (caller should apply post-menu waitFrames
+ * and input cleanup), or 0 if it completed immediately. */
+int x3_quick_heal_trigger(void);
 
 #endif

@@ -27,6 +27,10 @@ function(zohar_test name)
 endfunction()
 
 zohar_test(test_zlog test_zlog.cpp)
+# Persistent DXIL bytecode cache store (Windows DXC proxy DLL backend).
+add_executable(test_zr_dxc_cache test_zr_dxc_cache.cpp)
+target_link_libraries(test_zr_dxc_cache PRIVATE zohar_dxc_cache_store zohar_warnings)
+add_test(NAME test_zr_dxc_cache COMMAND test_zr_dxc_cache ${CMAKE_CURRENT_BINARY_DIR})
 # The frame clock that follows the sound of a movie, across a pause of the program.
 if(TARGET zohar_engine_support)
     zohar_test(test_zgs_sound_clock test_zgs_sound_clock.c)
@@ -67,7 +71,8 @@ add_executable(test_settings test_settings.cpp ${PROJECT_SOURCE_DIR}/app/setting
                ${PROJECT_SOURCE_DIR}/app/mods/mods.cpp ${PROJECT_SOURCE_DIR}/app/debug/debug_wiring.cpp ${PROJECT_SOURCE_DIR}/app/debug/float_trap.cpp
                ${PROJECT_SOURCE_DIR}/app/settings/speed_control.cpp
                ${PROJECT_SOURCE_DIR}/app/debug/perf_stats.cpp ${PROJECT_SOURCE_DIR}/app/debug/problem_report.cpp
-               ${PROJECT_SOURCE_DIR}/app/settings/autosave.cpp ${PROJECT_SOURCE_DIR}/app/settings/field_options.cpp)
+               ${PROJECT_SOURCE_DIR}/app/settings/autosave.cpp ${PROJECT_SOURCE_DIR}/app/settings/field_options.cpp
+               ${PROJECT_SOURCE_DIR}/app/settings/achievement_options.cpp)
 target_link_libraries(test_settings PRIVATE zohar_app_headers zohar_base zohar_lang zohar_imgui zohar_stb zohar_warnings)
 target_include_directories(test_settings PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_settings COMMAND test_settings ${CMAKE_CURRENT_BINARY_DIR} ${PROJECT_SOURCE_DIR})
@@ -79,11 +84,23 @@ add_executable(test_settings_rows test_settings_rows.cpp ${PROJECT_SOURCE_DIR}/a
                ${PROJECT_SOURCE_DIR}/app/mods/mods.cpp ${PROJECT_SOURCE_DIR}/app/debug/debug_wiring.cpp ${PROJECT_SOURCE_DIR}/app/debug/float_trap.cpp
                ${PROJECT_SOURCE_DIR}/app/settings/speed_control.cpp
                ${PROJECT_SOURCE_DIR}/app/debug/perf_stats.cpp ${PROJECT_SOURCE_DIR}/app/debug/problem_report.cpp
-               ${PROJECT_SOURCE_DIR}/app/settings/autosave.cpp ${PROJECT_SOURCE_DIR}/app/settings/field_options.cpp)
-target_link_libraries(test_settings_rows PRIVATE zohar_app_headers zohar_base zohar_lang zohar_imgui zohar_stb zohar_warnings)
+               ${PROJECT_SOURCE_DIR}/app/settings/autosave.cpp ${PROJECT_SOURCE_DIR}/app/settings/data_folder.cpp ${PROJECT_SOURCE_DIR}/app/settings/field_options.cpp
+               ${PROJECT_SOURCE_DIR}/app/achievements/achievement_lists.cpp ${PROJECT_SOURCE_DIR}/app/achievements/achievements_module.cpp
+               ${PROJECT_SOURCE_DIR}/app/settings/achievement_options.cpp)
+target_link_libraries(test_settings_rows PRIVATE zohar_app_headers zohar_app_convert zohar_base zohar_lang zohar_imgui zohar_stb zohar_warnings)
 target_include_directories(test_settings_rows PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(test_settings_rows SYSTEM PRIVATE "${ZOHAR_RCHEEVOS_INCLUDE}")
 target_compile_definitions(test_settings_rows PRIVATE ZOHAR_VERSION="test")
 add_test(NAME test_settings_rows COMMAND test_settings_rows ${CMAKE_CURRENT_BINARY_DIR})
+add_executable(test_achievements_disc test_achievements_disc.cpp ${PROJECT_SOURCE_DIR}/app/achievements/achievements.cpp
+               ${PROJECT_SOURCE_DIR}/app/achievements/achievements_module.cpp
+               ${PROJECT_SOURCE_DIR}/app/settings/achievement_options.cpp
+               ${PROJECT_SOURCE_DIR}/app/settings/ui_strings.cpp)
+target_link_libraries(test_achievements_disc PRIVATE zohar_app_headers zohar_base zohar_lang zohar_warnings SDL3::SDL3)
+target_include_directories(test_achievements_disc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(test_achievements_disc SYSTEM PRIVATE "${ZOHAR_RCHEEVOS_INCLUDE}")
+target_compile_definitions(test_achievements_disc PRIVATE ZOHAR_VERSION="test")
+add_test(NAME test_achievements_disc COMMAND test_achievements_disc ${CMAKE_CURRENT_BINARY_DIR})
 add_executable(test_mods_rows test_mods_rows.cpp ${PROJECT_SOURCE_DIR}/app/mods/mods_rows.cpp
                ${PROJECT_SOURCE_DIR}/app/settings/settings_autosave.cpp ${PROJECT_SOURCE_DIR}/app/settings/texture_dump.cpp
                ${PROJECT_SOURCE_DIR}/app/settings/audio_options.cpp
@@ -101,6 +118,10 @@ add_executable(test_save_files test_save_files.cpp ${PROJECT_SOURCE_DIR}/app/lau
 target_link_libraries(test_save_files PRIVATE zohar_app_headers zohar_base zohar_lang zohar_imgui zohar_warnings)
 target_include_directories(test_save_files PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_save_files COMMAND test_save_files ${CMAKE_CURRENT_BINARY_DIR})
+add_executable(test_update test_update.cpp)
+target_link_libraries(test_update PRIVATE zohar_update_core zohar_warnings)
+target_include_directories(test_update PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_update COMMAND test_update)
 # The mod module: manifests, discovery, the active list, conflicts, mounting and the generated
 # layer with a small game of its own.
 zohar_test(test_zmod test_zmod.cpp)
@@ -152,6 +173,13 @@ zohar_test(test_zv_pss test_zv_pss.cpp)
 set_tests_properties(test_zv_pss PROPERTIES SKIP_RETURN_CODE 77)
 # The reader of the sound of the Sofdec movies, on a stream made in the test.
 zohar_test(test_zv_sfd test_zv_sfd.cpp)
+
+zohar_test(test_zv_filter test_zv_filter.cpp)
+target_include_directories(test_zv_filter PRIVATE ${PROJECT_SOURCE_DIR}/base/services/video)
+if(ZOHAR_HAVE_FFMPEG)
+    target_compile_definitions(test_zv_filter PRIVATE ZOHAR_HAVE_FFMPEG)
+    target_link_libraries(test_zv_filter PRIVATE zohar_ffmpeg)
+endif()
 # Replacement movies with their sound, paced by their time, and the export of a movie's form.
 zohar_test(test_zv_movie_sound test_zv_movie_sound.cpp)
 set_tests_properties(test_zv_movie_sound PROPERTIES SKIP_RETURN_CODE 77)
@@ -171,6 +199,7 @@ if(TARGET zohar AND TARGET zaudcmp)
 endif()
 zohar_test(test_za test_za.cpp)
 zohar_test(test_za_groups test_za_groups.cpp)
+zohar_test(test_za_stretch test_za_stretch.cpp)
 zohar_test(test_za_dev_output test_za_dev_output.cpp)
 set_tests_properties(test_za_dev_output PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy")
 zohar_test(test_za_dev_silent test_za_dev_silent.cpp)
@@ -474,8 +503,8 @@ endif()
 # The player's chosen discs, remembered in discs.txt, and the files of a game's converted data: their
 # size, the room a disc needs, and deleting them without the saves. In folders whose names have letters
 # of several languages.
-zohar_test(test_game_files test_game_files.cpp)
-target_link_libraries(test_game_files PRIVATE zohar_app_convert zohar_utf8)
+zohar_test(test_game_files test_game_files.cpp ${PROJECT_SOURCE_DIR}/app/settings/data_folder.cpp)
+target_link_libraries(test_game_files PRIVATE zohar_app_headers zohar_app_convert zohar_utf8)
 
 # Game code. Each test links the game's unit libraries it needs, with stand-ins for what it does not link.
 if(TARGET zohar_x1_main AND ZOHAR_GAME_LINK_TESTS)
@@ -547,6 +576,11 @@ if(TARGET zohar_x1_main AND ZOHAR_GAME_LINK_TESTS)
     add_test(NAME test_x1_font COMMAND test_x1_font)
     set_tests_properties(test_x1_font PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
+    # HD font shadow ordering under ZR_BLEND_DEST_ALPHA (field dialogue windows) vs ZR_BLEND_NORMAL.
+    zohar_test(test_x1_font_hd_shadow test_x1_font_hd_shadow.c)
+    target_link_libraries(test_x1_font_hd_shadow PRIVATE zohar_x1_main zohar_x1_port zohar_x1_flags zohar_base)
+    target_link_options(test_x1_font_hd_shadow PRIVATE -Wl,--allow-multiple-definition)
+
     # The game-side sound module with the driver, against the user's converted data.
     add_executable(test_x1_sound_game test_x1_sound_game.c)
     target_link_libraries(test_x1_sound_game PRIVATE zohar_x1_main zohar_x1_ssd zohar_x1_port zohar_x1_flags zohar_base)
@@ -579,6 +613,8 @@ if(TARGET zohar_x1_main AND ZOHAR_GAME_LINK_TESTS)
     add_executable(test_x1_script test_x1_script.c)
     target_link_libraries(test_x1_script PRIVATE zohar_x1_main zohar_x1_port zohar_x1_flags zohar_base)
     target_include_directories(test_x1_script PRIVATE ${PROJECT_SOURCE_DIR}/games/x1/src/main)
+    # The test's own stand-ins replace game functions that the linked files now define.
+    target_link_options(test_x1_script PRIVATE -Wl,--allow-multiple-definition)
     add_test(NAME test_x1_script COMMAND test_x1_script)
     set_tests_properties(test_x1_script PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -626,6 +662,12 @@ if(TARGET zohar_x1_main AND ZOHAR_GAME_LINK_TESTS)
     target_include_directories(test_x1_collision PRIVATE ${PROJECT_SOURCE_DIR}/games/x1/src/main)
     add_test(NAME test_x1_collision COMMAND test_x1_collision)
     set_tests_properties(test_x1_collision PROPERTIES SKIP_RETURN_CODE 77)
+
+    # The height range in which a breakable map part can be aimed at, before and after a load.
+    add_executable(test_x1_koware_aim test_x1_koware_aim.c)
+    target_link_libraries(test_x1_koware_aim PRIVATE zohar_x1_main zohar_x1_port zohar_x1_flags zohar_base)
+    target_include_directories(test_x1_koware_aim PRIVATE ${PROJECT_SOURCE_DIR}/games/x1/src/main)
+    add_test(NAME test_x1_koware_aim COMMAND test_x1_koware_aim)
 
     # The script natives of characters, units and cameras through peer handles.
     add_executable(test_x1_natives_actor test_x1_natives_actor.c)
@@ -846,6 +888,13 @@ if(TARGET zohar_x1_main AND ZOHAR_GAME_LINK_TESTS)
     target_include_directories(test_x1_quick_heal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_options(test_x1_quick_heal PRIVATE -Wl,--allow-multiple-definition)
     add_test(NAME test_x1_quick_heal COMMAND test_x1_quick_heal)
+    # Episode I runtime cheats (combat, loot, field stealth, multipliers, values).
+    add_executable(test_x1_cheats test_x1_cheats.c)
+    target_link_libraries(test_x1_cheats PRIVATE zohar_x1_ov01 zohar_x1_main zohar_x1_ov02 zohar_x1_ssd zohar_x1_port
+                          zohar_x1_flags zohar_base)
+    target_include_directories(test_x1_cheats PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_options(test_x1_cheats PRIVATE -Wl,--allow-multiple-definition)
+    add_test(NAME test_x1_cheats COMMAND test_x1_cheats)
     # The think machine on every enemy program of the pack.
     add_executable(test_x1_battle_ai test_x1_battle_ai.c)
     target_link_libraries(test_x1_battle_ai PRIVATE zohar_x1_ov01 zohar_x1_main zohar_x1_ov02 zohar_x1_ssd zohar_x1_port zohar_x1_flags
@@ -1104,6 +1153,11 @@ if(TARGET zohar_x1_main AND ZOHAR_GAME_LINK_TESTS)
     target_link_libraries(test_x1_xgl_menu PRIVATE zohar_x1_main zohar_x1_port zohar_x1_flags zohar_base)
     target_link_options(test_x1_xgl_menu PRIVATE -Wl,--allow-multiple-definition)
     add_test(NAME test_x1_xgl_menu COMMAND test_x1_xgl_menu)
+    # The place lines of the save screen's slots (menu_1.c): a map with a save place row, a map of the
+    # same area without one (a save away from a save point), an area without a row. Needs no game data.
+    add_executable(test_x1_save_places test_x1_save_places.c)
+    target_link_libraries(test_x1_save_places PRIVATE zohar_x1_main zohar_x1_port zohar_x1_flags zohar_base)
+    add_test(NAME test_x1_save_places COMMAND test_x1_save_places)
     # The shooting game's models: every robot, weapon and background model registers its twin
     # when the game's file system reads it, with the counts of the file.
     add_executable(test_x1_shooting_models test_x1_shooting_models.c)
@@ -1282,6 +1336,18 @@ if(TARGET zohar_x1_main AND ZOHAR_GAME_LINK_TESTS)
         set_tests_properties(test_x1_optional_fixes PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
+    # The map number that the achievement set sees over a scene change.
+    if(TARGET zohar_x1_ov01)
+        add_executable(test_x1_achievements test_x1_achievements.c)
+        foreach(_unit port main ssd ov01 ov02 ov10 ov11 ov12)
+            if(TARGET zohar_x1_${_unit})
+                target_link_libraries(test_x1_achievements PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,zohar_x1_${_unit}>")
+            endif()
+        endforeach()
+        target_link_libraries(test_x1_achievements PRIVATE zohar_x1_flags zohar_lang zohar_base zohar_stb)
+        add_test(NAME test_x1_achievements COMMAND test_x1_achievements)
+    endif()
+
     # The file dialogs of the script debug menu (script.c, DB_scriptFileSelect): an empty list
     # and a list of one .rc file, on a test scheduler (no game data needed).
     add_executable(test_x1_script_dialog test_x1_script_dialog.c)
@@ -1410,6 +1476,17 @@ if(TARGET zohar_x1_main AND ZOHAR_GAME_LINK_TESTS)
     add_test(NAME test_x1_detectors COMMAND test_x1_detectors)
 endif()
 
+# The field's movers between two logic frames (main/field_step.c): placements and what a script
+# carries on every logic frame, at several picture rates. The file is compiled into the test, which
+# stands in for the tables it reads, so the test needs neither the other game libraries nor the
+# options of the GNU linkers, and no game data: it is built wherever the game code is.
+if(TARGET zohar_x1_flags)
+    add_executable(test_x1_field_step test_x1_field_step.c ${PROJECT_SOURCE_DIR}/games/x1/src/main/field_step.c)
+    target_link_libraries(test_x1_field_step PRIVATE zohar_x1_flags zohar_base)
+    target_include_directories(test_x1_field_step PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME test_x1_field_step COMMAND test_x1_field_step)
+endif()
+
 # The render services on each graphics path of the machine.
 add_executable(test_zr test_zr.cpp)
 target_link_libraries(test_zr PRIVATE zohar_base zohar_warnings)
@@ -1515,6 +1592,9 @@ add_test(NAME test_zscript_disasm
     COMMAND ${CMAKE_COMMAND} -DZSCRIPT=$<TARGET_FILE:zscript> -DPACK=${ZOHAR_X1_DATA_DIR}/main.zpk
             -DOUT=${CMAKE_CURRENT_BINARY_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/check_zscript_disasm.cmake)
 set_tests_properties(test_zscript_disasm PROPERTIES SKIP_REGULAR_EXPRESSION "skipped")
+add_test(NAME test_zscript_cat
+    COMMAND ${CMAKE_COMMAND} -DZSCRIPT=$<TARGET_FILE:zscript> -DZPACK=$<TARGET_FILE:zpack>
+            -DOUT=${CMAKE_CURRENT_BINARY_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/check_zscript_cat.cmake)
 
 # The first game's saves on memory cards: import, export and the save screen's block check, on synthetic data.
 zohar_test(test_x1_save_card test_x1_save_card.c)
@@ -1533,7 +1613,7 @@ if(TARGET zohar_x2_port)
     # The script debugger and the detectors, on the game's own script machine. The whole game goes in, as it
     # goes into the program.
     if(ZOHAR_GAME_LINK_TESTS)
-        foreach(_test test_x2_script_debug test_x2_detectors test_x2_probes test_x2_step test_x2_debug_actions test_x2_render test_x2_episode1_saves test_x2_quick_heal)
+        foreach(_test test_x2_script_debug test_x2_detectors test_x2_probes test_x2_step test_x2_debug_actions test_x2_render test_x2_episode1_saves test_x2_quick_heal test_x2_cheats test_x2_mef_draw)
             zohar_test(${_test} ${_test}.c)
             foreach(_unit port main ov01 ov02)
                 target_link_libraries(${_test} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,zohar_x2_${_unit}>")
@@ -1592,7 +1672,7 @@ if(TARGET zohar_x3_port)
         add_test(NAME test_x3_symbols COMMAND test_x3_symbols ${_zohar_folder}/x3.project.zpk)
         # The script debugger, detectors, debug actions, probes, step, render, and Episode II clear-data check
         # on the game's own code.
-        foreach(_test test_x3_script_debug test_x3_detectors test_x3_debug_actions test_x3_probes test_x3_step test_x3_render test_x3_episode2_saves test_x3_quick_heal)
+        foreach(_test test_x3_script_debug test_x3_detectors test_x3_debug_actions test_x3_probes test_x3_step test_x3_render test_x3_episode2_saves test_x3_quick_heal test_x3_cheats test_x3_puzzle_text test_x3_focus_target test_x3_sef_frame_line)
             zohar_test(${_test} ${_test}.c)
             foreach(_unit port main ov01 ov02 ov04)
                 target_link_libraries(${_test} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,zohar_x3_${_unit}>")

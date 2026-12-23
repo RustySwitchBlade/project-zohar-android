@@ -1316,8 +1316,23 @@ void x1_GameCamera(void) {
     }
     pre_mode = x1_GameLoopState.camera_mode;
     if (work->definition->pedestal_mode == 0) {
+        int facing_changed;
+
         distance = work->target->rotation.w != 0.0f ? work->target->target_angle : CAMERA_NO_FACING;
-        if (pa_0 != distance) {
+        if (distance == CAMERA_NO_FACING || pa_0 == CAMERA_NO_FACING) {
+            facing_changed = (pa_0 != distance);
+        } else {
+            float delta = distance - pa_0;
+
+            while (delta > 3.1415927f) {
+                delta -= 6.2831855f;
+            }
+            while (delta < -3.1415927f) {
+                delta += 6.2831855f;
+            }
+            facing_changed = (__builtin_fabsf(delta) > 0.19634955f);
+        }
+        if (facing_changed) {
             pa_0 = distance;
             t_1 = 0;
             count = 0;

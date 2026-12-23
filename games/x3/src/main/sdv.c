@@ -1673,6 +1673,7 @@ SdvAlter x3_gSdvAlters[SDV_ALTER_COUNT];
  * after the draw.
  */
 #define SDV_ALTER_POINT_COUNT 64
+#define SDV_ALTER_STEP_CUT 24.0f
 
 typedef struct SdvAlterShow {
     unsigned long long logic; /* the logic frame kept last, SEF_SHOW_NONE for none */
@@ -1681,7 +1682,13 @@ typedef struct SdvAlterShow {
     unsigned char head; /* the picture may move the newest sample */
     unsigned char tail; /* and the oldest drawn one */
     unsigned char put;  /* 1: the head is the picture's now, 2: the tail */
-    SefShowKept place;  /* a trail that follows a part: the place of its matrix */
+    unsigned char matrixValid;
+    unsigned char matrixPaired;
+    unsigned char matrixPut;
+    float matrixMove;
+    Matrix4 matrixStart; /* a trail that follows a part: its full placement matrix */
+    Matrix4 matrixEnd;
+    Matrix4 matrixShown;
     Vector4 headSaved[2];
     Vector4 headShown[2];
     Vector4 tailSaved[2];
@@ -1690,35 +1697,60 @@ typedef struct SdvAlterShow {
 
 static SdvAlterShow sdvAlterShow[SDV_ALTER_COUNT];
 
-static void sdvAlterShowPlaceValues(SdvAlter *alter, float *values[SEF_SHOW_VALUES_MAX]) {
-    int component;
+static float sdvAlterMatrixDistance(const float a[4], const float b[4]) {
+    float dx = a[0] - b[0];
+    float dy = a[1] - b[1];
+    float dz = a[2] - b[2];
 
-    for (component = 0; component < 3; component++) {
-        values[component] = &alter->matrix[3][component];
-    }
+    return zgs_console_sqrt(dx * dx + dy * dy + dz * dz);
 }
 
 static void sdvAlterShowKeep(int i, unsigned long long logic) {
     SdvAlter *alter = &x3_gSdvAlters[i];
     SdvAlterShow *show = &sdvAlterShow[i];
-    float *values[SEF_SHOW_VALUES_MAX];
     int paired;
 
     if (alter->active == 0) {
         show->logic = SEF_SHOW_NONE;
-        x3_sefShowForget(&show->place);
+        show->matrixValid = 0;
+        show->matrixPaired = 0;
+        show->matrixPut = 0;
+        show->matrixMove = 0.0f;
         return;
     }
     paired = show->logic != SEF_SHOW_NONE && show->logic + 1 == logic;
     show->head = 0;
     show->tail = 0;
     if (alter->request.follow != 0) {
-        sdvAlterShowPlaceValues(alter, values);
-        x3_sefShowKeep(&show->place, values, 3, logic);
-    } else if (paired && alter->index == ((show->index + 1) & (SDV_ALTER_POINT_COUNT - 1)) && alter->frame >= 2) {
-        show->head = 1;
-        show->tail = alter->frame == show->frame && alter->frame < SDV_ALTER_POINT_COUNT &&
-                     (alter->wrapped != 0 || alter->index > alter->frame);
+        if (paired && show->matrixValid) {
+            const float move = sdvAlterMatrixDistance(show->matrixEnd[3], alter->matrix[3]);
+            const float last = show->matrixPaired ? show->matrixMove : 0.0f;
+
+            memcpy(show->matrixStart, show->matrixEnd, sizeof(Matrix4));
+            if (move <= 2.0f * last + SDV_ALTER_STEP_CUT) {
+                show->matrixPaired = 1;
+                show->matrixMove = move;
+            } else {
+                show->matrixPaired = 0;
+                show->matrixMove = 0.0f;
+            }
+        } else {
+            show->matrixPaired = 0;
+            show->matrixMove = 0.0f;
+        }
+        memcpy(show->matrixEnd, alter->matrix, sizeof(Matrix4));
+        show->matrixValid = 1;
+        show->matrixPut = 0;
+    } else {
+        show->matrixValid = 0;
+        show->matrixPaired = 0;
+        show->matrixPut = 0;
+        show->matrixMove = 0.0f;
+        if (paired && alter->index == ((show->index + 1) & (SDV_ALTER_POINT_COUNT - 1)) && alter->frame >= 2) {
+            show->head = 1;
+            show->tail = alter->frame == show->frame && alter->frame < SDV_ALTER_POINT_COUNT &&
+                         (alter->wrapped != 0 || alter->index > alter->frame);
+        }
     }
     show->logic = logic;
     show->index = alter->index;
@@ -1738,17 +1770,21 @@ static int sdvAlterShowSame(const Vector4 *a, const Vector4 *b) {
 static void sdvAlterShowPut(int i, unsigned long long logic, float r) {
     SdvAlter *alter = &x3_gSdvAlters[i];
     SdvAlterShow *show = &sdvAlterShow[i];
-    float *values[SEF_SHOW_VALUES_MAX];
     int newest = (alter->index - 1) & (SDV_ALTER_POINT_COUNT - 1);
     int j;
 
     show->put = 0;
+    show->matrixPut = 0;
     if (alter->active == 0 || show->logic != logic) {
         return;
     }
     if (alter->request.follow != 0) {
-        sdvAlterShowPlaceValues(alter, values);
-        x3_sefShowPut(&show->place, values, 3, r);
+        if (show->matrixPaired && r < 1.0f && memcmp(alter->matrix, show->matrixEnd, sizeof(Matrix4)) == 0 &&
+            memcmp(show->matrixStart, show->matrixEnd, sizeof(Matrix4)) != 0) {
+            x3_XenoActorStepMatrixAt(alter->matrix, show->matrixStart, show->matrixEnd, r);
+            memcpy(show->matrixShown, alter->matrix, sizeof(Matrix4));
+            show->matrixPut = 1;
+        }
         return;
     }
     if (show->head && alter->index == show->index && alter->frame == show->frame) {
@@ -1779,13 +1815,14 @@ static void sdvAlterShowPut(int i, unsigned long long logic, float r) {
 static void sdvAlterShowTake(int i) {
     SdvAlter *alter = &x3_gSdvAlters[i];
     SdvAlterShow *show = &sdvAlterShow[i];
-    float *values[SEF_SHOW_VALUES_MAX];
     int newest = (alter->index - 1) & (SDV_ALTER_POINT_COUNT - 1);
     int j;
 
-    if (show->place.put != 0) {
-        sdvAlterShowPlaceValues(alter, values);
-        x3_sefShowTake(&show->place, values, 3);
+    if (show->matrixPut != 0) {
+        if (memcmp(alter->matrix, show->matrixShown, sizeof(Matrix4)) == 0) {
+            memcpy(alter->matrix, show->matrixEnd, sizeof(Matrix4));
+        }
+        show->matrixPut = 0;
     }
     /* The tail first: with two samples drawn the oldest one is the sample before the newest. */
     if (show->put & 2) {
@@ -1810,7 +1847,10 @@ static void sdvAlterShowTake(int i) {
 static void sdvAlterShowForget(int i) {
     sdvAlterShow[i].logic = SEF_SHOW_NONE;
     sdvAlterShow[i].put = 0;
-    x3_sefShowForget(&sdvAlterShow[i].place);
+    sdvAlterShow[i].matrixValid = 0;
+    sdvAlterShow[i].matrixPaired = 0;
+    sdvAlterShow[i].matrixPut = 0;
+    sdvAlterShow[i].matrixMove = 0.0f;
 }
 
 void x3_sdvShowKeep(unsigned long long logic) {
@@ -1819,6 +1859,7 @@ void x3_sdvShowKeep(unsigned long long logic) {
     for (i = 0; i < SDV_ALTER_COUNT; i++) {
         sdvAlterShowKeep(i, logic);
     }
+    x3_sdvFlareShowKeep(logic);
 }
 
 void x3_sdvShowPut(float r) {
@@ -1829,6 +1870,7 @@ void x3_sdvShowPut(float r) {
             sdvAlterShowPut(i, sdvAlterShow[i].logic, r);
         }
     }
+    x3_sdvFlareShowPut(r);
 }
 
 void x3_sdvShowTake(void) {
@@ -1837,22 +1879,42 @@ void x3_sdvShowTake(void) {
     for (i = 0; i < SDV_ALTER_COUNT; i++) {
         sdvAlterShowTake(i);
     }
+    x3_sdvFlareShowTake();
 }
 
 static unsigned int sdvShowChecks;
 
 void x3_sdvShowAudit(unsigned long long logic, float reached) {
-    float place;
     int i;
 
     for (i = 0; i < SDV_ALTER_COUNT; i++) {
-        if (sdvAlterShow[i].place.paired && sdvAlterShow[i].place.logic + 1 == logic) {
-            if (x3_sefShowDiffers(&sdvAlterShow[i].place, 3, reached, &place)) {
-                x3_step_pose_mismatch(X3_STEP_POSE_EFFECT, 0x30000 + i, logic, reached, place, 0.0f);
+        const SdvAlterShow *show = &sdvAlterShow[i];
+
+        if (show->matrixPaired && show->logic != SEF_SHOW_NONE && show->logic + 1 == logic) {
+            Matrix4 shown;
+            float place;
+            float turn = 0.0f;
+            int row;
+            int col;
+
+            x3_XenoActorStepMatrixAt(shown, show->matrixStart, show->matrixEnd, reached >= 1.0f ? 1.0f : reached);
+            for (row = 0; row < 3; row++) {
+                for (col = 0; col < 3; col++) {
+                    const float d = fabsf(shown[row][col] - show->matrixEnd[row][col]);
+
+                    if (d > turn) {
+                        turn = d;
+                    }
+                }
+            }
+            place = sdvAlterMatrixDistance(shown[3], show->matrixEnd[3]);
+            if (fabsf(reached - 1.0f) > 1.0e-4f || place > 1.0e-3f || turn > 1.0e-4f) {
+                x3_step_pose_mismatch(X3_STEP_POSE_EFFECT, 0x30000 + i, logic, reached, place, turn);
             }
             x3_step_pose_count(X3_STEP_POSE_EFFECT, ++sdvShowChecks);
         }
     }
+    x3_sdvFlareShowAudit(logic, reached);
 }
 
 int x3_sdvAllocAlter(const SdvAlterRequest *alterRequest, const void *specialTag, int partArg);

@@ -1165,6 +1165,55 @@ bool puzzle_row(const std::vector<std::string> &texts, size_t n) {
     return n < texts.size() && shows_something(texts[n]);
 }
 
+/* The texts the puzzle game draws with its own sprites instead of the font (x3_recordTextShow of
+ * hud.c): the messages 0x37A to 0x3A4 of the US file, and every entry of the program's table for the
+ * puzzle game but the ones its windows show. (The Japanese release has those messages in the program.) */
+const size_t kSpriteFirst = 0x37A, kSpriteLast = 0x3A4;
+const char *const kWindowEntries[] = {
+    "board_play_this_stage_s_gimmickspeed_is",
+    "board_play_the_japanese_edition_with_a",
+    "g_stage_file_error_text",
+    "g_result_times_text",
+    "g_result_scores_text",
+    "options_empty",
+    "options_nohint",
+    "minigame_main_start",
+    "minigame_main_t863d082f",
+    "minigame_main_time_rank_n1st_h1_m1",
+    "minigame_main_nums_rank_n1st_num1_pts",
+    "minigame_main_lf_l_nr_n_bls",
+    "minigame_main_xx_yy_zz",
+};
+
+bool sprite_message(size_t n) {
+    return current_language != "jp" && n >= kSpriteFirst && n <= kSpriteLast;
+}
+
+bool sprite_entry(const std::string &unit, const std::string &key) {
+    if (unit != "ov04")
+        return false;
+    for (const char *entry : kWindowEntries)
+        if (key == entry)
+            return false;
+    return true;
+}
+
+/* Why the sprites cannot show a text, empty when they can. A small ASCII letter takes its capital. */
+std::string sprite_refusal(const std::string &bytes) {
+    for (size_t i = 0; i < bytes.size(); i++) {
+        const char c = bytes[i];
+        const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        if (letter || (c >= '0' && c <= '9') || (c && std::strchr(" /:.!?()>-+*", c)))
+            continue;
+        const bool pair =
+            i + 1 < bytes.size() && font_pair(static_cast<uint8_t>(c), static_cast<uint8_t>(bytes[i + 1]));
+        return "the puzzle game draws this text with its own sprites, not with the font, and has none for \"" +
+               decode_text(bytes.substr(i, pair ? 2 : 1), false) +
+               "\" (it has A to Z, 0 to 9, the space and / : . ! ? ( ) > - + *)";
+    }
+    return std::string();
+}
+
 /* ---- The program's text tables ---- */
 
 struct Unit {
@@ -1700,6 +1749,8 @@ int text_import(ZfsSystem *files, const ZGameTextRow *rows, int count,
                 if (bytes == at->second.bytes)
                     continue;
                 why = conversions_refusal(bytes, at->second.bytes);
+                if (why.empty() && sprite_entry(unit->unit, rows[i].id))
+                    why = sprite_refusal(bytes);
                 const int size = cell_size(unit->unit, rows[i].id);
                 if (why.empty() && size > 0 && bytes.size() > static_cast<size_t>(size))
                     why = "the text has " + std::to_string(bytes.size()) + " bytes and the game keeps it in " +
@@ -1962,6 +2013,9 @@ int text_import(ZfsSystem *files, const ZGameTextRow *rows, int count,
                 if (n < 0 || !puzzle_row(texts, static_cast<size_t>(n)))
                     refuse(i, "the puzzle messages " + path + " have no text " + rows[i].id);
                 else if (!row_bytes(rows[i], false, bytes, why))
+                    refuse(i, why);
+                else if (bytes != texts[static_cast<size_t>(n)] && sprite_message(static_cast<size_t>(n)) &&
+                         !(why = sprite_refusal(bytes)).empty())
                     refuse(i, why);
                 else
                     edited[static_cast<size_t>(n)] = bytes;

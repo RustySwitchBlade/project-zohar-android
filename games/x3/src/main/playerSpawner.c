@@ -19,6 +19,7 @@
 #include "main/characterResourceTable.h"
 #include "main/sefEffectRuntime.h"
 #include "x3_original_defect.h"
+#include "x3_cheats.h"
 
 /* The player (kind 1), a person (kind 2) and a breakable object (kind 0x40) are map units of the table
  * (rg_dispmodel.h). Their blocks are members of RgDispModel.block (mapUnitKinds.h) and the unit's actor is
@@ -581,8 +582,9 @@ XenoActor *x3_heldModelAttach(XenoActor *parentModel, s32 resourceKey, s32 joint
 
 _Alignas(16) unsigned char x3_gCharacterFaceTable[32768] = {0};
 _Alignas(16) unsigned char x3_gMenuAtlasBuffer[266240] = {0};
-_Alignas(16) char x3_gFieldEffectPackage[196608] = {0};
-_Alignas(16) char x3_gSceneMode0File[196608] = {0};
+/* PORT: 256 KiB gives headroom above the console's 192 KiB (0x30000) for other releases' effect packages. */
+_Alignas(16) char x3_gFieldEffectPackage[262144] = {0};
+_Alignas(16) char x3_gSceneMode0File[262144] = {0};
 unsigned char x3_gSystemMessageTable[16384] = {0};
 
 s32 x3_trapCreate(TrapRequest *request);
@@ -613,7 +615,9 @@ s32 x3_trapSetStart(float x, float y, float z) {
     spawnRequest.groundId = ownerModel->id;
     x3_trapCreate(&spawnRequest);
     itemCount = x3_itemCountGet(0, 0x38);
-    x3_itemCountSet(0, 0x38, itemCount - 1);
+    if (!x3_cheat_no_item_consume()) {
+        x3_itemCountSet(0, 0x38, itemCount - 1);
+    }
     return 1;
 }
 

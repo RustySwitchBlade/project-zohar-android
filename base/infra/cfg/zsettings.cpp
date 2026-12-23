@@ -33,29 +33,32 @@ const Place kPlaces[] = {
     {"video.antialiasing_level", "graphics", "quality"},
     {"video.mipmaps", "graphics", "quality"},
     {"video.anisotropy", "graphics", "quality"},
-    {"video.dither", "graphics", "quality"},
-    {"video.lighting", "graphics", "effects"},
-    {"video.materials", "graphics", "effects"},
-    {"video.shadows", "graphics", "effects"},
-    {"video.shadow_quality", "graphics", "effects"},
-    {"video.shadow_strength", "graphics", "effects"},
-    {"video.shadow_softness", "graphics", "effects"},
-    {"video.occlusion", "graphics", "effects"},
-    {"video.occlusion_places", "graphics", "effects"},
-    {"video.occlusion_characters", "graphics", "effects"},
-    {"video.occlusion_radius", "graphics", "effects"},
+    {"video.lighting", "graphics", "lighting"},
+    {"video.materials", "graphics", "lighting"},
+    {"video.shadows", "graphics", "lighting"},
+    {"video.shadow_quality", "graphics", "lighting"},
+    {"video.shadow_strength", "graphics", "lighting"},
+    {"video.shadow_softness", "graphics", "lighting"},
+    {"video.occlusion", "graphics", "lighting"},
+    {"video.occlusion_places", "graphics", "lighting"},
+    {"video.occlusion_characters", "graphics", "lighting"},
+    {"video.occlusion_radius", "graphics", "lighting"},
+    {"video.bounce_light", "graphics", "lighting"},
+    {"video.bounce_light_strength", "graphics", "lighting"},
+    {"video.bounce_light_radius", "graphics", "lighting"},
+    {"video.bounce_light_scenery", "graphics", "lighting"},
+    {"video.reflections", "graphics", "effects"},
+    {"video.reflection_strength", "graphics", "effects"},
     {"video.glow", "graphics", "effects"},
     {"video.glow_light", "graphics", "effects"},
     {"video.glow_bloom", "graphics", "effects"},
-    {"video.reflections", "graphics", "effects"},
-    {"video.reflection_strength", "graphics", "effects"},
-    {"video.bounce_light", "graphics", "effects"},
-    {"video.bounce_light_strength", "graphics", "effects"},
-    {"video.bounce_light_radius", "graphics", "effects"},
-    {"video.bounce_light_scenery", "graphics", "effects"},
     {"video.tone_mapping", "graphics", "effects"},
     {"video.dof", "graphics", "effects"},
     {"video.lens_flare", "graphics", "effects"},
+    {"video.dither", "graphics", "effects"},
+    {"video.fmv_chroma_smoothing", "graphics", "movies"},
+    {"video.fmv_deblocking", "graphics", "movies"},
+    {"video.fmv_filter", "graphics", "movies"},
     {"video.filter", "graphics", "advanced"},
     {"video.line_blend", "graphics", "advanced"},
     {"video.field_rate", "graphics", "advanced"},
@@ -79,11 +82,22 @@ const Place kPlaces[] = {
     {"saves.save_anywhere", "game", "saves"},
     {"field.quick_heal", "game", "field"},
     {"field.quick_heal_priority", "game", "field"},
+    {"field.quick_heal_confirm", "game", "field"},
     {"field.quick_heal_notice", "game", "field"},
+    {"field.fast_text", "game", "field"},
     {"ui.language", "ui", ""},
     {"ui.font_size", "ui", ""},
     {"files.dump_textures", "mods", "tools"},
     {"debug.tester_tools", "advanced", "tools"},
+    {"launcher.check_updates", "advanced", "updates"},
+    {"achievements.enabled", "achievements", ""},
+    {"achievements.popups", "achievements", "show"},
+    {"achievements.popup_position", "achievements", "show"},
+    {"achievements.indicators", "achievements", "show"},
+    {"achievements.indicator_position", "achievements", "show"},
+    {"achievements.progress", "achievements", "show"},
+    {"achievements.progress_position", "achievements", "show"},
+    {"achievements.sound", "achievements", "show"},
 };
 
 /* The categories in the order shown, and the sections of each in their order. A section whose id is
@@ -91,17 +105,18 @@ const Place kPlaces[] = {
  * come after the listed ones. */
 struct GroupOrder {
     const char *id;
-    const char *sections[4];
+    const char *sections[5];
 };
 const GroupOrder kGroups[] = {
     {"display", {"window", "picture", "frames"}},
-    {"graphics", {"quality", "effects", "advanced"}},
+    {"graphics", {"quality", "lighting", "effects", "movies", "advanced"}},
     {"audio", {"volume", "output"}},
     {"input", {}},
     {"game", {"speed", "saves", "field"}},
     {"ui", {""}},
     {"mods", {"mod_lists", "tools"}},
-    {"advanced", {"tools"}},
+    {"advanced", {"tools", "updates"}},
+    {"achievements", {"", "show"}},
 };
 
 /* An option that only acts under one choice of another option, or under any choice but one when the
@@ -114,6 +129,7 @@ const EnableRule kEnableRules[] = {
     {"saves.autosave_minutes", "saves.autosave", "true"},
     {"saves.autosave_notice", "saves.autosave", "true"},
     {"field.quick_heal_priority", "field.quick_heal", "true"},
+    {"field.quick_heal_confirm", "field.quick_heal", "true"},
     {"field.quick_heal_notice", "field.quick_heal", "true"},
     {"video.shadow_quality", "video.shadows", "dynamic"},
     {"video.shadow_strength", "video.shadows", "dynamic"},
@@ -130,6 +146,13 @@ const EnableRule kEnableRules[] = {
     {"video.antialiasing_level", "video.antialiasing", "!off"},
     {"video.hdr_paper_white", "video.hdr", "!off"},
     {"video.materials", "video.lighting", "pixel"},
+    {"achievements.popups", "achievements.enabled", "true"},
+    {"achievements.popup_position", "achievements.popups", "true"},
+    {"achievements.indicators", "achievements.enabled", "true"},
+    {"achievements.indicator_position", "achievements.indicators", "true"},
+    {"achievements.progress", "achievements.enabled", "true"},
+    {"achievements.progress_position", "achievements.progress", "true"},
+    {"achievements.sound", "achievements.popups", "true"},
 };
 
 /* Settings the lists leave out: the window's place and size and the display it was on, which the
@@ -139,7 +162,11 @@ const char *const kUnlisted[] = {
     "video.window_width", "video.window_height", "video.window_x", "video.window_y", "video.display",
     "video.display_name", "video.scale", "video.integer_aspect", "ui.font", "saves.autosave_test_seconds",
     /* the fast forward's older key and button, moved into the program control input.program.fast_forward */
-    "input.fast_forward.key", "input.fast_forward.pad"};
+    /* who is signed in to RetroAchievements: the Achievements category shows it in a row of its own */
+    "achievements.user",
+    "input.fast_forward.key", "input.fast_forward.pad",
+    /* the release the user chose to skip in the launcher's update check: set by its dialog */
+    "launcher.update_skipped"};
 
 /* The options of a picture addition that needs calls of the game's own (ZGameModule.picture_additions). */
 struct AdditionOption {
@@ -173,7 +200,7 @@ const char *zsettings_group_id(int index) {
 }
 
 const char *zsettings_group_section(int group, int index) {
-    if (!zsettings_group_id(group) || index < 0 || index >= 4)
+    if (!zsettings_group_id(group) || index < 0 || index >= 5)
         return nullptr;
     return kGroups[group].sections[index];
 }
@@ -268,6 +295,9 @@ bool zsettings_enabled(ZcfgRegistry *r, const ZcfgOption *o) {
     if (!rule)
         return true;
     const ZcfgOption *controller = zcfg_find(r, rule->controller);
+    /* A setting whose controller is off itself is off too. */
+    if (controller && !zsettings_enabled(r, controller))
+        return false;
     /* The choice of an enumeration by its name, of a switch as true or false. */
     const char *choice = !controller                          ? nullptr
                          : zcfg_type(controller) == ZCFG_BOOL ? (zcfg_get_bool(controller) ? "true" : "false")

@@ -17,6 +17,7 @@
 #include "main/nml_model_set.h"
 #include "main/partyRoster.h"
 #include "main/rg_dispmodel.h"
+#include "main/sound_driver.h"
 #include "main/xenoActor.h"
 #include "main/xgl_2.h"
 #include "main/xgl_cd.h"
@@ -73,9 +74,24 @@ bool x3_debug_in_battle(void) {
 }
 
 int x3_eventViewerIsRunning(void);
+int x3_narrEvIsRunning(void);
+int x3_gameMovieScreenIsRunning(void);
+int x3_soundSlotStatus(int soundSlotNumber);
 
 bool x3_debug_in_cutscene(void) {
-    return x3_eventViewerIsRunning() != 0;
+    if (x3_eventViewerIsRunning() != 0 || x3_narrEvIsRunning() != 0 || x3_gameMovieScreenIsRunning() != 0)
+        return true;
+    if (x3_debug_in_battle())
+        return false;
+    {
+        const SoundSlot *slot = x3_soundSlotGet(1);
+        if (slot != 0 && slot->ramp.set_level == 0) {
+            const int status = x3_soundSlotStatus(1);
+            if (status == X3_SND_STREAM_PLAYING || status == X3_SND_STREAM_DECEND)
+                return true;
+        }
+    }
+    return false;
 }
 
 static bool in_minigame(void) {

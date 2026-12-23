@@ -6,6 +6,7 @@
 #include "x3_symbols.h"
 #include "x3_text.h"
 #include "zohar/zfs.h"
+#include "zohar/zi.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -395,6 +396,222 @@ static void test_block_paint(void) {
           "a uniform block tile with no brighter foreground is not painted");
 }
 
+static void test_swap_confirm(void) {
+    char out[256];
+
+    /* All 4 combinations of button_symbols x swap_confirm. */
+    zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+    zi_set_swap_confirm(false);
+    check(x3_symbols_xbox() == 0, "original + normal is 0");
+    zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+    check(x3_symbols_xbox() == 1, "xbox + normal is 1");
+    zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+    zi_set_swap_confirm(true);
+    check(x3_symbols_xbox() == 2, "original + swap is 2");
+    zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+    check(x3_symbols_xbox() == 3, "xbox + swap is 3");
+
+    /* Original + swap leaves text button words untouched. */
+    zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+    zi_set_swap_confirm(true);
+    x3_symbols_words("L1 button and SELECT menu", strlen("L1 button and SELECT menu"), out, sizeof(out));
+    check(strcmp(out, "L1 button and SELECT menu") == 0, "original + swap keeps L1 and SELECT words unchanged");
+
+    /* Xbox + swap still rewrites text button words. */
+    zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+    zi_set_swap_confirm(true);
+    x3_symbols_words("L1 button and SELECT menu", strlen("L1 button and SELECT menu"), out, sizeof(out));
+    check(strcmp(out, "LB button and BACK menu") == 0, "xbox + swap still rewrites L1 and SELECT words");
+
+    /* Font plane: original + swap swaps raw Circle & Cross glyphs; xbox + swap swaps A & B. */
+    {
+        static const unsigned char codes[4][2] = {{0xA1, 0xFB}, {0xA1, 0xDF}, {0xA2, 0xA2}, {0xA2, 0xA4}};
+        static unsigned char font[FONT_GLYPHS * GLYPH_BYTES];
+        unsigned char orig_swap[4 * GLYPH_BYTES], xbox_norm[4 * GLYPH_BYTES], xbox_swap[4 * GLYPH_BYTES];
+        int button, x, y, ok_orig = 1, ok_xbox = 1;
+
+        memset(font, 0xFC, sizeof(font));
+        for (button = 0; button < 4; button++) {
+            const int glyph = x3_xglFontGetGlyphIndex(codes[button][0], codes[button][1]) & (X3_FONT_GLYPH_COUNT - 1);
+            unsigned char *texels = font + (size_t)glyph * GLYPH_BYTES;
+            for (y = 0; y < GLYPH_H; y++)
+                for (x = 0; x < GLYPH_W; x++) {
+                    int level = 0;
+                    if (button == X3_SYMBOL_CIRCLE)
+                        level = ring_at(x, y) ? 2 : 0;
+                    else if (button == X3_SYMBOL_CROSS)
+                        level = y >= 5 && y <= 14 && (x == y || x + y == 19) ? 3 : 0;
+                    else if (button == X3_SYMBOL_SQUARE)
+                        level = y >= 7 && y <= 18 && (x == 3 || x == 16) ? 3 : 0;
+                    else
+                        level = y == 18 && x >= 4 && x <= 17 ? 3 : 0;
+                    texels[y * GLYPH_W + x] = (unsigned char)(0xFC | level);
+                }
+        }
+        zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+        zi_set_swap_confirm(true);
+        x3_symbols_font_plane(font, orig_swap);
+        for (y = 0; y < GLYPH_H; y++)
+            for (x = 0; x < GLYPH_W; x++) {
+                const int g_circle = x3_xglFontGetGlyphIndex(codes[X3_SYMBOL_CIRCLE][0], codes[X3_SYMBOL_CIRCLE][1]) &
+                                     (X3_FONT_GLYPH_COUNT - 1);
+                const int g_cross = x3_xglFontGetGlyphIndex(codes[X3_SYMBOL_CROSS][0], codes[X3_SYMBOL_CROSS][1]) &
+                                    (X3_FONT_GLYPH_COUNT - 1);
+                const int g_sq = x3_xglFontGetGlyphIndex(codes[X3_SYMBOL_SQUARE][0], codes[X3_SYMBOL_SQUARE][1]) &
+                                 (X3_FONT_GLYPH_COUNT - 1);
+                if (orig_swap[y * 4 * GLYPH_W + X3_SYMBOL_CIRCLE * GLYPH_W + x] !=
+                        (font[(size_t)g_cross * GLYPH_BYTES + y * GLYPH_W + x] & 3) ||
+                    orig_swap[y * 4 * GLYPH_W + X3_SYMBOL_CROSS * GLYPH_W + x] !=
+                        (font[(size_t)g_circle * GLYPH_BYTES + y * GLYPH_W + x] & 3) ||
+                    orig_swap[y * 4 * GLYPH_W + X3_SYMBOL_SQUARE * GLYPH_W + x] !=
+                        (font[(size_t)g_sq * GLYPH_BYTES + y * GLYPH_W + x] & 3))
+                    ok_orig = 0;
+            }
+        check(ok_orig, "original + swap font plane swaps circle and cross glyphs cleanly");
+
+        zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+        zi_set_swap_confirm(false);
+        x3_symbols_font_plane(font, xbox_norm);
+        zi_set_swap_confirm(true);
+        x3_symbols_font_plane(font, xbox_swap);
+        for (y = 0; y < GLYPH_H; y++)
+            for (x = 0; x < GLYPH_W; x++) {
+                if (xbox_swap[y * 4 * GLYPH_W + X3_SYMBOL_CIRCLE * GLYPH_W + x] !=
+                        xbox_norm[y * 4 * GLYPH_W + X3_SYMBOL_CROSS * GLYPH_W + x] ||
+                    xbox_swap[y * 4 * GLYPH_W + X3_SYMBOL_CROSS * GLYPH_W + x] !=
+                        xbox_norm[y * 4 * GLYPH_W + X3_SYMBOL_CIRCLE * GLYPH_W + x] ||
+                    xbox_swap[y * 4 * GLYPH_W + X3_SYMBOL_SQUARE * GLYPH_W + x] !=
+                        xbox_norm[y * 4 * GLYPH_W + X3_SYMBOL_SQUARE * GLYPH_W + x])
+                    ok_xbox = 0;
+            }
+        check(ok_xbox, "xbox + swap font plane swaps A and B glyphs cleanly");
+    }
+
+    /* Menu atlas (window1.xtx): original + swap swaps Circle & Cross discs pixel-exact and leaves plates alone;
+     * xbox + swap swaps A & B discs. */
+    {
+        static const int marks[4][3] = {{0xDE, 0x5E, 0x69}, {0x5E, 0x8E, 0xDE}, {0x4E, 0xD0, 0xA0}, {0xD8, 0x80, 0xA8}};
+        static const int digits[4] = {84, 108, 130, 153};
+        unsigned char *base = calloc(ATLAS_W * ATLAS_H, 4);
+        unsigned char *orig_swap = malloc(ATLAS_W * ATLAS_H * 4);
+        unsigned char *xbox_norm = malloc(ATLAS_W * ATLAS_H * 4);
+        unsigned char *xbox_swap = malloc(ATLAS_W * ATLAS_H * 4);
+        int i, x, y, painted, ok_orig = 1, ok_xbox = 1;
+
+        for (i = 0; i < 4; i++)
+            for (y = 0; y < 17; y++)
+                for (x = 0; x < 17; x++) {
+                    const int dx = x - 8, dy = y - 8, d = dx * dx + dy * dy;
+                    if (d > 8 * 8 + 4)
+                        continue;
+                    if (abs(dx) <= 4 && abs(dy) <= 4 && (abs(dx) <= 1 || abs(dy) <= 1))
+                        put_rgba(base, 1 + 18 * i + x, 151 + y, marks[i][0], marks[i][1], marks[i][2]);
+                    else
+                        put_rgba(base, 1 + 18 * i + x, 151 + y, 0x44, 0x45, 0x45);
+                }
+        for (i = 0; i < 4; i++) {
+            const int left = 73 + 23 * i;
+            for (y = 152; y < 167; y++)
+                for (x = left; x < left + 22; x++)
+                    put_rgba(base, x, y, 0x70 - (x - left) * 2, 0x70 - (x - left) * 2, 0x70 - (x - left) * 2);
+            for (y = 156; y < 164; y++) {
+                put_rgba(base, left + 4, y, 0x14, 0x14, 0x14);
+                put_rgba(base, left + 5, y, 0x66, 0x66, 0x66);
+                put_rgba(base, digits[i] + 3, y, 0x14, 0x14, 0x14);
+                put_rgba(base, digits[i] + 4, y, 0x14, 0x14, 0x14);
+                put_rgba(base, digits[i] + 5, y, 0x6F, 0x6F, 0x6F);
+            }
+            for (x = digits[i] + 3; x < digits[i] + 6; x++)
+                put_rgba(base, x, 164, 0x84, 0x84, 0x84);
+        }
+
+        memcpy(orig_swap, base, ATLAS_W * ATLAS_H * 4);
+        zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+        zi_set_swap_confirm(true);
+        painted = x3_symbols_paint("mnu\\us\\window1.xtx", 0, 16, 0x13, 0xFFFFFFFFu, orig_swap, ATLAS_W, ATLAS_H, 0, 0);
+        check(painted == 2, "original + swap paints only the 2 swapped buttons on window1.xtx");
+        for (y = 0; y < 17; y++)
+            for (x = 0; x < 17; x++) {
+                const size_t c0 = ((size_t)(151 + y) * ATLAS_W + 1 + x) * 4;
+                const size_t c1 = ((size_t)(151 + y) * ATLAS_W + 19 + x) * 4;
+                const size_t c2 = ((size_t)(151 + y) * ATLAS_W + 37 + x) * 4;
+                const size_t c3 = ((size_t)(151 + y) * ATLAS_W + 55 + x) * 4;
+                if (memcmp(orig_swap + c0, base + c1, 4) != 0 || memcmp(orig_swap + c1, base + c0, 4) != 0 ||
+                    memcmp(orig_swap + c2, base + c2, 4) != 0 || memcmp(orig_swap + c3, base + c3, 4) != 0)
+                    ok_orig = 0;
+            }
+        for (i = 0; i < 4; i++)
+            for (y = 155; y < 165; y++)
+                for (x = digits[i]; x < digits[i] + 8; x++)
+                    if (memcmp(orig_swap + ((size_t)y * ATLAS_W + x) * 4, base + ((size_t)y * ATLAS_W + x) * 4, 4) != 0)
+                        ok_orig = 0;
+        check(ok_orig, "original + swap swaps circle/cross pixel-exact and leaves triangle/square/plates untouched");
+
+        memcpy(xbox_norm, base, ATLAS_W * ATLAS_H * 4);
+        zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+        zi_set_swap_confirm(false);
+        x3_symbols_paint("mnu\\us\\window1.xtx", 0, 16, 0x13, 0xFFFFFFFFu, xbox_norm, ATLAS_W, ATLAS_H, 0, 0);
+
+        memcpy(xbox_swap, base, ATLAS_W * ATLAS_H * 4);
+        zi_set_swap_confirm(true);
+        painted = x3_symbols_paint("mnu\\us\\window1.xtx", 0, 16, 0x13, 0xFFFFFFFFu, xbox_swap, ATLAS_W, ATLAS_H, 0, 0);
+        check(painted == 8, "xbox + swap paints all 8 cells on window1.xtx");
+        for (y = 0; y < 17; y++)
+            for (x = 0; x < 17; x++) {
+                const size_t c0 = ((size_t)(151 + y) * ATLAS_W + 1 + x) * 4;
+                const size_t c1 = ((size_t)(151 + y) * ATLAS_W + 19 + x) * 4;
+                if (memcmp(xbox_swap + c0, xbox_norm + c1, 4) != 0 || memcmp(xbox_swap + c1, xbox_norm + c0, 4) != 0)
+                    ok_xbox = 0;
+            }
+        check(ok_xbox, "xbox + swap swaps A and B buttons cleanly on window1.xtx");
+
+        free(base);
+        free(orig_swap);
+        free(xbox_norm);
+        free(xbox_swap);
+    }
+
+    /* HaKox gimmick blocks: original + swap swaps Circle/Cross and skips Square/Triangle; xbox + swap swaps A/B. */
+    {
+        static const unsigned char bg[4] = {0x14, 0x18, 0x28, 0x80};
+        static const unsigned char fg[4] = {0x80, 0xE0, 0xFF, 0x80};
+        unsigned char a[BLOCK_SIZE * BLOCK_SIZE * 4], b[BLOCK_SIZE * BLOCK_SIZE * 4];
+        unsigned char c[BLOCK_SIZE * BLOCK_SIZE * 4], d[BLOCK_SIZE * BLOCK_SIZE * 4];
+
+        zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+        zi_set_swap_confirm(true);
+        fill_block_tile(a, bg, fg);
+        fill_block_tile(b, bg, fg);
+        check(x3_symbols_paint_block(X3_SYMBOL_CIRCLE, a, BLOCK_SIZE, BLOCK_SIZE) == 1,
+              "original + swap paints HaKox circle tile as cross");
+        check(x3_symbols_paint_block(X3_SYMBOL_CROSS, b, BLOCK_SIZE, BLOCK_SIZE) == 1,
+              "original + swap paints HaKox cross tile as circle");
+        check(memcmp(a, b, sizeof(a)) != 0, "original + swap produces distinct HaKox circle/cross shapes");
+        check(x3_symbols_paint_block(X3_SYMBOL_SQUARE, a, BLOCK_SIZE, BLOCK_SIZE) == 0,
+              "original + swap leaves HaKox square tile untouched");
+        check(x3_symbols_paint_block(X3_SYMBOL_TRIANGLE, a, BLOCK_SIZE, BLOCK_SIZE) == 0,
+              "original + swap leaves HaKox triangle tile untouched");
+
+        zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+        zi_set_swap_confirm(false);
+        fill_block_tile(a, bg, fg);
+        fill_block_tile(b, bg, fg);
+        x3_symbols_paint_block(X3_SYMBOL_CIRCLE, a, BLOCK_SIZE, BLOCK_SIZE);
+        x3_symbols_paint_block(X3_SYMBOL_CROSS, b, BLOCK_SIZE, BLOCK_SIZE);
+
+        zi_set_swap_confirm(true);
+        fill_block_tile(c, bg, fg);
+        fill_block_tile(d, bg, fg);
+        x3_symbols_paint_block(X3_SYMBOL_CIRCLE, c, BLOCK_SIZE, BLOCK_SIZE);
+        x3_symbols_paint_block(X3_SYMBOL_CROSS, d, BLOCK_SIZE, BLOCK_SIZE);
+        check(memcmp(c, b, sizeof(c)) == 0 && memcmp(d, a, sizeof(d)) == 0,
+              "xbox + swap swaps A and B HaKox block letters cleanly");
+    }
+
+    zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+    zi_set_swap_confirm(false);
+}
+
 int main(int argc, char **argv) {
     ZfsSystem *fs = zfs_create(1);
 
@@ -408,6 +625,7 @@ int main(int argc, char **argv) {
     test_font_plane();
     test_atlas_paint();
     test_block_paint();
+    test_swap_confirm();
     zfs_destroy(fs);
     if (failures) {
         printf("%d failures\n", failures);

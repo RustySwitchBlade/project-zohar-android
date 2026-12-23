@@ -69,27 +69,35 @@ void x2_tiWatSimPadDrop(TiWatSimItem *item) {
 /* Normal of each interior cell from the height differences of buffer B, scaled by the cell spacing. */
 void x2_tiWatSimComputeNormals(TiWatSimItem *item) {
     DoublewordVector4 *normals; /* stores through the union carry alias set 0, like the original */
+    const float *heightB;
     u32 x;
     u32 y;
+    u32 cols;
+    u32 rows_minus_1;
+    u32 cols_minus_1;
     u32 index;
     u32 row;
     float dx;
     float dy;
+    float dy2;
     float dz;
     float length_squared;
     float inverse;
 
     normals = (DoublewordVector4 *)(TI_WAT_BLOCK(item) + item->normals_offset);
-    for (y = 1; y < item->rows - 1; y++) {
-        row = y * item->cols;
-        for (x = 1; x < item->cols - 1; x++) {
+    heightB = TI_WAT_HEIGHT_B(item);
+    cols = item->cols;
+    rows_minus_1 = item->rows - 1;
+    cols_minus_1 = cols - 1;
+    dy = item->cell_spacing + item->cell_spacing;
+    dy2 = dy * dy;
+    for (y = 1; y < rows_minus_1; y++) {
+        row = y * cols;
+        for (x = 1; x < cols_minus_1; x++) {
             index = row + x;
-            dx = TI_WAT_HEIGHT_B(item)[index - 1] - TI_WAT_HEIGHT_B(item)[index + 1];
-            normals[index].vector.x = dx;
-            dz = TI_WAT_HEIGHT_B(item)[row - item->cols + x] - TI_WAT_HEIGHT_B(item)[row + item->cols + x];
-            normals[index].vector.z = dz;
-            dy = item->cell_spacing + item->cell_spacing;
-            length_squared = dx * dx + dy * dy + dz * dz;
+            dx = heightB[index - 1] - heightB[index + 1];
+            dz = heightB[index - cols] - heightB[index + cols];
+            length_squared = dx * dx + dy2 + dz * dz;
             inverse = zgs_console_div(1.0f, length_squared);
             normals[index].vector.x = dx * inverse;
             normals[index].vector.y = dy * inverse;

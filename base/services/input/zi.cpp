@@ -4,13 +4,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bitset>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -141,6 +141,10 @@ int bit_index(int mask) {
     return index;
 }
 
+constexpr size_t kKeyBitsetSize = 512;
+constexpr size_t kMouseBitsetSize = 64;
+constexpr size_t kPadButtonBitsetSize = 64;
+
 struct Profile {
     std::vector<ZiBinding> bindings;
     ZiTuning tuning = kDefaultTuning;
@@ -149,10 +153,12 @@ struct Profile {
 struct Gamepad {
     int device = -1;
     int family = ZI_FAMILY_GENERIC;
+    int player_index = -1; /* platform player slot (0 = player 1), -1 when unknown */
     std::string model;
     int port = -1;
-    std::set<uint16_t> buttons;
+    std::bitset<kPadButtonBitsetSize> buttons;
     int axes[kAxisCount] = {};
+    const Profile *profile = nullptr;
 };
 
 struct Port {
@@ -186,11 +192,14 @@ struct State {
     Port ports[ZI_PORTS];
     std::vector<Gamepad> pads; /* in the order they connected */
     std::map<std::string, Profile> profiles;
+    const Profile *keyboard_profile = nullptr;
+    const Profile *gamepad_profile = nullptr;
     std::map<uint64_t, ModeState> modes; /* by pad, device and binding, cleared when a profile changes */
     const ZiAction *actions = kConsoleActions;
     int action_count = kConsoleActionCount;
     int keyboard_port = 0;
-    std::set<uint16_t> keys, mouse_buttons;
+    std::bitset<kKeyBitsetSize> keys;
+    std::bitset<kMouseBitsetSize> mouse_buttons;
     int wheel[4] = {}; /* turns since the last latch */
     Capture capture;
     bool blocked = false;
@@ -211,6 +220,8 @@ State g;
 /* The answer of zi_button_symbols, worked out under the mutex whenever something it depends on
  * changes, so that reading it takes no lock. */
 std::atomic<int> g_symbols{ZI_SYMBOLS_ORIGINAL};
+/* Whether Cross and Circle (or Xbox A and B) are swapped in-game (zi_swap_confirm). */
+std::atomic<bool> g_swap_confirm{false};
 
 ZiPadState rest_state(bool connected) {
     ZiPadState s = {};
@@ -223,10 +234,22 @@ ZiPadState rest_state(bool connected) {
 /* How far a source is pushed: 0 to 32767. */
 int amount_of(int source, int code, const Gamepad *pad) {
     switch (source) {
-    case ZI_SOURCE_KEY: return !pad && g.keys.count(static_cast<uint16_t>(code)) ? kAxisFull : 0;
-    case ZI_SOURCE_MOUSE_BUTTON: return !pad && g.mouse_buttons.count(static_cast<uint16_t>(code)) ? kAxisFull : 0;
+    case ZI_SOURCE_KEY:
+        return !pad && code >= 0 && static_cast<size_t>(code) < kKeyBitsetSize &&
+                       g.keys.test(static_cast<size_t>(code))
+                   ? kAxisFull
+                   : 0;
+    case ZI_SOURCE_MOUSE_BUTTON:
+        return !pad && code >= 0 && static_cast<size_t>(code) < kMouseBitsetSize &&
+                       g.mouse_buttons.test(static_cast<size_t>(code))
+                   ? kAxisFull
+                   : 0;
     case ZI_SOURCE_MOUSE_WHEEL: return !pad && code >= 0 && code < 4 && g.wheel[code] > 0 ? kAxisFull : 0;
-    case ZI_SOURCE_PAD_BUTTON: return pad && pad->buttons.count(static_cast<uint16_t>(code)) ? kAxisFull : 0;
+    case ZI_SOURCE_PAD_BUTTON:
+        return pad && code >= 0 && static_cast<size_t>(code) < kPadButtonBitsetSize &&
+                       pad->buttons.test(static_cast<size_t>(code))
+                   ? kAxisFull
+                   : 0;
     case ZI_SOURCE_PAD_AXIS_PLUS: return pad && code >= 0 && code < kAxisCount ? std::clamp(pad->axes[code], 0, kAxisFull) : 0;
     case ZI_SOURCE_PAD_AXIS_MINUS: return pad && code >= 0 && code < kAxisCount ? std::clamp(-pad->axes[code], 0, kAxisFull) : 0;
     default: return 0;
@@ -237,7 +260,26 @@ bool is_axis_source(int source) {
     return source == ZI_SOURCE_PAD_AXIS_PLUS || source == ZI_SOURCE_PAD_AXIS_MINUS;
 }
 
+void refresh_profile_cache() {
+    auto kb = g.profiles.find(ZI_PROFILE_KEYBOARD);
+    auto gp = g.profiles.find(ZI_PROFILE_GAMEPAD);
+    g.keyboard_profile = kb != g.profiles.end() ? &kb->second : nullptr;
+    g.gamepad_profile = gp != g.profiles.end() ? &gp->second : nullptr;
+    for (Gamepad &pad : g.pads) {
+        auto it = g.profiles.find(pad.model);
+        pad.profile = it != g.profiles.end() ? &it->second : g.gamepad_profile;
+    }
+}
+
 const Profile &profile_of(const Gamepad *pad) {
+    if (pad) {
+        if (pad->profile)
+            return *pad->profile;
+        if (g.gamepad_profile)
+            return *g.gamepad_profile;
+    } else if (g.keyboard_profile) {
+        return *g.keyboard_profile;
+    }
     auto it = g.profiles.find(pad ? pad->model : std::string(ZI_PROFILE_KEYBOARD));
     if (it == g.profiles.end())
         it = g.profiles.find(ZI_PROFILE_GAMEPAD);
@@ -396,32 +438,60 @@ void apply_rumble(int index) {
     }
 }
 
-/* Gives a gamepad without a pad the first pad whose rule names its model, else the first "auto" pad, that has no
- * gamepad. */
-void place(Gamepad &pad) {
-    auto free_port = [&](int index) {
-        for (const Gamepad &other : g.pads) {
-            if (other.port == index)
-                return false;
-        }
+Gamepad *pad_on_port(int index) {
+    for (Gamepad &other : g.pads) {
+        if (other.port == index)
+            return &other;
+    }
+    return nullptr;
+}
+
+/* Whether candidate should take port from current based on platform player indices (e.g. Steam
+ * Input virtual gamepad slots or XInput user indices). Exact match for port wins first, then a
+ * strictly lower known player index. Never displaces an exact match or breaks ties. */
+bool better_for_port(const Gamepad &candidate, const Gamepad &current, int port) {
+    if (current.player_index == port)
+        return false;
+    if (candidate.player_index == port)
         return true;
-    };
-    for (int pass = 0; pass < 2 && pad.port < 0; pass++) {
-        for (int i = 0; i < ZI_PORTS; i++) {
-            const std::string &rule = g.ports[i].rule;
-            bool takes = pass == 0 ? (!pad.model.empty() && rule == pad.model) : rule == "auto";
-            if (takes && free_port(i)) {
-                pad.port = i;
-                break;
+    return candidate.player_index >= 0 && current.player_index >= 0 && candidate.player_index < current.player_index;
+}
+
+/* Gives a gamepad without a pad the best matching pad: first a pad whose rule names its model,
+ * else an "auto" pad. When a pad is held by a gamepad with a worse platform player index, the
+ * better match takes it and the displaced gamepad is placed again. */
+void place(Gamepad *pad) {
+    for (int step = 0; pad && pad->port < 0 && step <= ZI_PORTS * 2; step++) {
+        Gamepad *displaced = nullptr;
+        for (int pass = 0; pass < 2 && pad->port < 0; pass++) {
+            for (int i = 0; i < ZI_PORTS; i++) {
+                const std::string &rule = g.ports[i].rule;
+                const bool takes = pass == 0 ? (!pad->model.empty() && rule == pad->model) : rule == "auto";
+                if (!takes)
+                    continue;
+                Gamepad *current = pad_on_port(i);
+                if (!current) {
+                    pad->port = i;
+                    break;
+                }
+                if (better_for_port(*pad, *current, i)) {
+                    if (g.ports[i].motors[0] || g.ports[i].motors[1])
+                        zp_gamepad_rumble(current->device, 0, 0, 0);
+                    current->port = -1;
+                    pad->port = i;
+                    displaced = current;
+                    break;
+                }
             }
         }
+        pad = displaced;
     }
 }
 
 void place_unassigned() {
     for (Gamepad &pad : g.pads) {
         if (pad.port < 0)
-            place(pad);
+            place(&pad);
     }
 }
 
@@ -491,6 +561,7 @@ void set_builtin_profiles() {
         static_cast<size_t>(zi_profile_defaults(false, gamepad.bindings.data(), ZI_MAX_BINDINGS, &gamepad.tuning)));
     g.profiles[ZI_PROFILE_KEYBOARD] = keyboard;
     g.profiles[ZI_PROFILE_GAMEPAD] = gamepad;
+    refresh_profile_cache();
 }
 
 void pack_state(const ZiPadState &s, uint8_t out[16]) {
@@ -916,8 +987,8 @@ void zi_shutdown(void) {
     set_builtin_profiles();
     g.modes.clear();
     g.keyboard_port = 0;
-    g.keys.clear();
-    g.mouse_buttons.clear();
+    g.keys.reset();
+    g.mouse_buttons.reset();
     std::memset(g.wheel, 0, sizeof(g.wheel));
     g.capture = Capture();
     g.blocked = false;
@@ -929,6 +1000,7 @@ void zi_shutdown(void) {
     g.symbols_choice = ZI_SYMBOLS_AUTO;
     g.symbols_follow = true;
     symbols_update();
+    g_swap_confirm.store(false, std::memory_order_relaxed);
 }
 
 void zi_handle_event(const ZpEvent *event) {
@@ -939,16 +1011,22 @@ void zi_handle_event(const ZpEvent *event) {
             g.capture.state = ZI_CAPTURE_CANCELLED;
         else if (capture_takes(nullptr) && !event->b)
             capture_found(ZI_SOURCE_KEY, event->a, -1);
-        g.keys.insert(static_cast<uint16_t>(event->a));
+        if (event->a >= 0 && static_cast<size_t>(event->a) < kKeyBitsetSize)
+            g.keys.set(static_cast<size_t>(event->a));
         break;
-    case ZP_EVENT_KEY_UP: g.keys.erase(static_cast<uint16_t>(event->a)); break;
+    case ZP_EVENT_KEY_UP:
+        if (event->a >= 0 && static_cast<size_t>(event->a) < kKeyBitsetSize)
+            g.keys.reset(static_cast<size_t>(event->a));
+        break;
     case ZP_EVENT_MOUSE_BUTTON:
         if (event->b) {
             if (capture_takes(nullptr))
                 capture_found(ZI_SOURCE_MOUSE_BUTTON, event->a, -1);
-            g.mouse_buttons.insert(static_cast<uint16_t>(event->a));
+            if (event->a >= 0 && static_cast<size_t>(event->a) < kMouseBitsetSize)
+                g.mouse_buttons.set(static_cast<size_t>(event->a));
         } else {
-            g.mouse_buttons.erase(static_cast<uint16_t>(event->a));
+            if (event->a >= 0 && static_cast<size_t>(event->a) < kMouseBitsetSize)
+                g.mouse_buttons.reset(static_cast<size_t>(event->a));
         }
         break;
     case ZP_EVENT_MOUSE_WHEEL: {
@@ -967,8 +1045,8 @@ void zi_handle_event(const ZpEvent *event) {
     }
     case ZP_EVENT_FOCUS_LOST:
         /* Keys released while another window has the focus never report it. */
-        g.keys.clear();
-        g.mouse_buttons.clear();
+        g.keys.reset();
+        g.mouse_buttons.reset();
         break;
     case ZP_EVENT_GAMEPAD_ADDED:
         if (!find_pad(event->a)) {
@@ -978,8 +1056,11 @@ void zi_handle_event(const ZpEvent *event) {
             pad.family = zi_model_family(pad.model.c_str());
             if (pad.family == ZI_FAMILY_GENERIC)
                 pad.family = zp_gamepad_family(pad.device); /* the platform's own knowledge, when the vendor is unknown */
+            pad.player_index = event->b > 0 ? event->b - 1 : zp_gamepad_player_index(pad.device);
+            auto prof = g.profiles.find(pad.model);
+            pad.profile = prof != g.profiles.end() ? &prof->second : g.gamepad_profile;
             g.pads.push_back(pad);
-            place(g.pads.back());
+            place(&g.pads.back());
         }
         break;
     case ZP_EVENT_GAMEPAD_REMOVED:
@@ -993,9 +1074,18 @@ void zi_handle_event(const ZpEvent *event) {
             if (event->c) {
                 if (capture_takes(pad))
                     capture_found(ZI_SOURCE_PAD_BUTTON, event->b, pad->device);
-                pad->buttons.insert(static_cast<uint16_t>(event->b));
+                else if (g.capture.state != ZI_CAPTURE_WAITING && pad->port != 0 && g.ports[0].rule == "auto" &&
+                         !pad_on_port(0)) {
+                    /* If pad 1 is auto and currently has no gamepad (e.g. after undocking or turning off the
+                     * primary controller), let a button press on another connected gamepad claim pad 1. */
+                    pad->port = 0;
+                    place_unassigned();
+                }
+                if (event->b >= 0 && static_cast<size_t>(event->b) < kPadButtonBitsetSize)
+                    pad->buttons.set(static_cast<size_t>(event->b));
             } else {
-                pad->buttons.erase(static_cast<uint16_t>(event->b));
+                if (event->b >= 0 && static_cast<size_t>(event->b) < kPadButtonBitsetSize)
+                    pad->buttons.reset(static_cast<size_t>(event->b));
             }
         }
         break;
@@ -1141,6 +1231,7 @@ int zi_profile_set(const char *id, const ZiBinding *bindings, int count, const Z
     Profile &p = g.profiles[id];
     p.bindings.assign(bindings, bindings + count);
     p.tuning = t;
+    refresh_profile_cache();
     g.modes.clear(); /* the toggles and turbo counts belong to the bindings that went */
     return Z_OK;
 }
@@ -1163,7 +1254,10 @@ int zi_profile_remove(const char *id) {
         return Z_ERROR_INVALID_ARGUMENT;
     std::lock_guard<std::mutex> lock(g.mutex);
     g.modes.clear();
-    return g.profiles.erase(id) ? Z_OK : Z_ERROR_NOT_FOUND;
+    const bool erased = g.profiles.erase(id) != 0;
+    if (erased)
+        refresh_profile_cache();
+    return erased ? Z_OK : Z_ERROR_NOT_FOUND;
 }
 
 size_t zi_bindings_format(const ZiBinding *bindings, int count, char *out, size_t size) {
@@ -1280,6 +1374,14 @@ void zi_set_symbols_follow_devices(bool follow) {
     symbols_update();
 }
 
+bool zi_swap_confirm(void) {
+    return g_swap_confirm.load(std::memory_order_relaxed);
+}
+
+void zi_set_swap_confirm(bool swap) {
+    g_swap_confirm.store(swap, std::memory_order_relaxed);
+}
+
 int zi_gamepad_list(ZiDeviceInfo *out, int max) {
     std::lock_guard<std::mutex> lock(g.mutex);
     for (int i = 0; out && i < max && i < static_cast<int>(g.pads.size()); i++) {
@@ -1288,8 +1390,15 @@ int zi_gamepad_list(ZiDeviceInfo *out, int max) {
         out[i].port = pad.port;
         std::snprintf(out[i].model, sizeof(out[i].model), "%s", pad.model.c_str());
         out[i].family = pad.family;
+        out[i].player_index = pad.player_index;
     }
     return static_cast<int>(g.pads.size());
+}
+
+int zi_gamepad_port(int device) {
+    std::lock_guard<std::mutex> lock(g.mutex);
+    const Gamepad *pad = find_pad(device);
+    return pad ? pad->port : -1;
 }
 
 void zi_keyboard_set_port(int port) {

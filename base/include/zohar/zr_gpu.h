@@ -35,7 +35,12 @@ enum {
     ZR_GPU_FORMAT_RG8 = 6,     /* two 8-bit unsigned normalised */
     ZR_GPU_FORMAT_R16UI = 7,   /* one 16-bit unsigned integer */
     ZR_GPU_FORMAT_BC7 = 8,     /* RGBA in 4x4 blocks of 16 bytes (zr_gpu_has_bc7); sides multiples of 4 */
-    ZR_GPU_FORMAT_R8 = 9       /* one 8-bit unsigned normalised */
+    ZR_GPU_FORMAT_R8 = 9,      /* one 8-bit unsigned normalised */
+    ZR_GPU_FORMAT_BC1 = 10,    /* RGBA (1-bit alpha) in 4x4 blocks of 8 bytes (zr_gpu_has_bc7); sides multiples of 4 */
+    ZR_GPU_FORMAT_BC2 = 11,    /* RGBA (4-bit alpha) in 4x4 blocks of 16 bytes (zr_gpu_has_bc7); sides multiples of 4 */
+    ZR_GPU_FORMAT_BC3 = 12,    /* RGBA (interpolated alpha) in 4x4 blocks of 16 bytes (zr_gpu_has_bc7); sides multiples of 4 */
+    ZR_GPU_FORMAT_BC4 = 13,    /* R in 4x4 blocks of 8 bytes (zr_gpu_has_bc7); sides multiples of 4 */
+    ZR_GPU_FORMAT_BC5 = 14     /* RG in 4x4 blocks of 16 bytes (zr_gpu_has_bc7); sides multiples of 4 */
 };
 /* Bytes of one pixel of a format. */
 int zr_gpu_format_bytes(int format);
@@ -348,6 +353,10 @@ typedef struct ZrGpuDrawParams {
     /* 1: enable physically-based material shading (GGX specular, roughness/metallic derivation,
      * character skin subsurface scattering, close-up micro-detail, and roughness-aware SSR). */
     uint8_t pbr;
+    /* Optional high-quality resampling filter in draw.wgsl for movie draws:
+     * 0: standard hardware sampler, 1: Mitchell-Netravali bicubic (4x4),
+     * 2: Lanczos-3 with anti-ringing clamp (6x6). */
+    uint8_t sample_filter;
 } ZrGpuDrawParams;
 
 /* Per-pixel lighting: the color programs of the scene's vertex stage (the lit variants of
@@ -441,7 +450,13 @@ typedef struct ZrGpuClear {
 /* How the game target is resampled to the window. The sharp filter scales each direction by
  * the largest whole factor that fits as nearest sampling would, then the rest linearly: pixel
  * edges stay crisp without the uneven pixel widths of nearest sampling at other factors. */
-enum { ZR_PRESENT_NEAREST = 0, ZR_PRESENT_LINEAR = 1, ZR_PRESENT_SHARP = 2 };
+enum {
+    ZR_PRESENT_NEAREST = 0,
+    ZR_PRESENT_LINEAR = 1,
+    ZR_PRESENT_SHARP = 2,
+    ZR_PRESENT_BICUBIC = 3,
+    ZR_PRESENT_LANCZOS = 4
+};
 
 /* Waiting for the display. */
 enum {
@@ -691,6 +706,14 @@ void zr_gpu_texture_space(const ZrGpuTexture *t, int *width, int *height);
  * texture, which has the factor's more detail than level n of the own size would have. */
 void zr_gpu_texture_set_scale(ZrGpuTexture *t, int scale);
 int zr_gpu_texture_scale(const ZrGpuTexture *t);
+/* Marks a sampled texture as storing alpha on the 0..1 scale where 1.0 equals the console's
+ * opaque 128 (standard 0..255 alpha in GPU-compressed DDS textures), rather than raw console bytes. */
+void zr_gpu_texture_set_alpha_norm(ZrGpuTexture *t, bool norm);
+bool zr_gpu_texture_alpha_norm(const ZrGpuTexture *t);
+/* Sets the 3-bit ZrPbrRmhFlag channel-presence mask carried by a PBR RMH companion texture
+ * (0 = legacy: shader reads the mask from rmh.a). Allows 2-channel RG8 / BC5 RMH textures. */
+void zr_gpu_texture_set_rmh_flags(ZrGpuTexture *t, uint8_t flags);
+uint8_t zr_gpu_texture_rmh_flags(const ZrGpuTexture *t);
 /* Attaches optional linear PBR companion textures (tangent-space normal map and packed
  * roughness/metallic/height RGBA8 map) to a sampled diffuse texture. Null clears a companion
  * (falling back to the device's flat normal / default RMH). The caller owns the companion
@@ -704,12 +727,20 @@ void zr_gpu_texture_set_pbr(ZrGpuDevice *d, ZrGpuTexture *t, ZrGpuTexture *norma
 float zr_gpu_tie_bias(int target, int space);
 /* Writes a rectangle of RGBA pixels, row by row without padding. */
 void zr_gpu_texture_write(ZrGpuDevice *d, ZrGpuTexture *t, int x, int y, int width, int height, const void *pixels);
+/* Writes a rectangle of RGBA pixels with a known maximum alpha byte (0..255, or <0 to scan). */
+void zr_gpu_texture_write_alpha(ZrGpuDevice *d, ZrGpuTexture *t, int x, int y, int width, int height,
+                                const void *pixels, int alpha_high);
 /* Writes the whole of level level of a texture with levels, its size as zr_gpu_texture_create_levels says. */
 void zr_gpu_texture_write_level(ZrGpuDevice *d, ZrGpuTexture *t, int level, const void *pixels);
-/* The device takes ZR_GPU_FORMAT_BC7 textures. */
+/* Writes level level with a known maximum alpha byte for level 0 (0..255, or <0 to scan). */
+void zr_gpu_texture_write_level_alpha(ZrGpuDevice *d, ZrGpuTexture *t, int level, const void *pixels, int alpha_high);
+/* The device takes BC block-compressed textures (ZR_GPU_FORMAT_BC1..BC7). */
 bool zr_gpu_has_bc7(ZrGpuDevice *d);
-/* Writes the whole of a ZR_GPU_FORMAT_BC7 texture: its blocks row by row, 16 bytes each. */
+/* Writes the whole of level 0 of a block-compressed texture (ZR_GPU_FORMAT_BC1..BC7): its 4x4
+ * blocks row by row (8 bytes per block for BC1/BC4, 16 bytes for BC2/BC3/BC5/BC7). */
 void zr_gpu_texture_write_blocks(ZrGpuDevice *d, ZrGpuTexture *t, const void *blocks);
+/* Writes the whole of level level of a block-compressed texture (ZR_GPU_FORMAT_BC1..BC7). */
+void zr_gpu_texture_write_blocks_level(ZrGpuDevice *d, ZrGpuTexture *t, int level, const void *blocks);
 /* Writes a part of a color texture of any format: the pixels zr_gpu_format_bytes each, row by row
  * without padding. */
 void zr_gpu_texture_write_packed(ZrGpuDevice *d, ZrGpuTexture *t, int x, int y, int width, int height,
@@ -718,6 +749,61 @@ void zr_gpu_texture_write_packed(ZrGpuDevice *d, ZrGpuTexture *t, int x, int y, 
 /* Returns the pipeline for a state, creating it on first use. */
 ZrGpuPipeline *zr_gpu_pipeline_get(ZrGpuDevice *d, const ZrGpuPipelineDesc *desc);
 int zr_gpu_pipeline_count(ZrGpuDevice *d);
+/* The draw programs the device's pipelines have needed: each distinct pair of vertex and fragment
+ * stages of the draw shader (the vertex stage alone for the depth prepass) with its constants (the
+ * second layer, the rule of whole levels, the discards, the dither), which the graphics library
+ * compiles. Pipelines that differ only in fixed states (blend, depth, mask, color mask, topology,
+ * formats) share a program. The count is of the programs asked for, whatever the library made or
+ * kept of them. For the thread that uses the device. */
+int zr_gpu_program_count(ZrGpuDevice *d);
+
+/* The draws a session can give, for zr_gpu_warm_draw_programs: whether some are lit per pixel,
+ * have a second layer, are dithered, read the ambient occlusion or are soft particles, the colour
+ * format of the colour pipelines (0 for ZR_GPU_FORMAT_RGBA8, 1 for ZR_GPU_FORMAT_RGBA16F, matching
+ * ZrGpuPipelineDesc.color_format), and the sets of extra outputs (bit k: kind k) of the passes
+ * that draw the scene: a frame's pass has one of them, which the frame's content chooses. A set
+ * the device cannot draw is left out. */
+#define ZR_GPU_WARM_OUTPUT_SETS 8
+typedef struct ZrGpuWarmDesc {
+    uint8_t lighting;
+    uint8_t second;
+    uint8_t dither;
+    uint8_t occlude;
+    uint8_t soft_particle;
+    uint8_t color_format;
+    uint8_t output_set_count;
+    uint8_t output_sets[ZR_GPU_WARM_OUTPUT_SETS];
+    /* Optional output set used only after the 3D scene point (e.g. base-color-only pass before the
+     * frame's last glow): warmed without per-pixel lighting or second layers. */
+    uint8_t post_output_set;
+} ZrGpuWarmDesc;
+/* Builds one pipeline of each draw program that the draws of desc can need, those without discards
+ * included, through zr_gpu_pipeline_get as a draw would, so that a later pipeline of one of them
+ * differs from one already built only in fixed states. What the device can draw of desc is asked
+ * first (zr_gpu_lighting_supported, zr_gpu_second_layers_supported, zr_gpu_outputs_supported); a
+ * question not asked before builds its own pipelines there, which are not counted. between,
+ * unless null, is then called with user, once before the first pipeline and after each program
+ * that no pipeline had needed before, and the warm-up stops when it returns false (what was built
+ * stays): the thread of a window takes its events there. It must not use the device. It is also
+ * called after a pipeline that the device could not build: that one is forgotten, with the shader
+ * modules and layouts made for it, its reason in the log and no warning, so that the draw that
+ * needs it makes all of it again and the library reports its error to that draw, as it would
+ * without the warm-up. The programs are compiled in the caller's float environment, as a draw's
+ * are in that of the thread that records it, and the rounding mode of that thread changes what is
+ * compiled: the caller is in that of its frames. Returns the number of programs built, and writes
+ * one line to the log with it, the pipelines and the time (which includes the questions asked
+ * first) when it built one, could not build one or was stopped before the end. For the thread that
+ * uses the device, outside a pass. */
+int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*between)(void *user), void *user);
+/* Returns the number of draw programs zr_gpu_warm_draw_programs will warm for desc (used to report
+ * start-up compilation progress). Queries device capabilities if not already cached. */
+int zr_gpu_warm_draw_program_count(ZrGpuDevice *d, const ZrGpuWarmDesc *desc);
+/* Whether start-up shader warm-up is enabled on this device: true on every backend by default so
+ * cold shader builds (on Direct3D 12 every session, and on Vulkan/Metal on a first run, driver
+ * update or shader change) run up front instead of stalling gameplay frames, while cached Vulkan
+ * and Metal runs finish in tens of milliseconds (docs/base/render-device.md has the details).
+ * ZOHAR_GPU_WARM=0 in the environment disables warm-up, ZOHAR_GPU_WARM=1 forces it on. */
+bool zr_gpu_warm_up_pays(ZrGpuDevice *d);
 
 /* Adds vertices to the frame's stream and returns the index of the first one. The vertices
  * are copied before the call returns. */
@@ -758,10 +844,15 @@ bool zr_gpu_lighting_supported(ZrGpuDevice *d);
 /* Whether draws with a second layer (ZrGpuPipelineDesc.second) give what two draws give on this
  * device. The first call finds out: it draws a pattern of opaque strips with additive second strips
  * both ways and finds the rule by which the card turns a color into the whole levels of the target
- * (the nearest level, or twelve bits of fraction with halves rounded down), which the second layer
- * then follows; without a rule that gives the same picture it says no. For
- * the thread that uses the device, outside a pass. */
+ * (the nearest level, twelve bits of fraction with halves rounded down, or a half float and then the
+ * nearest level), which the second layer then follows. Without a rule that gives the same picture it
+ * takes the nearest one when no byte is more than one level off and at most one in fifty is, else it
+ * says no. ZOHAR_GPU_SECOND_LAYERS=0 in the environment says no. For the thread that uses the device,
+ * outside a pass. */
 bool zr_gpu_second_layers_supported(ZrGpuDevice *d);
+/* Whether the rule those draws follow gave the two draws' picture byte for byte; false where the
+ * nearest rule was taken, and where there are no second layers. Finds out as the call above does. */
+bool zr_gpu_second_layers_exact(ZrGpuDevice *d);
 /* Adds lighting records for the draws recorded until the next flush or present, copied, and
  * returns the number of records given before them: a draw names record i of these with
  * ZrGpuDrawParams.lighting = returned + i + 1. */
@@ -850,10 +941,22 @@ ZrGpuImageCompute *zr_gpu_image_compute_create(ZrGpuDevice *d, const char *sourc
 void zr_gpu_image_compute_destroy(ZrGpuDevice *d, ZrGpuImageCompute *p);
 bool zr_gpu_image_compute_dispatch(ZrGpuDevice *d, ZrGpuImageCompute *p, ZrGpuTexture *const *textures,
                                    const void *uniform, int bytes, uint32_t gx, uint32_t gy, uint32_t gz);
+/* How many programs of image passes and of image compute passes the device has made since it was
+ * created, those destroyed since included and those it could not build left out. A difference of
+ * zero says that no such program was made in between; it says nothing of the draws' pipelines. */
+int zr_gpu_image_program_count(ZrGpuDevice *d);
+/* Opens/closes a parallel compilation window for zr_gpu_image_program_create /
+ * zr_gpu_image_compute_create across worker threads (pre-creates shared uniform buffer and
+ * replaces per-call validation error scopes with one outer scope). */
+void zr_gpu_image_parallel_begin(ZrGpuDevice *d);
+int zr_gpu_image_parallel_end(ZrGpuDevice *d);
 
 /* Runs the recorded work. This and zr_gpu_present end a frame: they wait until the device
  * has finished the frame two frames back, so that queued work stays bounded. */
 void zr_gpu_flush(ZrGpuDevice *d);
+/* Submits pending texture/buffer queue writes immediately (when no draw commands are queued) and
+ * optionally polls the previous upload batch so staging memory stays bounded during large bursts. */
+void zr_gpu_flush_uploads(ZrGpuDevice *d, bool wait_previous);
 /* Runs the recorded work and reads RGBA pixels back. Slow: for captures and tests. */
 int zr_gpu_read(ZrGpuDevice *d, ZrGpuTexture *from, int x, int y, int width, int height, void *rgba_out);
 /* zr_gpu_read of a texture of any color format: the pixels as stored, zr_gpu_format_bytes each,
@@ -943,6 +1046,8 @@ void zr_gpu_phase_ns(uint64_t out[ZR_GPU_PHASES]);
 /* Controls GPU pass timestamp queries: 0 disables pass timestamps (zero overhead during normal
  * play); N > 0 samples 1 out of every N frames. Safe from any thread. */
 void zr_gpu_set_pass_timing(uint32_t every_n_frames);
+/* Returns -1 if zr_gpu_set_pass_timing has never been called, 0 if disabled, 1 if enabled. */
+int zr_gpu_pass_timing_state(void);
 /* The time spent in the larger uploads (vertex, index and parameter streams, buffers and
  * textures, each write of at least ZR_GPU_TIMED_UPLOAD_BYTES), summed over every device since
  * the start. Running totals, read by differences. Safe from any thread. The time of a write is
@@ -1108,7 +1213,7 @@ typedef struct ZrGpuShadowDraw {
 typedef struct ZrGpuShadowReceive {
     float matrix[ZR_GPU_SHADOW_CASCADES][16];
     float texel[ZR_GPU_SHADOW_CASCADES][4];
-    float direction[4];
+    float direction[4]; /* toward the light in 0..2; bit k of lane 3 is 1 when cascade k has static receivers */
     float view[4];
     float fade[4]; /* and in lanes 2 and 3 how far below its caster's ground a receiver keeps the whole
                     * shadow and the length over which it fades out below that */
@@ -1148,6 +1253,16 @@ void zr_gpu_shadow_draw(ZrGpuDevice *d, ZrGpuBuffer *vertices, ZrGpuBuffer *indi
  * side), which the lit draws read to skip the filter where no caster lies in front of a pixel. After
  * the depth passes of those layers. */
 void zr_gpu_shadow_tiles(ZrGpuDevice *d, ZrGpuShadowMap *map, int layers);
+/* A depth-only pass into one layer of the map's first-static-receiver depth buffer, cleared to the
+ * far side. Records the nearest opaque static-map surface behind the dynamic casters so dynamic
+ * shadows do not pass through solid map geometry (benches, tables, walls) onto surfaces behind it.
+ * Must run after zr_gpu_shadow_tiles. Ended by zr_gpu_pass_end. */
+void zr_gpu_shadow_receiver_pass_begin(ZrGpuDevice *d, ZrGpuShadowMap *map, int layer);
+/* Draws a static-map receiver mesh into the open receiver depth pass using a draw record of
+ * zr_gpu_shadow_casters. */
+void zr_gpu_shadow_receiver_draw(ZrGpuDevice *d, ZrGpuBuffer *vertices, ZrGpuBuffer *indices, uint32_t first_index,
+                                 uint32_t count, int32_t base_vertex, uint32_t draw, ZrGpuTexture *alpha_texture,
+                                 int sampler);
 /* The map and its parameters that the lit draws read from now on, through every flush, until the
  * next call, or null for none. */
 void zr_gpu_shadow_receive(ZrGpuDevice *d, ZrGpuShadowMap *map, const ZrGpuShadowReceive *receive);

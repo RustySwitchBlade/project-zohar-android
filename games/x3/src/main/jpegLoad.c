@@ -1,5 +1,8 @@
 #include "common.h"
 
+#include <stdlib.h>
+#include <string.h>
+
 #include "main/xglCdReadQueue.h"
 #include "main/xgl_jpeg.h"
 #include "main/xglDirectQueueRecords.h"
@@ -29,6 +32,114 @@ typedef struct JpegDecodeState {
 static JpegImageSize gJpegImageSize = {212, 144};
 static JpegDecodeState gJpegDecodeState;
 
+/* 48-slot LRU decoded RGBA cache keyed by path and image dimensions so Database / Event Theater
+ * revisits avoid redundant CD reads and JPEG decodes. Freed cleanly in x3_jpegBuffersFree(). */
+#define JPEG_LRU_SLOTS 48
+#define JPEG_LRU_PATH_MAX 128
+
+typedef struct JpegLruSlot {
+    char path[JPEG_LRU_PATH_MAX];
+    s32 width;
+    s32 height;
+    u32 byteSize;
+    u64 usedTick;
+    u8 *rgba;
+} JpegLruSlot;
+
+static JpegLruSlot gJpegLruCache[JPEG_LRU_SLOTS];
+static u64 gJpegLruTick;
+
+static s32 jpegWideBufferBytes(void) {
+    s32 wideBytes = (gJpegImageSize.width * gJpegImageSize.height) << 2;
+    s32 biased = wideBytes + 0x7FF;
+    s32 rounded = biased < 0 ? wideBytes + 0xFFE : biased;
+
+    return (rounded >> 0xB) << 0xB;
+}
+
+static int jpegLruLookup(const char *path, void *outBuffer, s32 byteSize) {
+    int i;
+
+    if (path == 0 || path[0] == '\0' || outBuffer == 0 || byteSize <= 0) {
+        return 0;
+    }
+    for (i = 0; i < JPEG_LRU_SLOTS; i++) {
+        JpegLruSlot *slot = &gJpegLruCache[i];
+
+        if (slot->rgba != 0 && slot->width == gJpegImageSize.width && slot->height == gJpegImageSize.height &&
+            slot->byteSize == (u32)byteSize && strcmp(slot->path, path) == 0) {
+            memcpy(outBuffer, slot->rgba, (size_t)byteSize);
+            slot->usedTick = ++gJpegLruTick;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void jpegLruStore(const char *path, const void *rgbaBuffer, s32 byteSize) {
+    int i;
+    int target = -1;
+    u64 oldestTick = (u64)-1;
+    JpegLruSlot *slot;
+    size_t pathLen;
+
+    if (path == 0 || path[0] == '\0' || rgbaBuffer == 0 || byteSize <= 0) {
+        return;
+    }
+    pathLen = strlen(path);
+    if (pathLen >= JPEG_LRU_PATH_MAX) {
+        return;
+    }
+    for (i = 0; i < JPEG_LRU_SLOTS; i++) {
+        if (gJpegLruCache[i].rgba != 0 && gJpegLruCache[i].width == gJpegImageSize.width &&
+            gJpegLruCache[i].height == gJpegImageSize.height && strcmp(gJpegLruCache[i].path, path) == 0) {
+            target = i;
+            break;
+        }
+        if (gJpegLruCache[i].rgba == 0) {
+            if (target < 0) {
+                target = i;
+            }
+        } else if (gJpegLruCache[i].usedTick < oldestTick) {
+            oldestTick = gJpegLruCache[i].usedTick;
+            if (target < 0 || gJpegLruCache[target].rgba != 0) {
+                target = i;
+            }
+        }
+    }
+    if (target < 0) {
+        target = 0;
+    }
+    slot = &gJpegLruCache[target];
+    if (slot->rgba == 0 || slot->byteSize != (u32)byteSize) {
+        free(slot->rgba);
+        slot->rgba = malloc((size_t)byteSize);
+        if (slot->rgba == 0) {
+            slot->path[0] = '\0';
+            slot->byteSize = 0;
+            return;
+        }
+        slot->byteSize = (u32)byteSize;
+    }
+    memcpy(slot->path, path, pathLen + 1);
+    slot->width = gJpegImageSize.width;
+    slot->height = gJpegImageSize.height;
+    slot->usedTick = ++gJpegLruTick;
+    memcpy(slot->rgba, rgbaBuffer, (size_t)byteSize);
+}
+
+static void jpegLruClear(void) {
+    int i;
+
+    for (i = 0; i < JPEG_LRU_SLOTS; i++) {
+        free(gJpegLruCache[i].rgba);
+        gJpegLruCache[i].rgba = 0;
+        gJpegLruCache[i].path[0] = '\0';
+        gJpegLruCache[i].byteSize = 0;
+        gJpegLruCache[i].usedTick = 0;
+    }
+}
+
 /* Allocates the two decode buffers for the image size, each rounded up to 0x800 bytes. */
 void x3_jpegBuffersAlloc(void) {
     JpegImageSize *imageSize = &gJpegImageSize;
@@ -39,6 +150,7 @@ void x3_jpegBuffersAlloc(void) {
     s32 biased;
     s32 rounded;
 
+    jpegLruClear();
     pixelCount = imageSize->width * imageSize->height;
     biased = pixelCount + 0x7FF;
     rounded = biased;
@@ -64,8 +176,12 @@ s32 x3_jpegLoadSync(const char *path) {
     s32 pixelCount;
     s32 biased;
     s32 rounded;
+    s32 wideBytes = jpegWideBufferBytes();
     s32 readResult;
 
+    if (jpegLruLookup(path, gJpegDecodeState.wideBuffer, wideBytes)) {
+        return 1;
+    }
     pixelCount = gJpegImageSize.width * gJpegImageSize.height;
     biased = pixelCount + 0x7FF;
     rounded = biased;
@@ -73,13 +189,7 @@ s32 x3_jpegLoadSync(const char *path) {
         rounded = pixelCount + 0xFFE;
     }
     memset(gJpegDecodeState.pixelBuffer, 0, (rounded >> 0xB) << 0xB);
-    pixelCount = (gJpegImageSize.width * gJpegImageSize.height) << 2;
-    biased = pixelCount + 0x7FF;
-    rounded = biased;
-    if (biased < 0) {
-        rounded = pixelCount + 0xFFE;
-    }
-    memset(gJpegDecodeState.wideBuffer, 0, (rounded >> 0xB) << 0xB);
+    memset(gJpegDecodeState.wideBuffer, 0, wideBytes);
     x3_xglCdFileRequestClear(&request);
     request.path = path;
     request.fileBuffer = gJpegDecodeState.pixelBuffer;
@@ -94,6 +204,9 @@ s32 x3_jpegLoadSync(const char *path) {
     decodeArgs.jpegBytes = (u8 *)gJpegDecodeState.pixelBuffer;
     decodeArgs.decodedBuffer = (u8 *)gJpegDecodeState.wideBuffer;
     x3_xglJpegDecode(&decodeArgs);
+    if (readResult != 0) {
+        jpegLruStore(path, gJpegDecodeState.wideBuffer, wideBytes);
+    }
     return readResult;
 }
 
@@ -131,8 +244,14 @@ s32 x3_jpegLoadAsync(const char *path) {
     s32 pixelCount;
     s32 biased;
     s32 rounded;
+    s32 wideBytes = jpegWideBufferBytes();
     s32 readResult;
 
+    if (jpegLruLookup(path, gJpegDecodeState.wideBuffer, wideBytes)) {
+        gJpegDecodeState.pollResult = 1;
+        gJpegDecodeState.decodeStage = 2;
+        return 1;
+    }
     pixelCount = gJpegImageSize.width * gJpegImageSize.height;
     biased = pixelCount + 0x7FF;
     rounded = biased;
@@ -140,13 +259,7 @@ s32 x3_jpegLoadAsync(const char *path) {
         rounded = pixelCount + 0xFFE;
     }
     memset(gJpegDecodeState.pixelBuffer, 0, (rounded >> 0xB) << 0xB);
-    pixelCount = (gJpegImageSize.width * gJpegImageSize.height) << 2;
-    biased = pixelCount + 0x7FF;
-    rounded = biased;
-    if (biased < 0) {
-        rounded = pixelCount + 0xFFE;
-    }
-    memset(gJpegDecodeState.wideBuffer, 0, (rounded >> 0xB) << 0xB);
+    memset(gJpegDecodeState.wideBuffer, 0, wideBytes);
     gJpegDecodeState.decodeStage = 0;
     x3_xglCdFileRequestClear(&request);
     request.path = path;
@@ -157,13 +270,17 @@ s32 x3_jpegLoadAsync(const char *path) {
     request.channel = 0;
     readResult = x3_xglCdReadRecordPrepare(&request);
     x3_xglCdWaitQueueDrain(0, 0, 0);
+    if (readResult != 0 && gJpegDecodeState.decodeStage == 2) {
+        jpegLruStore(path, gJpegDecodeState.wideBuffer, wideBytes);
+    }
     return readResult;
 }
 
-/* Frees the two decode buffers. */
+/* Frees the two decode buffers and releases cached decoded images. */
 void x3_jpegBuffersFree(void) {
     JpegDecodeState *decodeState = &gJpegDecodeState;
 
+    jpegLruClear();
     x3_memPoolFree(decodeState->pixelBuffer);
     x3_memPoolFree(decodeState->wideBuffer);
 }

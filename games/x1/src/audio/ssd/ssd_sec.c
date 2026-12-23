@@ -68,12 +68,17 @@ int x1_ssd_SsdAddEffectData(SsdEffectData *effect) {
             return effect->file_id;
         size = effect->size;
         effect = x1_SsdNewPtr(size);
+        if (effect == 0) {
+            x1_SsdErrorProc(SSD_ERROR_NO_MEMORY, x1_SsdPtrToOffset(source));
+            return -1;
+        }
         x1_SsdMemoryCopy(effect, source, size);
         error = SSD_ERROR_BAD_EFFECT_DATA;
         if (effect->magic == SSD_EFFECT_DATA_SIGNATURE) {
             x1_SsdLinkEffectSet(effect);
             return effect->file_id;
         }
+        x1_SsdDisposePtr(effect);
     }
     x1_SsdErrorProc(error, x1_SsdPtrToOffset(effect));
     return -1;
@@ -345,7 +350,7 @@ SsdTrack *x1_SsdPlayWaveEffectNormal(SsdEffectPlayParam *play) {
     }
     sample_index = play->start_track;
     invalid_sample = 1;
-    if (bank->sample_count >= sample_index) {
+    if (sample_index >= 0 && sample_index < bank->sample_count) {
         SsdWaveSample *sample = bank->samples + sample_index;
         invalid_sample = sample->volume == 0;
     }

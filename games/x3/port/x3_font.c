@@ -1,9 +1,12 @@
 /* The glyph and mark sheets of the loaded font, see x3_font.h. */
 #include "x3_font.h"
 
+#include "x3_files.h"
 #include "x3_picture.h"
 #include "x3_release.h"
+#include "zohar/zfs.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,27 +16,53 @@ static const char *font_twin_path(void) {
     return x3_release_is_japanese() ? FONT_TWIN_PATH_JP : FONT_TWIN_PATH_US;
 }
 #define FONT_MARK_PLANE_OFFSET 0x78400
+#define FONT_TOTAL_BYTES 0x78C00
 #define FONT_MARK_WIDTH 512
 #define FONT_MARK_HEIGHT 32
 #define FONT_SHEET_WIDTH (X3_FONT_CELL_WIDTH * X3_FONT_SHEET_COLUMNS)
 #define FONT_SHEET_HEIGHT (X3_FONT_CELL_HEIGHT * (X3_FONT_GLYPH_COUNT / X3_FONT_SHEET_COLUMNS))
+#define FONT_UNPADDED_WIDTH (X3_FONT_GLYPH_WIDTH * X3_FONT_SHEET_COLUMNS)
+#define FONT_UNPADDED_HEIGHT (X3_FONT_GLYPH_HEIGHT * (X3_FONT_GLYPH_COUNT / X3_FONT_SHEET_COLUMNS))
 #define FONT_GLYPH_BYTES (X3_FONT_GLYPH_WIDTH * X3_FONT_GLYPH_HEIGHT)
 
 static struct {
     const unsigned char *bytes;
+    ZfsSystem *files;
+    unsigned char key[16];
+    int key_valid;
     unsigned int colors[4];
     int colors_set;
     ZrImage *glyph_image[4];
+    uint64_t glyph_gen[4];
     ZrImage *mark_image;
+    uint64_t mark_gen;
     char keys[5];            /* the owner keys of the images: one per palette sheet, then the marks */
     unsigned int generation; /* counts the changes of the bytes and the colours */
 } built;
 
 void x3_font_bytes_set(const unsigned char *font_bytes) {
+    unsigned char key[16];
+    ZfsSystem *files = x3_files_system();
+
+    if (font_bytes != 0) {
+        zfs_content_key(font_bytes, FONT_TOTAL_BYTES, key);
+        if (built.bytes == font_bytes && built.files == files && built.key_valid &&
+            memcmp(built.key, key, sizeof(key)) == 0)
+            return;
+        memcpy(built.key, key, sizeof(key));
+        built.key_valid = 1;
+    } else {
+        if (built.bytes == 0 && built.files == files && !built.key_valid)
+            return;
+        built.key_valid = 0;
+    }
     built.generation++;
     built.bytes = font_bytes;
+    built.files = files;
     memset(built.glyph_image, 0, sizeof(built.glyph_image));
+    memset(built.glyph_gen, 0, sizeof(built.glyph_gen));
     built.mark_image = 0;
+    built.mark_gen = 0;
 }
 
 void x3_font_colors_set(const unsigned int colors[4]) {
@@ -43,7 +72,9 @@ void x3_font_colors_set(const unsigned int colors[4]) {
     built.colors_set = 1;
     built.generation++;
     memset(built.glyph_image, 0, sizeof(built.glyph_image));
+    memset(built.glyph_gen, 0, sizeof(built.glyph_gen));
     built.mark_image = 0;
+    built.mark_gen = 0;
 }
 
 /* The default colours: white, alpha 0, 42, 85 and 128 (the original's patterns as loaded). */
@@ -76,6 +107,7 @@ static void put_color(unsigned char *out, unsigned int color) {
 
 ZrImage *x3_font_glyph_sheet(int palette, int *width, int *height) {
     ZrImage *image;
+    uint64_t image_gen;
     unsigned char *rgba;
     int glyph, x, y;
 
@@ -87,23 +119,22 @@ ZrImage *x3_font_glyph_sheet(int palette, int *width, int *height) {
         return 0;
     *width = FONT_SHEET_WIDTH;
     *height = FONT_SHEET_HEIGHT;
-    if (built.glyph_image[palette] == image)
+    image_gen = x3_picture_image_generation(&built.keys[palette]);
+    if (image_gen != 0 && built.glyph_image[palette] == image && built.glyph_gen[palette] == image_gen)
         return image;
-    rgba = malloc((size_t)FONT_SHEET_WIDTH * FONT_SHEET_HEIGHT * 4);
+    rgba = malloc((size_t)FONT_UNPADDED_WIDTH * FONT_UNPADDED_HEIGHT * 4);
     if (!rgba)
         return 0;
     for (glyph = 0; glyph < X3_FONT_GLYPH_COUNT; glyph++) {
         const unsigned char *texels = built.bytes + (size_t)glyph * FONT_GLYPH_BYTES;
-        int cell_x = (glyph % X3_FONT_SHEET_COLUMNS) * X3_FONT_CELL_WIDTH;
-        int cell_y = (glyph / X3_FONT_SHEET_COLUMNS) * X3_FONT_CELL_HEIGHT;
+        int cell_x = (glyph % X3_FONT_SHEET_COLUMNS) * X3_FONT_GLYPH_WIDTH;
+        int cell_y = (glyph / X3_FONT_SHEET_COLUMNS) * X3_FONT_GLYPH_HEIGHT;
 
-        for (y = 0; y < X3_FONT_CELL_HEIGHT; y++) {
-            int source_y = y - 1 < 0 ? 0 : (y - 1 >= X3_FONT_GLYPH_HEIGHT ? X3_FONT_GLYPH_HEIGHT - 1 : y - 1);
-            unsigned char *row = rgba + ((size_t)(cell_y + y) * FONT_SHEET_WIDTH + cell_x) * 4;
+        for (y = 0; y < X3_FONT_GLYPH_HEIGHT; y++) {
+            unsigned char *row = rgba + ((size_t)(cell_y + y) * FONT_UNPADDED_WIDTH + cell_x) * 4;
 
-            for (x = 0; x < X3_FONT_CELL_WIDTH; x++) {
-                int source_x = x - 1 < 0 ? 0 : (x - 1 >= X3_FONT_GLYPH_WIDTH ? X3_FONT_GLYPH_WIDTH - 1 : x - 1);
-                unsigned int level = (texels[source_y * X3_FONT_GLYPH_WIDTH + source_x] >> (2 * palette)) & 3;
+            for (x = 0; x < X3_FONT_GLYPH_WIDTH; x++) {
+                unsigned int level = (texels[y * X3_FONT_GLYPH_WIDTH + x] >> (2 * palette)) & 3;
 
                 put_color(row + x * 4, built.colors[level]);
             }
@@ -115,10 +146,12 @@ ZrImage *x3_font_glyph_sheet(int palette, int *width, int *height) {
         twin.path = font_twin_path();
         twin.index = palette;
         twin.window = "font glyph sheet";
-        zr_image_update_twin(image, rgba, &twin);
+        zr_image_update_twin_padded(image, rgba, X3_FONT_SHEET_COLUMNS, X3_FONT_GLYPH_COUNT / X3_FONT_SHEET_COLUMNS,
+                                    X3_FONT_GLYPH_WIDTH, X3_FONT_GLYPH_HEIGHT, 1, &twin);
     }
     free(rgba);
     built.glyph_image[palette] = image;
+    built.glyph_gen[palette] = image_gen;
     return image;
 }
 
@@ -130,6 +163,7 @@ void x3_font_glyph_origin(int index, int *u, int *v) {
 
 ZrImage *x3_font_mark_sheet(int *width, int *height) {
     ZrImage *image;
+    uint64_t image_gen;
     unsigned char *rgba;
     int i;
 
@@ -141,7 +175,8 @@ ZrImage *x3_font_mark_sheet(int *width, int *height) {
         return 0;
     *width = FONT_MARK_WIDTH;
     *height = FONT_MARK_HEIGHT;
-    if (built.mark_image == image)
+    image_gen = x3_picture_image_generation(&built.keys[4]);
+    if (image_gen != 0 && built.mark_image == image && built.mark_gen == image_gen)
         return image;
     rgba = malloc((size_t)FONT_MARK_WIDTH * FONT_MARK_HEIGHT * 4);
     if (!rgba)
@@ -162,5 +197,6 @@ ZrImage *x3_font_mark_sheet(int *width, int *height) {
     }
     free(rgba);
     built.mark_image = image;
+    built.mark_gen = image_gen;
     return image;
 }

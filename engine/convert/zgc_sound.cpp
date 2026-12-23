@@ -252,18 +252,47 @@ void adpcm_encode_block(const int16_t *in, uint8_t flags, AdpcmHistory &history,
 void adpcm_encode_keeping(const int16_t *channel, size_t blocks, const uint8_t *flags, const uint8_t *original,
                           size_t original_blocks, const int16_t *original_pcm, std::vector<uint8_t> &out) {
     AdpcmHistory history;
-    int16_t decoded[kAdpcmBlockSamples];
+    int16_t decoded[kAdpcmBlockSamples], reencoded[kAdpcmBlockSamples];
     out.reserve(out.size() + blocks * kAdpcmBlockBytes);
     for (size_t i = 0; i < blocks; i++) {
         const int16_t *in = channel + i * kAdpcmBlockSamples;
         uint8_t block[kAdpcmBlockBytes];
+        bool kept = false;
         if (i < original_blocks && original[i * kAdpcmBlockBytes + 1] == flags[i] &&
             std::memcmp(original_pcm + i * kAdpcmBlockSamples, in, sizeof(decoded)) == 0) {
-            std::memcpy(block, original + i * kAdpcmBlockBytes, kAdpcmBlockBytes);
-            adpcm_decode_block(block, decoded, history);
-        } else {
-            adpcm_encode_block(in, flags[i], history, block);
+            const uint8_t *orig = original + i * kAdpcmBlockBytes;
+            AdpcmHistory keep_history = history;
+            adpcm_decode_block(orig, decoded, keep_history);
+            int64_t keep_error = 0;
+            for (size_t s = 0; s < kAdpcmBlockSamples; s++) {
+                const int64_t diff = static_cast<int64_t>(decoded[s]) - in[s];
+                keep_error += diff * diff;
+            }
+            if (keep_error == 0) {
+                std::memcpy(block, orig, kAdpcmBlockBytes);
+                history = keep_history;
+                kept = true;
+            } else {
+                AdpcmHistory enc_history = history;
+                adpcm_encode_block(in, flags[i], enc_history, block);
+                AdpcmHistory check_history = history;
+                adpcm_decode_block(block, reencoded, check_history);
+                int64_t enc_error = 0;
+                for (size_t s = 0; s < kAdpcmBlockSamples; s++) {
+                    const int64_t diff = static_cast<int64_t>(reencoded[s]) - in[s];
+                    enc_error += diff * diff;
+                }
+                if (keep_error <= enc_error) {
+                    std::memcpy(block, orig, kAdpcmBlockBytes);
+                    history = keep_history;
+                } else {
+                    history = enc_history;
+                }
+                kept = true;
+            }
         }
+        if (!kept)
+            adpcm_encode_block(in, flags[i], history, block);
         out.insert(out.end(), block, block + kAdpcmBlockBytes);
     }
 }
@@ -390,7 +419,7 @@ void adx_coefficients(int cutoff, uint32_t rate, int16_t out[2]) {
 }
 
 void adx_decode_frame(const uint8_t *frame, const int16_t coefficient[2], int16_t history[2], int16_t *out) {
-    const int scale = frame[0] << 8 | frame[1];
+    const int scale = ((frame[0] << 8 | frame[1]) & 0x1FFF) + 1;
     int last = history[0], before = history[1];
     for (size_t i = 0; i < kAdxFrameSamples; i++) {
         const int byte = frame[2 + i / 2];
@@ -445,20 +474,21 @@ void adx_encode_frame(const int16_t *in, const int16_t coefficient[2], int16_t h
         before = last;
         last = in[i];
     }
-    const int guess = (largest + 6) / 7;
+    const int guess = std::clamp((largest + 6) / 7, 1, 0x2000);
     int best_scale = guess;
     int64_t best_error = INT64_MAX;
     for (int tenth = 5; tenth <= 20; tenth++) {
-        const int scale = std::clamp(guess * tenth / 10, 0, 0x7FFF);
+        const int scale = std::clamp(guess * tenth / 10, 1, 0x2000);
         const int64_t error = adx_try(in, coefficient, history, scale, nullptr, nullptr);
         if (error < best_error) {
             best_error = error;
             best_scale = scale;
         }
     }
+    const int raw_scale = best_scale - 1;
     std::memset(out, 0, kAdxFrameBytes);
-    out[0] = static_cast<uint8_t>(best_scale >> 8);
-    out[1] = static_cast<uint8_t>(best_scale);
+    out[0] = static_cast<uint8_t>(raw_scale >> 8);
+    out[1] = static_cast<uint8_t>(raw_scale & 0xFF);
     adx_try(in, coefficient, history, best_scale, out, history);
 }
 

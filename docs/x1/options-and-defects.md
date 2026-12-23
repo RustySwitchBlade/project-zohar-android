@@ -20,18 +20,19 @@ The two options for the developer tools are not fixes of defects. They follow th
 
 ## The options
 
-The module registers four settings, all booleans, in `games/x1/port/x1_options.c`:
+The module registers five settings, all booleans, in `games/x1/port/x1_options.c`:
 
 | Key | Default | Applies | Effect when on |
 | --- | --- | --- | --- |
 | `game.x1.limit.battle_file_areas` | false | at restart | Every model area of a battle has room for the largest model on the disc, and every motion area for the largest motion pack, so no file overwrites another. Battles that stop on the console because of an overlap go on (entry D1) |
 | `game.x1.fix.card_attack_palette` | false | when the card game starts | The second file of the card game's direct attack effect no longer overwrites the end of the first, so the last picture of the effect's first part keeps its own colours (entry C1) |
+| `game.x1.fix.utic_card_question` | false | the next time the question opens | On a return visit to the U-TIC battleship, the question whether to use the U-TIC Card closes and asks Yes or No, as on the first visit. Without it the question never closes and the game cannot go on (entry C2). A question that already stands on the screen stays |
 | `game.x1.debug.menus` | false | when a session starts | Opens the game's own developer tools: the font's debug text, the field debug menu on Select and the script debug menu on R3. The game argument `debug=1` does the same for one run, and `debug=0` turns them off for one run |
 | `game.x1.debug.english` | false | at once | Shows the labels of the developer tools in English instead of Japanese. Changes nothing else |
 
 The battle's file areas are laid out once per run, on their first use, and kept for the run. That is why the first option applies at restart. The card game reads its files each time a match starts. The developer tools are switched when a session starts, before the game arguments, which override them. The two debug options are described in [Debug tools of Episode I](debug-tools.md).
 
-Each option carries a description in English that says what the original does and what the option changes, and a description key `settings.<key>` under which a language file translates it (`app/lang/es.toml` holds all four).
+Each option carries a description in English that says what the original does and what the option changes, and a description key `settings.<key>` under which a language file translates it (`app/lang/es.toml` holds all five).
 
 ### The interface in code
 
@@ -70,6 +71,7 @@ Examples of the classes:
 
 - **D1, battle file areas of fixed size.** The original reads a battle's models and motions into areas of fixed size that lie one behind the other. A few files on the disc are larger than their area and run into the next one, where a file loaded later overwrites their end. Some battles then cannot go on: in one, the boss's attack never reaches its hit frame because its motion timing was overwritten. The game module lays the areas out as one block at the original's offsets, so the same files overlap and the same battles stop, unless the option raises the areas.
 - **C1, the card game's attack effect files overlap.** One file is read 0x380 bytes before the end of another, and the end of a palette is lost. The game module copies the overwritten bytes over by default, so the picture shows as on the console (see [Minigames](minigames.md)).
+- **C2, the U-TIC Card question of a return visit never closes.** The script of the return visit leaves out the wait for a button and the close that end the question on the first visit. `x1_utic_question_printed`, called by `Window.print(String[], int)`, knows the question by the script method that prints it, not by its text, so the Japanese release and translations are covered. It prints the missing end when the option is on and reports the defect when it is off.
 - **B1, scenes whose resource script loads a motion that is not on the disc.** Three rooms of cut content name a motion the disc does not hold. On the console the slot after it got no address and a map was read to address 0. The game module does not load that slot and reports it. The rooms stay as broken as on the console, since making them appear would invent data.
 - **B5, script integer division by zero.** The console's processor does not trap and gives a fixed quotient. The host would trap. The game module computes the console's results, so the scripts see the same values.
 - **B11, over-reads and overflows bounded without an observable result.** One entry gathers sites that read past a table or write past a buffer where nothing visible depends on the result: each is bounded at its site.

@@ -19,9 +19,11 @@
  * on each side at the centre. In mono output both sides take the centre.
  *
  * Pitch. The voice starts from the sample's pitch value. A key that follows the note moves it by
- * the distance of the note from the sample's root key; the coarse tune adds semitones, the fine
- * tune 1/64 semitone each; pitch bend adds up to its range in semitones (2 at the start) and
- * modulation a vibrato of up to half a semitone at 5.5 Hz. */
+ * the distance of the note from the sample's root key; the sample's fine tune is subtracted, the
+ * layer's coarse tune adds semitones, the layer's and channel's fine tune add 1/64 semitone each;
+ * portamento glides from the channel's last note, pitch bend adds up to its range in semitones
+ * (2 at the start, clamped to 24), and modulation adds a vibrato of up to ±2 semitones at the
+ * channel's LFO frequency. */
 #include "x2_sound_internal.h"
 
 #include "zohar/zlog.h"
@@ -35,22 +37,29 @@ X2SndState x2_snd;
 #define PAN_CENTRE 64
 #define BEND_CENTRE 0x2000
 #define BEND_RANGE_DEFAULT 2
-#define PRIORITY_DEFAULT 64
+#define BEND_RANGE_MAX 24
+#define PRIORITY_DEFAULT 0 /* 0 = highest priority, 127 = lowest */
 #define VOICE_VOLUME_FULL 0x3FFF
 #define REVERB_DEPTH_FULL 0x7FFF
 #define TUNE_STEPS_PER_SEMITONE 64
 #define TUNE_STEPS_PER_OCTAVE (12 * TUNE_STEPS_PER_SEMITONE)
-#define VIBRATO_RATE_HZ 5.5
-#define VIBRATO_DEPTH_STEPS 32 /* half a semitone at modulation 127 */
+#define MOD_RANGE_DEFAULT 2 /* ±2 semitones at modulation 127 */
+#define LFO_FREQ_DEFAULT 63 /* ~5.05 Hz: 63^2 / 65536 per 12 ms */
+#define LFO_PHASE_SCALE (ZA_OUTPUT_RATE * 12u / 1000u)
+#define LFO_PHASE_PERIOD (65536u * LFO_PHASE_SCALE)
+#define ADSR2_FAST_RELEASE 0x0026u /* exponential release shift 6 (ChannelAllSoundOff) */
 #define PARAMETER_NONE 0x7F
 
 /* Controllers. */
 #define CC_BANK 0
 #define CC_MODULATION 1
+#define CC_PORTAMENTO 5
 #define CC_DATA_ENTRY 6
 #define CC_VOLUME 7
 #define CC_PAN 10
 #define CC_EXPRESSION 11
+#define CC_FINE_TUNE 19
+#define CC_LFO_FREQ 27
 #define CC_REVERB 91
 #define CC_NRPN_LSB 98
 #define CC_NRPN_MSB 99
@@ -59,10 +68,11 @@ X2SndState x2_snd;
 #define CC_ALL_SOUND_OFF 120
 #define CC_ALL_NOTES_OFF 123
 
-/* The parameters of the effect unit, as the songs number them (non-registered, MSB/LSB). */
+/* The parameters of the effect units (non-registered, MSB/LSB). High nibble of LSB selects FX 0
+ * (Core 0) or FX 1 (Core 1): 2/0 & 2/16 mode, 3/0 & 3/16 volume, 3/1 & 3/17 pan, 3/2 & 3/18 delay,
+ * 3/3 & 3/19 feedback. */
 #define FX_PARAMETER_MODE_MSB 2
 #define FX_PARAMETER_MSB 3
-#define FX_PARAMETER_BASE_LSB 16 /* 2/16 mode, 3/16 depth, 3/17 pan, 3/18 delay, 3/19 feedback */
 
 static int log_channel(void) {
     static int channel = -1;
@@ -111,32 +121,73 @@ static double level_curve(int level) {
     return x * x;
 }
 
+/* Quarter-circle pan curve (PanCurve table: cos and sin, 0.7071 each at the centre). In mono
+ * output both sides take the centre. */
+static void pan_weights(int pan, double *left, double *right) {
+    int p = x2_snd.stereo ? clamp_int(pan, 0, LEVEL_MAX) : PAN_CENTRE;
+    double angle = (p <= 1 ? 0.0 : (p - 1) / (double)(LEVEL_MAX - 1)) * (3.14159265358979323846 / 2.0);
+
+    *left = cos(angle);
+    *right = sin(angle);
+}
+
 static void voice_levels(const X2SndVoice *v, int16_t *left, int16_t *right) {
     const X2SndChannel *ch = &x2_snd.units[v->unit].channels[v->channel];
     double level = VOICE_VOLUME_FULL * level_curve(v->layer_volume) * level_curve(v->velocity) *
                    level_curve(v->program_volume) * level_curve(ch->volume) * level_curve(ch->expression) *
                    level_curve(x2_snd.units[v->unit].volume);
-    /* The pan of the layer, the channel and the unit (64) add; 0 and 1 are all left, 127 all right. In
-     * mono output the driver takes the centre. The two sides share the level with the angle of a
-     * quarter circle (the PanCurve table: cos and sin, 0.7071 each at the centre). */
-    int pan = x2_snd.stereo ? clamp_int(v->layer_pan + ch->pan - PAN_CENTRE, 0, LEVEL_MAX) : PAN_CENTRE;
-    double angle = (pan <= 1 ? 0 : (pan - 1) / (double)(LEVEL_MAX - 1)) * (3.14159265358979323846 / 2);
+    double pan_left;
+    double pan_right;
 
-    *left = (int16_t)(level * cos(angle));
-    *right = (int16_t)(level * sin(angle));
+    pan_weights(v->layer_pan + ch->pan - PAN_CENTRE, &pan_left, &pan_right);
+    *left = (int16_t)(level * pan_left);
+    *right = (int16_t)(level * pan_right);
+}
+
+static int32_t lfo_wave_sample(uint8_t wave_type, uint16_t phase) {
+    switch (wave_type) {
+    case 0: /* sawtooth */
+        return (int16_t)phase;
+    case 1: { /* reverse sawtooth */
+        int32_t v = -(int32_t)(int16_t)phase;
+
+        return v > 32767 ? 32767 : v;
+    }
+    case 2: /* square */
+        return (phase & 0x8000u) ? -32768 : 32767;
+    case 3: /* triangle */
+        if (phase < 0x4000u)
+            return (int32_t)phase * 2;
+        if (phase < 0xC000u) {
+            int32_t v = 65536 - (int32_t)phase * 2;
+
+            return v > 32767 ? 32767 : v;
+        }
+        return (int32_t)phase * 2 - 131072;
+    case 4: /* parabolic / sine */
+    default: {
+        int32_t u = (int32_t)(phase & 0x7FFFu);
+        int32_t y = (int32_t)(((int64_t)u * (32768 - u)) >> 13);
+
+        if (y > 32767)
+            y = 32767;
+        return (phase & 0x8000u) ? -y : y;
+    }
+    }
 }
 
 static uint16_t voice_pitch(const X2SndVoice *v) {
     const X2SndChannel *ch = &x2_snd.units[v->unit].channels[v->channel];
-    double steps = v->tune;
+    double steps = v->tune + ch->fine_tune + v->porta_offset;
     double pitch;
 
     steps += (double)((int)ch->bend - BEND_CENTRE) * ch->bend_range * TUNE_STEPS_PER_SEMITONE / BEND_CENTRE;
     if (ch->modulation != 0) {
-        double seconds = (double)x2_snd.lfo_frames / ZA_OUTPUT_RATE;
+        uint16_t phase = (uint16_t)((v->lfo_phase / LFO_PHASE_SCALE) & 0xFFFFu);
+        int32_t wave = lfo_wave_sample(v->lfo_wave & 0x7Fu, phase);
+        int32_t mod_256 = (wave * (MOD_RANGE_DEFAULT * ((int32_t)ch->modulation << 1))) >> 15;
 
-        steps += sin(2.0 * 3.14159265358979323846 * VIBRATO_RATE_HZ * seconds) * VIBRATO_DEPTH_STEPS *
-                 ch->modulation / LEVEL_MAX;
+        steps += (double)mod_256 * (TUNE_STEPS_PER_SEMITONE / 256.0);
     }
     pitch = v->sample_pitch * exp2(steps / TUNE_STEPS_PER_OCTAVE);
     if (pitch > ZA_PITCH_MAX)
@@ -180,6 +231,10 @@ static void voice_apply_reverb(int voice) {
         switches_apply(core);
 }
 
+static double tick_ms(void) {
+    return 1000.0 * X2_SND_TICK_FRAMES / ZA_OUTPUT_RATE;
+}
+
 /* Silences a voice at once: its volume goes to 0 and it is released. */
 static void voice_silence(int voice) {
     ZaVoiceParams params;
@@ -188,46 +243,53 @@ static void voice_silence(int voice) {
     za_voice_set(x2_snd.bank, voice, &params, ZA_VOICE_VOLUME_LEFT | ZA_VOICE_VOLUME_RIGHT);
     za_voice_key(x2_snd.bank, 0, (uint64_t)1 << voice);
     x2_snd.voices[voice].held = false;
+    x2_snd.voices[voice].released = false;
     x2_snd.voices[voice].used = false;
     voice_apply_reverb(voice);
 }
 
 static void voice_release(int voice) {
-    x2_snd.voices[voice].held = false;
+    X2SndVoice *v = &x2_snd.voices[voice];
+
+    v->held = false;
+    v->released = true;
     za_voice_key(x2_snd.bank, 0, (uint64_t)1 << voice);
 }
 
-/* Takes a voice for a note of the given priority: an idle voice first, else the one of the lowest
- * priority not above it, released voices before held ones and the oldest among equals. -1 when
- * every voice plays at a higher priority. */
-static int voice_allocate(int priority) {
-    int best = -1;
+/* Releases a voice with KORGIVAG's fast exponential release rate (0x26 in ADSR2 low 6 bits). */
+static void voice_fast_release(int voice) {
+    X2SndVoice *v = &x2_snd.voices[voice];
+    ZaVoiceParams params;
+
+    memset(&params, 0, sizeof(params));
+    v->envelope2 = (uint16_t)((v->envelope2 & ~0x003Fu) | ADSR2_FAST_RELEASE);
+    params.envelope2 = v->envelope2;
+    za_voice_set(x2_snd.bank, voice, &params, ZA_VOICE_ENVELOPE2);
+    voice_release(voice);
+}
+
+/* Takes a voice from the target core's 24-voice pool: an idle voice first, otherwise always steals
+ * the lowest-priority voice (largest (priority << 8) | (released ? 0x80 : 0), oldest among ties). */
+static int voice_allocate(int core) {
+    int first = core * ZA_VOICES_PER_CORE;
+    int end = first + ZA_VOICES_PER_CORE;
+    int best = first;
     int voice;
 
-    for (voice = 0; voice < X2_SND_VOICES; voice++) {
+    for (voice = first; voice < end; voice++) {
         if (!x2_snd.voices[voice].used || !voice_active(voice)) {
             x2_snd.voices[voice].used = false;
             return voice;
         }
     }
-    for (voice = 0; voice < X2_SND_VOICES; voice++) {
+    for (voice = first + 1; voice < end; voice++) {
         const X2SndVoice *v = &x2_snd.voices[voice];
-        const X2SndVoice *b;
+        const X2SndVoice *b = &x2_snd.voices[best];
+        int v_key = ((int)v->priority << 8) | (v->released ? 0x80 : 0);
+        int b_key = ((int)b->priority << 8) | (b->released ? 0x80 : 0);
 
-        if (v->priority > priority)
-            continue;
-        if (best < 0) {
-            best = voice;
-            continue;
-        }
-        b = &x2_snd.voices[best];
-        if (v->held != b->held) {
-            if (!v->held)
-                best = voice;
-            continue;
-        }
-        if (v->priority != b->priority) {
-            if (v->priority < b->priority)
+        if (v_key != b_key) {
+            if (v_key > b_key)
                 best = voice;
             continue;
         }
@@ -237,44 +299,75 @@ static int voice_allocate(int priority) {
     return best;
 }
 
+static bool layer_playable(const X2SndBankSlot *bank, const X2SndLayer *layer, int layer_index) {
+    const X2SndSample *sample;
+
+    if (layer_index > 0 && layer->sample == 0)
+        return false;
+    if (layer->sample >= bank->sample_count)
+        return false;
+    sample = &bank->samples[layer->sample];
+    return !sample->silent && sample->size >= ZA_BLOCK_BYTES;
+}
+
+static void channel_choke(int unit, int channel, uint8_t group) {
+    int voice;
+
+    if (group == 0)
+        return;
+    for (voice = 0; voice < X2_SND_VOICES; voice++) {
+        const X2SndVoice *v = &x2_snd.voices[voice];
+
+        if (v->used && !v->released && v->unit == unit && v->channel == channel && v->group == group)
+            voice_release(voice);
+    }
+}
+
 /* Starts one layer of a key. */
 static void layer_start(int unit, int channel, int note, int velocity, int slot, const X2SndProgram *program,
-                        const X2SndLayer *layer, int layer_index, int player) {
+                        const X2SndLayer *layer, int layer_index, int player, uint32_t note_id) {
     const X2SndBankSlot *bank = &x2_snd.slots[slot];
     const X2SndChannel *ch = &x2_snd.units[unit].channels[channel];
-    const X2SndSample *sample;
+    const X2SndSample *sample = &bank->samples[layer->sample];
+    int core = (layer->mode & 1) != 0 ? 1 : 0;
     ZaVoiceParams params;
     X2SndVoice *v;
     int voice;
 
-    if (layer->sample >= bank->sample_count)
-        return;
-    sample = &bank->samples[layer->sample];
-    if (sample->silent || sample->size < ZA_BLOCK_BYTES)
-        return;
-    voice = voice_allocate(ch->priority);
-    if (voice < 0)
-        return;
+    voice = voice_allocate(core);
     v = &x2_snd.voices[voice];
     memset(v, 0, sizeof(*v));
     v->used = true;
     v->held = true;
+    v->released = false;
     v->one_shot = layer->one_shot != 0;
     v->unit = (uint8_t)unit;
     v->channel = (uint8_t)channel;
     v->note = (uint8_t)note;
     v->slot = (uint8_t)slot;
     v->layer = (uint8_t)layer_index;
+    v->group = layer->group;
     v->player = (int8_t)player;
     v->priority = ch->priority;
     v->velocity = (uint8_t)velocity;
     v->layer_volume = layer->volume;
     v->layer_pan = layer->pan;
     v->program_volume = program->volume;
+    v->lfo_wave = program->lfo_wave;
+    v->lfo_phase = (program->lfo_wave & 0x80u) != 0 ? 0u : ch->lfo_phase;
     v->sample_pitch = sample->pitch;
+    v->envelope2 = layer->envelope2;
     v->tune = (layer->key_follow != 0 ? (note - sample->root_key) * TUNE_STEPS_PER_SEMITONE : 0) +
-              layer->coarse_tune * TUNE_STEPS_PER_SEMITONE + layer->fine_tune;
+              layer->coarse_tune * TUNE_STEPS_PER_SEMITONE + layer->fine_tune - sample->fine_tune;
     v->age = x2_snd.voice_age++;
+    v->note_id = note_id;
+    if (ch->portamento > 0 && ch->last_note >= 0 && ch->last_note != note && layer->key_follow != 0) {
+        double time_ms = 10.0 + (double)ch->portamento * (double)ch->portamento * 0.25;
+        double ticks = time_ms / tick_ms();
+
+        v->porta_offset = (double)(ch->last_note - note) * TUNE_STEPS_PER_SEMITONE;
+        v->porta_step = fabs(v->porta_offset) / ticks;
+    }
 
     memset(&params, 0, sizeof(params));
     params.sample_start = sample->address;
@@ -292,11 +385,24 @@ static void layer_start(int unit, int channel, int note, int velocity, int slot,
 
 static void note_off(int unit, int channel, int note) {
     int voice;
+    int oldest = -1;
+    uint32_t target_note_id;
 
+    for (voice = 0; voice < X2_SND_VOICES; voice++) {
+        const X2SndVoice *v = &x2_snd.voices[voice];
+
+        if (!v->used || !v->held || v->unit != unit || v->channel != channel || v->note != note)
+            continue;
+        if (oldest < 0 || (int32_t)(v->age - x2_snd.voices[oldest].age) < 0)
+            oldest = voice;
+    }
+    if (oldest < 0)
+        return;
+    target_note_id = x2_snd.voices[oldest].note_id;
     for (voice = 0; voice < X2_SND_VOICES; voice++) {
         X2SndVoice *v = &x2_snd.voices[voice];
 
-        if (!v->used || !v->held || v->unit != unit || v->channel != channel || v->note != note)
+        if (!v->used || !v->held || v->note_id != target_note_id)
             continue;
         v->held = false;
         /* A one-shot key plays to its end. */
@@ -306,23 +412,18 @@ static void note_off(int unit, int channel, int note) {
 }
 
 static void note_on(int unit, int channel, int note, int velocity, int player) {
-    const X2SndChannel *ch = &x2_snd.units[unit].channels[channel];
+    X2SndChannel *ch = &x2_snd.units[unit].channels[channel];
     const X2SndBankSlot *bank;
     const X2SndProgram *program;
     const X2SndKey *key;
     uint16_t key_index;
-    int voice;
+    bool play0;
+    bool play1;
+    uint32_t note_id;
 
     if (velocity == 0) {
         note_off(unit, channel, note);
         return;
-    }
-    /* A new note cuts the same note of the same channel. */
-    for (voice = 0; voice < X2_SND_VOICES; voice++) {
-        const X2SndVoice *v = &x2_snd.voices[voice];
-
-        if (v->used && v->unit == unit && v->channel == channel && v->note == note)
-            voice_release(voice);
     }
     if (ch->bank >= X2_SND_BANK_SLOTS)
         return;
@@ -334,9 +435,20 @@ static void note_on(int unit, int channel, int note, int velocity, int player) {
     if (key_index == X2_SND_NOTE_SILENT || key_index >= bank->key_count)
         return;
     key = &bank->keys[key_index];
-    layer_start(unit, channel, note, velocity, ch->bank, program, &key->layer[0], 0, player);
-    if (key->layer[1].sample != 0)
-        layer_start(unit, channel, note, velocity, ch->bank, program, &key->layer[1], 1, player);
+    play0 = layer_playable(bank, &key->layer[0], 0);
+    play1 = layer_playable(bank, &key->layer[1], 1);
+    if (!play0 && !play1)
+        return;
+    if (play0)
+        channel_choke(unit, channel, key->layer[0].group);
+    if (play1)
+        channel_choke(unit, channel, key->layer[1].group);
+    note_id = ++x2_snd.next_note_id;
+    if (play0)
+        layer_start(unit, channel, note, velocity, ch->bank, program, &key->layer[0], 0, player, note_id);
+    if (play1)
+        layer_start(unit, channel, note, velocity, ch->bank, program, &key->layer[1], 1, player, note_id);
+    ch->last_note = (int8_t)note;
 }
 
 void x2_snd_release_player(int player) {
@@ -345,55 +457,69 @@ void x2_snd_release_player(int player) {
     for (voice = 0; voice < X2_SND_VOICES; voice++) {
         X2SndVoice *v = &x2_snd.voices[voice];
 
-        if (v->used && v->held && v->player == player) {
-            v->held = false;
-            if (!v->one_shot)
-                voice_release(voice);
-        }
+        if (v->used && v->player == player)
+            voice_fast_release(voice);
     }
 }
 
-/* ---- The effect unit ---- */
+void x2_snd_release_player_looping(int player) {
+    int voice;
 
-static void effect_apply(void) {
-    const X2SndEffect *e = &x2_snd.effect;
+    for (voice = 0; voice < X2_SND_VOICES; voice++) {
+        X2SndVoice *v = &x2_snd.voices[voice];
+
+        if (v->used && v->player == player && v->held && !v->one_shot)
+            voice_release(voice);
+    }
+}
+
+/* ---- The effect units ---- */
+
+static void effect_apply(int core) {
+    const X2SndEffect *e;
     ZaReverbParams params;
-    int32_t depth;
-    int core;
+    double level;
+    double pan_left;
+    double pan_right;
 
-    if (x2_snd.bank == NULL)
+    if (x2_snd.bank == NULL || core < 0 || core >= ZA_CORES)
         return;
+    e = &x2_snd.effects[core];
     memset(&params, 0, sizeof(params));
     params.type = e->type >= 0 && e->type < ZA_REVERB_TYPE_COUNT ? e->type : ZA_REVERB_OFF;
-    depth = (int32_t)REVERB_DEPTH_FULL * e->level * e->depth / (LEVEL_MAX * LEVEL_MAX);
-    params.depth_left = (int16_t)(e->pan <= PAN_CENTRE ? depth : depth * (LEVEL_MAX - e->pan) / (LEVEL_MAX - PAN_CENTRE));
-    params.depth_right = (int16_t)(e->pan >= PAN_CENTRE ? depth : depth * e->pan / PAN_CENTRE);
+    level = REVERB_DEPTH_FULL * level_curve(e->volume);
+    pan_weights(e->pan, &pan_left, &pan_right);
+    params.depth_left = (int16_t)(level * pan_left);
+    params.depth_right = (int16_t)(level * pan_right);
     params.delay = e->delay;
     params.feedback = e->feedback;
-    for (core = 0; core < ZA_CORES; core++) {
-        za_reverb_set(x2_snd.bank, core, &params);
-        za_reverb_enable(x2_snd.bank, core, params.type != ZA_REVERB_OFF);
-    }
+    za_reverb_set(x2_snd.bank, core, &params);
+    za_reverb_enable(x2_snd.bank, core, params.type != ZA_REVERB_OFF);
 }
 
 static void effect_parameter(int msb, int lsb, int value) {
-    X2SndEffect *e = &x2_snd.effect;
+    int fx = lsb >> 4;
+    int param = lsb & 0x0F;
+    X2SndEffect *e;
 
-    if (msb == FX_PARAMETER_MODE_MSB && lsb == FX_PARAMETER_BASE_LSB) {
+    if (fx < 0 || fx >= ZA_CORES)
+        return;
+    e = &x2_snd.effects[fx];
+    if (msb == FX_PARAMETER_MODE_MSB && param == 0) {
         if (value < ZA_REVERB_TYPE_COUNT)
             e->type = value;
-    } else if (msb == FX_PARAMETER_MSB && lsb == FX_PARAMETER_BASE_LSB) {
-        e->depth = (uint8_t)value;
-    } else if (msb == FX_PARAMETER_MSB && lsb == FX_PARAMETER_BASE_LSB + 1) {
+    } else if (msb == FX_PARAMETER_MSB && param == 0) {
+        e->volume = (uint8_t)value;
+    } else if (msb == FX_PARAMETER_MSB && param == 1) {
         e->pan = (uint8_t)value;
-    } else if (msb == FX_PARAMETER_MSB && lsb == FX_PARAMETER_BASE_LSB + 2) {
+    } else if (msb == FX_PARAMETER_MSB && param == 2) {
         e->delay = (uint8_t)value;
-    } else if (msb == FX_PARAMETER_MSB && lsb == FX_PARAMETER_BASE_LSB + 3) {
+    } else if (msb == FX_PARAMETER_MSB && param == 3) {
         e->feedback = (uint8_t)value;
     } else {
         return;
     }
-    effect_apply();
+    effect_apply(fx);
 }
 
 /* ---- Channels and messages ---- */
@@ -405,6 +531,8 @@ static void channel_defaults(X2SndChannel *ch) {
     ch->volume = LEVEL_MAX;
     ch->expression = LEVEL_MAX;
     ch->pan = PAN_CENTRE;
+    ch->lfo_freq = LFO_FREQ_DEFAULT;
+    ch->last_note = -1;
     ch->bend = BEND_CENTRE;
     ch->bend_range = BEND_RANGE_DEFAULT;
     ch->parameter_msb = PARAMETER_NONE;
@@ -436,7 +564,10 @@ static void data_entry(int unit, int channel, int value) {
 
     if (ch->parameter_registered) {
         if (ch->parameter_msb == 0 && ch->parameter_lsb == 0) {
-            ch->bend_range = (uint8_t)value;
+            ch->bend_range = (uint8_t)clamp_int(value, 0, BEND_RANGE_MAX);
+            channel_update(unit, channel, UPDATE_PITCH);
+        } else if (ch->parameter_msb == 0 && ch->parameter_lsb == 1) {
+            ch->fine_tune = (int8_t)(value - 64);
             channel_update(unit, channel, UPDATE_PITCH);
         }
         return;
@@ -454,6 +585,7 @@ static void control_change(int unit, int channel, int controller, int value) {
         ch->modulation = (uint8_t)value;
         channel_update(unit, channel, UPDATE_PITCH);
         break;
+    case CC_PORTAMENTO: ch->portamento = (uint8_t)value; break;
     case CC_DATA_ENTRY: data_entry(unit, channel, value); break;
     case CC_VOLUME:
         ch->volume = (uint8_t)value;
@@ -467,6 +599,11 @@ static void control_change(int unit, int channel, int controller, int value) {
         ch->expression = (uint8_t)value;
         channel_update(unit, channel, UPDATE_VOLUME);
         break;
+    case CC_FINE_TUNE:
+        ch->fine_tune = (int8_t)(value - 64);
+        channel_update(unit, channel, UPDATE_PITCH);
+        break;
+    case CC_LFO_FREQ: ch->lfo_freq = (uint8_t)value; break;
     case CC_REVERB:
         ch->reverb = (uint8_t)value;
         channel_update(unit, channel, UPDATE_REVERB);
@@ -503,7 +640,7 @@ static void control_change(int unit, int channel, int controller, int value) {
                 voice_release(voice);
         }
         break;
-    default: break; /* portamento, controller 27 and the others have no effect */
+    default: break;
     }
 }
 
@@ -603,30 +740,28 @@ void x2_snd_set_unit_volume(int unit, int level) {
     x2_snd_unlock();
 }
 
-/* The game uses effect unit 1. The bank has one reverb per core and the driver's voices are on
- * both cores, so that effect unit sets both; other numbers have nothing to drive. */
-#define EFFECT_UNIT 1
-
+/* Effect unit 0 drives Core 0 reverb; effect unit 1 drives Core 1 reverb. */
 void x2_snd_set_effect_volume(int effect, int level) {
-    if (effect != EFFECT_UNIT)
+    if (effect < 0 || effect >= ZA_CORES)
         return;
     x2_snd_lock();
-    x2_snd.effect.level = (uint8_t)clamp_int(level, 0, LEVEL_MAX);
-    effect_apply();
+    x2_snd.effects[effect].volume = (uint8_t)clamp_int(level, 0, LEVEL_MAX);
+    effect_apply(effect);
     x2_snd_unlock();
 }
 
 void x2_snd_set_effect_type(int effect, int type) {
-    if (effect != EFFECT_UNIT)
+    if (effect < 0 || effect >= ZA_CORES)
         return;
     x2_snd_lock();
-    x2_snd.effect.type = type >= 0 && type < ZA_REVERB_TYPE_COUNT ? type : ZA_REVERB_OFF;
-    effect_apply();
+    x2_snd.effects[effect].type = type >= 0 && type < ZA_REVERB_TYPE_COUNT ? type : ZA_REVERB_OFF;
+    effect_apply(effect);
     x2_snd_unlock();
 }
 
 void x2_snd_set_stereo(int stereo) {
     int voice;
+    int core;
 
     x2_snd_lock();
     x2_snd.stereo = stereo != 0;
@@ -635,6 +770,8 @@ void x2_snd_set_stereo(int stereo) {
             if (x2_snd.voices[voice].used)
                 voice_apply_volume(voice);
         }
+        for (core = 0; core < ZA_CORES; core++)
+            effect_apply(core);
     }
     x2_snd_unlock();
 }
@@ -672,21 +809,61 @@ void x2_snd_all_sound_off_except_voice(int unit, int slot, int note) {
 
 /* ---- The tick ---- */
 
+static void lfo_channels_tick(void) {
+    int unit;
+    int channel;
+
+    for (unit = 0; unit < X2_SND_UNITS; unit++) {
+        for (channel = 0; channel < X2_SND_CHANNELS; channel++) {
+            X2SndChannel *ch = &x2_snd.units[unit].channels[channel];
+
+            if (ch->lfo_freq != 0) {
+                uint32_t delta = (uint32_t)ch->lfo_freq * ch->lfo_freq * X2_SND_TICK_FRAMES;
+
+                ch->lfo_phase = (ch->lfo_phase + delta) % LFO_PHASE_PERIOD;
+            }
+        }
+    }
+}
+
 static void voices_tick(void) {
     int voice;
 
     for (voice = 0; voice < X2_SND_VOICES; voice++) {
         X2SndVoice *v = &x2_snd.voices[voice];
+        const X2SndChannel *ch;
+        bool pitch_dirty = false;
 
         if (!v->used)
             continue;
         if (!voice_active(voice)) {
             v->used = false;
             v->held = false;
+            v->released = false;
             voice_apply_reverb(voice);
             continue;
         }
-        if (x2_snd.units[v->unit].channels[v->channel].modulation != 0)
+        ch = &x2_snd.units[v->unit].channels[v->channel];
+        if (ch->lfo_freq != 0) {
+            uint32_t delta = (uint32_t)ch->lfo_freq * ch->lfo_freq * X2_SND_TICK_FRAMES;
+
+            v->lfo_phase = (v->lfo_phase + delta) % LFO_PHASE_PERIOD;
+            if (ch->modulation != 0)
+                pitch_dirty = true;
+        }
+        if (v->porta_offset != 0.0) {
+            if (v->porta_offset > 0.0) {
+                v->porta_offset -= v->porta_step;
+                if (v->porta_offset < 0.0)
+                    v->porta_offset = 0.0;
+            } else {
+                v->porta_offset += v->porta_step;
+                if (v->porta_offset > 0.0)
+                    v->porta_offset = 0.0;
+            }
+            pitch_dirty = true;
+        }
+        if (pitch_dirty)
             voice_apply_pitch(voice);
     }
 }
@@ -694,9 +871,9 @@ static void voices_tick(void) {
 /* Runs inside za_bank_render with the bank's mutex held. */
 static void driver_tick(void *user) {
     (void)user;
-    x2_snd.lfo_frames += X2_SND_TICK_FRAMES;
-    x2_snd_sequences_tick(X2_SND_TICK_FRAMES);
+    lfo_channels_tick();
     voices_tick();
+    x2_snd_sequences_tick(X2_SND_TICK_FRAMES);
 }
 
 static void tick_start(void) {
@@ -729,11 +906,12 @@ void x2_snd_resume(void) {
 static void state_reset(void) {
     int unit;
     int channel;
+    int core;
 
     memset(&x2_snd, 0, sizeof(x2_snd));
     x2_snd.stereo = true;
-    x2_snd.effect.depth = LEVEL_MAX;
-    x2_snd.effect.pan = PAN_CENTRE;
+    for (core = 0; core < ZA_CORES; core++)
+        x2_snd.effects[core].pan = PAN_CENTRE;
     for (unit = 0; unit < X2_SND_UNITS; unit++) {
         x2_snd.units[unit].volume = LEVEL_MAX;
         for (channel = 0; channel < X2_SND_CHANNELS; channel++) {
@@ -754,9 +932,10 @@ int x2_snd_init_with_bank(ZaBank *bank) {
     x2_snd.scope = zmem_scope_open(ZMEM_PROCESS, "x2 sound");
     za_lock(bank);
     x2_snd.bank = bank;
-    for (core = 0; core < ZA_CORES; core++)
+    for (core = 0; core < ZA_CORES; core++) {
         switches_apply(core);
-    effect_apply();
+        effect_apply(core);
+    }
     tick_start();
     za_unlock(bank);
     return 0;

@@ -45,6 +45,30 @@ bool zdbg_overlay_visible(const ZdbgOverlay *o);
 /* What the entry Settings of the panels' menu bar does: the program opens its settings. Called while the
  * overlay is built. Without it there is no entry. */
 void zdbg_overlay_set_settings(ZdbgOverlay *o, void (*open)(void *user), void *user);
+/* A card over the picture with a title and a line under it: the achievements' popups. */
+typedef struct ZdbgPopup {
+    const char *title;
+    const char *text;
+    float alpha; /* 0 to 1, for the fading in and out */
+    const char *icon; /* a PNG file drawn at the card's left, null or "" for none */
+} ZdbgPopup;
+/* The popups shown now, at a place: 0 to 2 top left, middle and right, 3 to 5 the same at the
+ * bottom. A count of 0 removes them. Drawn where the notices are. */
+void zdbg_overlay_set_popups(ZdbgOverlay *o, const ZdbgPopup *popups, int count, int place);
+/* The achievements' indicators: a boxed icon for each challenge that runs, in a row at one of the six
+ * places of the popups (0 to 5, the same numbers), and one card with the icon of the progress just
+ * made at its own place (null for none). The icons are PNG files; one that cannot be read yet is
+ * tried again. Drawn where the popups are, stacked with them at the same place. */
+#define ZDBG_PLACES 6
+void zdbg_overlay_set_indicators(ZdbgOverlay *o, const char *const *icons, int count, const ZdbgPopup *progress,
+                                 const char *progress_icon, int indicator_place, int progress_place);
+/* The popups' fonts, TrueType files for the title and the line under it. Without them, or when a
+ * file cannot be read, the overlay's own font is used. */
+void zdbg_overlay_set_popup_fonts(ZdbgOverlay *o, const char *title_path, const char *text_path);
+/* Centered loading card with a title, optional detail line (e.g. "42 / 107") and a progress bar
+ * (0.0 to 1.0). Pass progress < 0 or a null/empty title to hide it. Drawn even while the debug
+ * panels are hidden. */
+void zdbg_overlay_set_loading(ZdbgOverlay *o, const char *title, const char *detail, float progress);
 /* A page drawn in one window at the centre, opened and closed apart from the debug panels: the
  * tester's bug note. title is a key of the interface strings (zstr.h) or a plain title. */
 void zdbg_overlay_set_page(ZdbgOverlay *o, const char *title, void (*draw)(void *user), void *user);
@@ -57,12 +81,21 @@ bool zdbg_overlay_active(const ZdbgOverlay *o);
  * nobody watches turns it off. */
 void zdbg_overlay_set_marks(ZdbgOverlay *o, bool allowed);
 /* Whether zdbg_overlay_build draws anything now: the overlay is active, or a notice or a mark is
- * shown. The program keeps the render thread idle while it builds such a frame. */
+ * shown. */
 bool zdbg_overlay_drawn(const ZdbgOverlay *o);
+/* Whether zdbg_overlay_build needs to rebuild the overlay mesh now (false when a passive status or
+ * notice overlay is already cached for the current text and window size). */
+bool zdbg_overlay_needs_build(const ZdbgOverlay *o);
 /* Whether the overlay takes the keyboard and the gamepad from the game: while the page
- * or a single panel is open, or a text field of a debug panel is being typed into. The debug
- * panels alone leave them with the game and are worked with the mouse. */
+ * or a single panel is open, while the F1 overlay holds navigation focus, or while a text field
+ * of a debug panel is being typed into. */
 bool zdbg_overlay_takes_input(const ZdbgOverlay *o);
+/* Whether a text field of the debug overlay is currently being typed into. */
+bool zdbg_overlay_wants_text_input(const ZdbgOverlay *o);
+/* Sets whether the F1 debug overlay captures gamepad/keyboard navigation (true) or passes them
+ * through to the game while panels stay visible (false). */
+void zdbg_overlay_set_nav_focus(ZdbgOverlay *o, bool focus);
+bool zdbg_overlay_nav_focus(const ZdbgOverlay *o);
 /* The overlay's font: a TrueType or OpenType file at a size in pixels (0 for the built-in
  * size), or null or "" for the built-in font, which has the Latin letters of ISO 8859-1 only. A
  * language in another script needs a font file that has its letters. It takes effect at the next

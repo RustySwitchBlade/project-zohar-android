@@ -309,13 +309,13 @@ void x1_InitRgParticleEffectEssence(RgParticleEffectEssence *essence) {
 }
 
 /* Copies an essence into a slot-sized buffer, clearing the rest of the slot first. */
-void x1_RgParticleEffectEssenceSerialize(RgParticleEffectEssence *essence, RgParticleEffectEssence *destination) {
+void x1_RgParticleEffectEssenceSerialize(RgParticleEffectEssence *essence, void *destination) {
 
     if (essence == 0) {
         x1_assert_prog(x1_particleEffectAssertEssenceNotNil, x1_particleEffectSourcePath, 365);
     }
     memset(destination, 0, RG_PARTICLE_ESSENCE_SLOT_SIZE);
-    *destination = *essence;
+    memcpy(destination, essence, sizeof(*essence));
 }
 
 void x1_RgParticleEffectEssenceResume(RgParticleEffectEssence *essence, RgParticleEffectEssence *source) {

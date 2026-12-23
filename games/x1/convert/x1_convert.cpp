@@ -2,6 +2,7 @@
 
 #include "x1_archive.h"
 #include "engine/zgc_arx.h"
+#include "engine/zgc_parallel.h"
 #include "engine/zgc_twin_source.h"
 #include "x1_font_twin.h"
 #include "x1_lex.h"
@@ -125,6 +126,12 @@ bool same_path(const std::string &a, const char *b) {
         if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
             return false;
     return true;
+}
+
+/* Battle weapon packs whose packed model differs from every standalone file in data\weapon\pc
+ * and therefore need twins of their own members (#0 model, #1 texture set). */
+bool is_packed_weapon_twin_file(const std::string &path) {
+    return same_path(path, "data\\yamamoto\\wpn\\mmo_rd15.bin");
 }
 
 } // namespace
@@ -359,6 +366,7 @@ std::string render_manifest_text(const uint8_t main_identity[16], uint64_t twin_
     text += "font_twin_version = " + std::to_string(kFontTwinVersion) + "\n";
     text += "texture_twin_version = " + std::to_string(kTextureTwinVersion) + "\n";
     text += "model_twin_version = " + std::to_string(kModelTwinVersion) + "\n";
+    text += "render_pack_version = " + std::to_string(kRenderPackVersion) + "\n";
     text += "main_pack_identity = \"" + hash_text(main_identity) + "\"\n";
     text += "twin_count = " + std::to_string(twin_count) + "\n";
     text += "entry_count = " + std::to_string(entry_count) + "\n";
@@ -499,36 +507,7 @@ int add_entry(ZpkWriter *writer, const std::string &name, const uint8_t *data, s
     return result;
 }
 
-/* Runs work(i) for every i below count on several threads, and emit(i) on the calling
- * thread in the order of i. The work is done in batches, so that only the results of one
- * batch are in memory at a time. emit returns a ZError and stops the run when it is not
- * Z_OK. */
-template <typename Work, typename Emit>
-int run_ordered(size_t count, unsigned threads, const std::function<bool()> &stop_requested, Work work, Emit emit) {
-    const size_t batch = std::max<size_t>(1, static_cast<size_t>(threads) * 4);
-    for (size_t start = 0; start < count; start += batch) {
-        if (stop_requested && stop_requested())
-            return Z_ERROR_BUSY;
-        const size_t end = std::min(count, start + batch);
-        std::atomic<size_t> next{start};
-        auto loop = [&]() {
-            for (size_t i = next.fetch_add(1); i < end; i = next.fetch_add(1))
-                work(i);
-        };
-        std::vector<std::thread> pool;
-        for (size_t t = 1; t < threads && t < end - start; t++)
-            pool.emplace_back(loop);
-        loop();
-        for (std::thread &t : pool)
-            t.join();
-        for (size_t i = start; i < end; i++) {
-            int result = emit(i);
-            if (result != Z_OK)
-                return result;
-        }
-    }
-    return Z_OK;
-}
+using zgc::run_ordered;
 
 std::string key_text(const uint8_t key[16]) {
     return std::string(reinterpret_cast<const char *>(key), 16);
@@ -616,8 +595,7 @@ int add_texture_and_model_twins(const Source &source, const Scope &scope, ZpkWri
                                 const ConvertOptions &options, RenderPackReport &report,
                                 std::map<std::string, bool> &written,
                                 std::map<std::string, std::vector<TextureWindow>> &built_images) {
-    unsigned threads = options.threads ? options.threads : std::thread::hardware_concurrency();
-    threads = std::max(1u, std::min(threads, 64u));
+    unsigned threads = zgc::worker_threads(options.threads);
 
     /* The files, in the order of their paths. */
     std::vector<ModelFile> models;
@@ -665,6 +643,19 @@ int add_texture_and_model_twins(const Source &source, const Scope &scope, ZpkWri
             set_files.push_back(
                 {stage_member_path(path, kStageTextures), index, size, false, {}, kStageTextures, path});
             report.stage_files++;
+        } else if (is_packed_weapon_twin_file(path)) {
+            /* A battle weapon pack whose packed model has no matching standalone .lex in
+             * data\weapon\pc\; uses the same 3-part yamamoto pack header as a battle stage. */
+            ModelFile file;
+            file.path = stage_member_path(path, kStageModel);
+            file.index = index;
+            file.size = size;
+            file.member = kStageModel;
+            file.source = path;
+            model_bytes += size;
+            models.push_back(std::move(file));
+            set_files.push_back(
+                {stage_member_path(path, kStageTextures), index, size, false, {}, kStageTextures, path});
         } else if (ends_with(path, ".esd") || ends_with(path, ".esp")) {
             effect_files.push_back({path, index, size});
         } else if (is_card_chain_file(path)) {
@@ -1150,7 +1141,7 @@ int add_texture_and_model_twins(const Source &source, const Scope &scope, ZpkWri
             if (!read_part(source, u.index, u.member, u.embedded ? kModelSizeLimit : kTextureSetSizeLimit, data,
                            u.error))
                 return;
-            TextureSetSource source;
+            thread_local TextureSetSource source;
             if (u.embedded) {
                 size_t offset = 0, length = 0;
                 if (!embedded_set_span(data.data(), data.size(), offset, length)) {
@@ -1237,8 +1228,7 @@ int add_texture_and_model_twins(const Source &source, const Scope &scope, ZpkWri
                 return static_cast<int>(Z_OK);
             int r = Z_OK;
             std::string name = twin_entry_name(u.key);
-            if (!scope.all())
-                built_images[name] = u.images;
+            built_images[name] = u.images;
             if (!written[name]) {
                 r = add_entry(writer, name, u.twin.data(), u.twin.size());
                 written[name] = true;
@@ -1462,9 +1452,10 @@ size_t scene_member_file_size(const std::vector<uint8_t> &member) {
  * the archive and the member's index. A model member gets "twin:<archive>#<index>" with the
  * key of its model twin and "twin:<archive>#<index>#set" for its embedded set, any other
  * member "twin:<archive>#<index>" when the bytes of the file it copies have a twin (a texture
- * set file, keyed without the archive's padding, see scene_member_file_size). Members are
- * copies of files that have twins of their own, so no twin is built here. A model member
- * whose key has no twin is noted.
+ * set file, keyed without the archive's padding, see scene_member_file_size). On retail discs
+ * members are copies of standalone files that already have twins; when a patched disc modifies
+ * a model or XTX texture set inside an archive so its key matches no standalone file, a twin
+ * is built here as a fallback from the archive's own members.
  *
  * A member that a mod replaced copies no file of the game. Its twin is built here, after the
  * twin of the member it replaced (twin:<archive>#<index> below the build): a texture set gets
@@ -1473,8 +1464,28 @@ size_t scene_member_file_size(const std::vector<uint8_t> &member) {
 int add_archive_member_paths(const Source &source, const Scope &scope, ZpkWriter *writer, const ConvertOptions &options,
                              RenderPackReport &report, std::map<std::string, bool> &written,
                              std::map<std::string, std::vector<TextureWindow>> &built_images) {
-    unsigned threads = options.threads ? options.threads : std::thread::hardware_concurrency();
-    threads = std::max(1u, std::min(threads, 64u));
+    unsigned threads = zgc::worker_threads(options.threads);
+    /* Snapshot of twin keys already present before the parallel archive scan, read-only in workers. */
+    std::set<std::string> known_before;
+    for (const auto &entry : written)
+        if (entry.second)
+            known_before.insert(entry.first);
+    auto is_clean_xtx = [](const std::vector<uint8_t> &m) {
+        if (m.size() < 16 || std::memcmp(m.data(), "XTX\0", 4) != 0)
+            return false;
+        uint32_t stated = 0;
+        std::memcpy(&stated, m.data() + 4, 4);
+        if (stated < 16 || stated > m.size())
+            return false;
+        if (stated == m.size())
+            return true;
+        if (m.size() - stated > 63)
+            return false;
+        for (size_t at = stated; at < m.size(); at++)
+            if (m[at] != 0)
+                return false;
+        return true;
+    };
     struct Archive {
         std::string path;
         uint64_t index = 0, size = 0;
@@ -1482,8 +1493,8 @@ int add_archive_member_paths(const Source &source, const Scope &scope, ZpkWriter
         std::string error;
         /* Per member: the key of the twin it gets and that of its embedded set. */
         std::vector<std::string> keys, set_keys;
-        std::vector<bool> models;
-        /* For a build of changed files: the members, for the twins of those that copy no file. */
+        std::vector<bool> models, xtxs;
+        /* Retained only when a mod or an unmatched patched member needs twins built here. */
         std::vector<std::vector<uint8_t>> members;
     };
     std::vector<Archive> archives;
@@ -1516,28 +1527,36 @@ int add_archive_member_paths(const Source &source, const Scope &scope, ZpkWriter
                 a.error = "the table of the scene archive does not lie in the file";
                 return;
             }
+            bool needs_members = !scope.all();
             for (const std::vector<uint8_t> &m : members) {
                 std::string key, set_key;
                 LexFile file;
                 bool model = !m.empty() && file.parse(m.data(), m.size());
+                bool xtx = !model && is_clean_xtx(m);
                 uint8_t k[16];
                 if (model) {
                     model_content_key(file, m.data(), k);
                     key = twin_entry_name(k);
                     size_t offset = 0, length = 0;
-                    if (file.has_embedded_textures() && embedded_set_span(m.data(), m.size(), offset, length)) {
+                    if (file.has_embedded_textures() && !file.embedded_images().empty() &&
+                        embedded_set_span(m.data(), m.size(), offset, length)) {
                         content_key(m.data() + offset, length, k);
                         set_key = twin_entry_name(k);
                     }
+                    if (!known_before.count(key) || (!set_key.empty() && !known_before.count(set_key)))
+                        needs_members = true;
                 } else if (!m.empty()) {
                     content_key(m.data(), scene_member_file_size(m), k);
                     key = twin_entry_name(k);
+                    if (xtx && !known_before.count(key))
+                        needs_members = true;
                 }
                 a.keys.push_back(key);
                 a.set_keys.push_back(set_key);
                 a.models.push_back(model);
+                a.xtxs.push_back(xtx);
             }
-            if (!scope.all())
+            if (needs_members)
                 a.members = std::move(members);
             a.ok = true;
         },
@@ -1604,7 +1623,7 @@ int add_archive_member_paths(const Source &source, const Scope &scope, ZpkWriter
                 std::vector<uint32_t> flags;
                 if (old_key.empty() || !set_images(old_key, windows, &flags))
                     return false;
-                TextureSetSource set;
+                thread_local TextureSetSource set;
                 std::vector<uint8_t> twin;
                 std::string error;
                 if ((embedded ? !set.load_embedded(bytes, size, error) : !set.load_xtx(bytes, size, error)) ||
@@ -1658,6 +1677,233 @@ int add_archive_member_paths(const Source &source, const Scope &scope, ZpkWriter
                 report.model_twins++;
                 return r == Z_OK;
             };
+            /* Fallback for patched discs (full build, no base render pack below): build twins for
+             * any model or clean XTX texture set in this scene archive whose content key matched
+             * no standalone disc file. */
+            if (scope.all() && !a.members.empty() && r == Z_OK) {
+                std::map<std::string, std::vector<std::pair<TextureWindow, TextureWindow>>> archive_sheet_width;
+                auto build_fallback_set = [&](const std::string &from, const uint8_t *bytes, size_t size, bool embedded,
+                                              const std::string &key, const std::vector<TextureWindow> &candidates) {
+                    thread_local TextureSetSource set;
+                    std::string error;
+                    if (embedded ? !set.load_embedded(bytes, size, error) : !set.load_xtx(bytes, size, error)) {
+                        report.notes.push_back(from + ": " + error);
+                        return false;
+                    }
+                    std::vector<TextureWindow> sorted = candidates;
+                    sort_texture_windows(sorted);
+                    std::vector<TextureWindow> images;
+                    std::vector<uint32_t> flags;
+                    std::vector<std::pair<TextureWindow, TextureWindow>> sheet_width;
+                    uint32_t rule = kTextureImageFromModel;
+                    for (const TextureWindow &w : sorted) {
+                        if (set.covers(w)) {
+                            images.push_back(w);
+                            continue;
+                        }
+                        if (embedded || w.pixel_format != kPixelFormatCt32)
+                            continue;
+                        for (const TextureSetSource::Upload &upload : set.uploads()) {
+                            TextureWindow sheet = w;
+                            sheet.buffer_width = upload.buffer_width;
+                            if (sheet.buffer_width != w.buffer_width && set.covers(sheet)) {
+                                sheet_width.push_back({w, sheet});
+                                break;
+                            }
+                        }
+                    }
+                    if (images.empty() && sheet_width.empty()) {
+                        rule = kTextureImageWholeUpload;
+                        set.default_windows(images, flags);
+                    } else if (!sheet_width.empty()) {
+                        for (const auto &pair : sheet_width)
+                            images.push_back(pair.second);
+                        sort_texture_windows(images);
+                        for (const TextureWindow &w : images) {
+                            bool sheet = false;
+                            for (const auto &pair : sheet_width)
+                                sheet |= texture_window_equal(pair.second, w);
+                            flags.push_back(sheet && find_texture_window(sorted, w) < 0
+                                                ? kTextureImageFromModel | kTextureImageSheetWidth
+                                                : kTextureImageFromModel);
+                        }
+                    }
+                    if (flags.empty())
+                        flags.assign(images.size(), rule);
+                    std::vector<uint8_t> twin;
+                    if (!build_texture_twin(set, images.data(), flags.data(), images.size(), twin, error)) {
+                        report.notes.push_back(from + ": " + error);
+                        return false;
+                    }
+                    r = add_entry(writer, key, twin.data(), twin.size());
+                    if (r != Z_OK)
+                        return false;
+                    written[key] = true;
+                    built_images[key] = images;
+                    if (!sheet_width.empty())
+                        archive_sheet_width[key] = std::move(sheet_width);
+                    report.twins_written++;
+                    report.texture_set_twins++;
+                    report.texture_images += images.size();
+                    report.texture_bytes += twin.size();
+                    report.texture_sets_from_models += rule == kTextureImageFromModel;
+                    report.texture_sets_default += rule == kTextureImageWholeUpload;
+                    return true;
+                };
+
+                /* Collect texture windows from every model in this archive when any embedded set
+                 * or XTX member needs a fallback twin. */
+                bool need_windows = false;
+                for (size_t n = 0; n < a.keys.size() && !need_windows; n++) {
+                    if (a.models[n] && !a.set_keys[n].empty() && !has_twin(a.set_keys[n]))
+                        need_windows = true;
+                    else if (a.xtxs[n] && !a.keys[n].empty() && !has_twin(a.keys[n]))
+                        need_windows = true;
+                }
+                std::vector<std::vector<TextureWindow>> model_windows(a.keys.size());
+                std::vector<TextureWindow> external_windows;
+                if (need_windows) {
+                    for (size_t n = 0; n < a.keys.size(); n++) {
+                        if (!a.models[n])
+                            continue;
+                        LexFile file;
+                        ModelTwin twin;
+                        std::string error;
+                        if (!file.parse(a.members[n].data(), a.members[n].size()) ||
+                            !build_model_twin(file, a.members[n].data(), twin, error))
+                            continue;
+                        model_twin_windows(twin, model_windows[n]);
+                        if (a.set_keys[n].empty())
+                            external_windows.insert(external_windows.end(), model_windows[n].begin(),
+                                                    model_windows[n].end());
+                    }
+                }
+                /* Build fallback texture sets first so fallback models can bind to them. */
+                for (size_t n = 0; n < a.keys.size() && r == Z_OK; n++) {
+                    const std::string member = a.path + "#" + std::to_string(n);
+                    const std::vector<uint8_t> &m = a.members[n];
+                    if (a.models[n]) {
+                        size_t offset = 0, length = 0;
+                        if (!a.set_keys[n].empty() && !has_twin(a.set_keys[n]) &&
+                            embedded_set_span(m.data(), m.size(), offset, length)) {
+                            build_fallback_set(member + kEmbeddedSetSuffix, m.data() + offset, length, true,
+                                               a.set_keys[n], model_windows[n]);
+                        }
+                    } else if (a.xtxs[n] && !a.keys[n].empty() && !has_twin(a.keys[n])) {
+                        build_fallback_set(member, m.data(), scene_member_file_size(m), false, a.keys[n],
+                                           external_windows);
+                    }
+                }
+                /* Build fallback model twins and bind each to its embedded set or best matching XTX in a. */
+                for (size_t n = 0; n < a.keys.size() && r == Z_OK; n++) {
+                    if (!a.models[n] || has_twin(a.keys[n]))
+                        continue;
+                    const std::string member = a.path + "#" + std::to_string(n);
+                    const std::vector<uint8_t> &m = a.members[n];
+                    LexFile file;
+                    ModelTwin twin;
+                    std::string error;
+                    if (!file.parse(m.data(), m.size()) || !build_model_twin(file, m.data(), twin, error)) {
+                        report.notes.push_back(member + ": " + (error.empty() ? file.error() : error));
+                        continue;
+                    }
+                    std::vector<TextureWindow> windows;
+                    model_twin_windows(twin, windows);
+                    std::string chosen_set;
+                    uint32_t chosen_pairing = kPairingNone;
+                    if (!a.set_keys[n].empty() && has_twin(a.set_keys[n])) {
+                        chosen_set = a.set_keys[n];
+                        chosen_pairing = kPairingEmbedded;
+                    } else if (!windows.empty()) {
+                        size_t best_matches = 0;
+                        size_t best_dist = a.keys.size() + 1;
+                        bool best_next = false;
+                        for (size_t x = 0; x < a.keys.size(); x++) {
+                            if (!a.xtxs[x] || a.keys[x].empty() || !has_twin(a.keys[x]))
+                                continue;
+                            auto img_it = built_images.find(a.keys[x]);
+                            if (img_it == built_images.end())
+                                continue;
+                            const auto sw_it = archive_sheet_width.find(a.keys[x]);
+                            size_t matches = 0;
+                            for (const TextureWindow &w : windows) {
+                                if (find_texture_window(img_it->second, w) >= 0) {
+                                    matches++;
+                                } else if (sw_it != archive_sheet_width.end()) {
+                                    for (const auto &pair : sw_it->second) {
+                                        if (texture_window_equal(pair.first, w) &&
+                                            find_texture_window(img_it->second, pair.second) >= 0) {
+                                            matches++;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            const bool is_next = x == n + 1;
+                            const size_t dist = x > n ? x - n : n - x;
+                            if (matches > 0 &&
+                                (matches > best_matches ||
+                                 (matches == best_matches &&
+                                  ((is_next && !best_next) || (is_next == best_next && dist < best_dist))))) {
+                                best_matches = matches;
+                                best_next = is_next;
+                                best_dist = dist;
+                                chosen_set = a.keys[x];
+                                chosen_pairing = kPairingSameName;
+                            }
+                        }
+                    }
+                    if (!chosen_set.empty()) {
+                        auto img_it = built_images.find(chosen_set);
+                        if (img_it != built_images.end()) {
+                            uint8_t bound_key[16];
+                            key_bytes(chosen_set, bound_key);
+                            std::vector<uint32_t> missing;
+                            model_twin_bind(twin, bound_key, chosen_pairing, img_it->second.data(),
+                                            img_it->second.size(), &missing);
+                            auto sw_it = archive_sheet_width.find(chosen_set);
+                            if (sw_it != archive_sheet_width.end() && !twin.bindings.empty()) {
+                                ModelTwinBinding &bound = twin.bindings.back();
+                                for (uint32_t mi : missing) {
+                                    ModelTwinTexture *textures[2] = {&twin.materials[mi].texture,
+                                                                     &twin.materials[mi].reflection};
+                                    for (int k = 0; k < 2; k++) {
+                                        TextureWindow w;
+                                        if (!model_texture_window(*textures[k], w) ||
+                                            bound.images[mi * 2 + k] != kModelTwinImageUnresolved)
+                                            continue;
+                                        for (const auto &pair : sw_it->second) {
+                                            if (!texture_window_equal(pair.first, w))
+                                                continue;
+                                            const int64_t image = find_texture_window(img_it->second, pair.second);
+                                            if (image < 0)
+                                                break;
+                                            bound.images[mi * 2 + k] = static_cast<uint32_t>(image);
+                                            textures[k]->image = static_cast<uint32_t>(image);
+                                            textures[k]->status = kModelTextureResolved;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::vector<uint8_t> out;
+                    if (!write_model_twin(twin, out, error)) {
+                        report.notes.push_back(member + ": " + error);
+                        continue;
+                    }
+                    r = add_entry(writer, a.keys[n], out.data(), out.size());
+                    if (r != Z_OK)
+                        break;
+                    written[a.keys[n]] = true;
+                    report.twins_written++;
+                    report.model_twins++;
+                    report.model_bytes += out.size();
+                    report.materials += twin.materials.size();
+                    report.windows += windows.size();
+                }
+            }
             /* The sets first, so that a model replaced beside its set is bound to the new one. */
             for (size_t n = 0; n < a.keys.size() && r == Z_OK && !scope.all(); n++) {
                 const std::string member = a.path + "#" + std::to_string(n);
@@ -1707,8 +1953,7 @@ int add_archive_member_paths(const Source &source, const Scope &scope, ZpkWriter
  * the image pairs they name in the two shared packs, the second builds the twins. */
 int add_effect_twins(const Source &source, const Scope &scope, ZpkWriter *writer, const ConvertOptions &options,
                      RenderPackReport &report, std::map<std::string, bool> &written) {
-    unsigned threads = options.threads ? options.threads : std::thread::hardware_concurrency();
-    threads = std::max(1u, std::min(threads, 64u));
+    unsigned threads = zgc::worker_threads(options.threads);
     struct EffectFile {
         std::string path;
         uint64_t index = 0, size = 0;
@@ -2485,15 +2730,16 @@ ModelSetPairing pair_model_with_set(const std::string &model_path, bool has_embe
         return pairing;
     }
     const std::string stage_model = "#" + std::to_string(kStageModel);
-    if (ends_with(model_path, stage_model.c_str()) &&
-        is_stage_file(model_path.substr(0, model_path.size() - stage_model.size()))) {
-        const std::string stage = model_path.substr(0, model_path.size() - stage_model.size());
-        auto found = sets.find(lower_text(stage_member_path(stage, kStageTextures)));
-        if (found != sets.end()) {
-            pairing.kind = kPairingSameName;
-            pairing.set_path = found->second;
+    if (ends_with(model_path, stage_model.c_str())) {
+        const std::string pack = model_path.substr(0, model_path.size() - stage_model.size());
+        if (is_stage_file(pack) || is_packed_weapon_twin_file(pack)) {
+            auto found = sets.find(lower_text(stage_member_path(pack, kStageTextures)));
+            if (found != sets.end()) {
+                pairing.kind = kPairingSameName;
+                pairing.set_path = found->second;
+            }
+            return pairing;
         }
-        return pairing;
     }
     if (!ends_with(model_path, ".lex"))
         return pairing;
@@ -2548,6 +2794,8 @@ void copy_text(char *out, size_t size, const std::string &text) {
 void job_options(ZGameConvertJob *job, ConvertOptions &options, const char *stage) {
     options.output_dir = job->folder;
     options.skip_checks = job->skip_checks;
+    if (job->compression_level > 0)
+        options.compression_level = job->compression_level;
     if (job->stop_requested)
         options.stop_requested = [job]() { return job->stop_requested(job->user); };
     if (job->progress) {

@@ -213,9 +213,10 @@ typedef enum ZaReverbType {
 } ZaReverbType;
 
 /* depth_left and depth_right scale the reverb output, 0x7FFF is full and negative
- * values invert. delay and feedback apply to ZA_REVERB_ECHO and ZA_REVERB_DELAY
- * only: 1 to 127 replace the room's echo time (127 is the room's own, about 0.74 s)
- * and its feedback amount, any other value keeps the room's own. */
+ * values invert. delay applies to ZA_REVERB_ECHO and ZA_REVERB_DELAY only (1 to 127
+ * replace the room's echo time, 127 is the room's own, about 0.74 s); feedback applies
+ * to ZA_REVERB_ECHO only (1 to 127 replace its feedback amount; ZA_REVERB_DELAY is a
+ * single echo with no feedback). Any other value keeps the room's own. */
 typedef struct ZaReverbParams {
     int type;
     int16_t depth_left, depth_right;

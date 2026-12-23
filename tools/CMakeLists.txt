@@ -57,17 +57,19 @@ zohar_add_windows_resources(zmod
 add_executable(zpack zpack/main.cpp)
 target_link_libraries(zpack PRIVATE zohar_base zohar_warnings)
 
-# The project data pack of each game beside the program: the game text tables.
+# The project data pack of each game beside the program: text tables and project assets.
 # The session mounts it below the user's packs.
 foreach(_game x1 x2 x3)
     if(TARGET zohar_${_game}_port)
-        file(GLOB _text_tables CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/games/${_game}/text/*.txt")
+        file(GLOB _project_files CONFIGURE_DEPENDS
+            "${PROJECT_SOURCE_DIR}/games/${_game}/text/*.txt"
+            "${PROJECT_SOURCE_DIR}/games/${_game}/zohar/${_game}/field-minimap.txt")
         # Beside the program: the folder the program is built in (it sets no output folder of its own).
         get_target_property(_zohar_folder zohar BINARY_DIR)
         set(_project_pack "${_zohar_folder}/${_game}.project.zpk")
         add_custom_command(OUTPUT "${_project_pack}"
-            COMMAND zpack "${_project_pack}" "${PROJECT_SOURCE_DIR}/games/${_game}" ${_text_tables}
-            DEPENDS zpack ${_text_tables}
+            COMMAND zpack "${_project_pack}" "${PROJECT_SOURCE_DIR}/games/${_game}" ${_project_files}
+            DEPENDS zpack ${_project_files}
             COMMENT "Writing the project data pack ${_game}.project.zpk"
             VERBATIM)
         add_custom_target(zohar_${_game}_project_pack ALL DEPENDS "${_project_pack}")

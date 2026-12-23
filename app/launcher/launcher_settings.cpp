@@ -1,6 +1,9 @@
 #include "launcher_settings.h"
 
+#include "achievement_account.h"
+#include "achievement_lists.h"
 #include "launcher_list.h"
+#include "zohar/zlog.h"
 #include "ui_strings.h"
 
 #include "zohar/zi.h"
@@ -8,6 +11,8 @@
 #include <RmlUi/Core.h>
 
 #include <algorithm>
+#include <cmath>
+#include <filesystem>
 
 namespace {
 
@@ -28,15 +33,21 @@ enum Ask {
     ASK_DELETE,
     ASK_RESTORE, /* the default profile as it came */
     ASK_DEVICE,  /* the bindings of the device as they came */
-    ASK_PROGRAM  /* the program's controls as they came */
+    ASK_PROGRAM, /* the program's controls as they came */
+    ASK_ACCOUNT_NAME,     /* RetroAchievements: the user name */
+    ASK_ACCOUNT_PASSWORD, /* and the password */
+    ASK_ACCOUNT_WAIT,     /* the server is asked */
+    ASK_ACCOUNT_OUT       /* signing out */
 };
-const int kAskYes = 100, kAskNo = 101;
+const int kAskYes = 100, kAskNo = 101, kAskShow = 102;
 
 /* Where Back goes from a page. */
 struct Place {
     SettingsPage page;
     int focus = -1;
     float scroll = 0.0f;
+    bool has_row = false;
+    SettingsRow row;
 };
 
 /* A row as the document has it. */
@@ -59,6 +70,8 @@ struct LauncherSettings {
     std::vector<Shown> shown;
     SettingsPage page;
     std::vector<Place> before; /* the pages it was opened from */
+    SettingsMemory memory;     /* remembered row and scroll per category */
+    bool shown_category = false;
     int focus = -1; /* the index in shown of the row with the focus */
     int link = SETTINGS_LINK_NONE;
     SettingsRow link_row;
@@ -70,6 +83,11 @@ struct LauncherSettings {
     std::string pane_title, pane_text;
     int ask = ASK_NOTHING;
     std::string ask_name, ask_error; /* the name the dialog's field starts with, and why it was refused */
+    std::string account_user;        /* the user name typed, while the password is asked */
+    bool account_checking = false;   /* the kept sign-in is checked, as the launcher opens */
+    bool lists_wanted = false;       /* the Achievements screen was entered: fetch once the account is free */
+    bool account_shown = false;      /* the password is shown as typed */
+    std::string account_typed;       /* the password typed, kept while it is shown or hidden */
     bool left = false; /* the button under the list has the focus */
     bool live = false; /* the focused setting is alone on the screen */
     std::vector<std::string> gamepads; /* those that the page of the controls lists */
@@ -125,7 +143,8 @@ void write_pane(LauncherSettings *s) {
     std::string title, text;
     if (s->focus >= 0 && !s->left) {
         const SettingsRow &row = s->shown[static_cast<size_t>(s->focus)].row;
-        text = settings_row_description(&s->rows, row);
+        if (row.kind != SETTINGS_ROW_ACHIEVEMENT) /* its box holds it */
+            text = settings_row_description(&s->rows, row);
         title = text.empty() ? "" : settings_row_name(row);
     }
     if (title == s->pane_title && text == s->pane_text)
@@ -143,7 +162,7 @@ void write_pane(LauncherSettings *s) {
 void write_rows(LauncherSettings *s, bool again) {
     for (int i = 0; i < s->tabs->GetNumChildren(); i++) {
         Rml::Element *label = s->tabs->GetChild(i)->GetLastChild();
-        const std::string title = launcher_encode(settings_rows_category_title(i));
+        const std::string title = launcher_encode(settings_rows_category_title(s->rows, i));
         if (label->GetInnerRML() != title)
             label->SetInnerRML(title);
     }
@@ -204,6 +223,29 @@ void focus_step(LauncherSettings *s, int step) {
     }
 }
 
+void focus_page(LauncherSettings *s, int direction) {
+    const int count = static_cast<int>(s->shown.size());
+    if (s->focus < 0 || s->focus >= count)
+        return;
+    s->list.document->UpdateDocument();
+    const float page = std::max(1.0f, s->list.rows->GetClientHeight() * 0.85f);
+    const float start_y = s->shown[static_cast<size_t>(s->focus)].element->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+    int target = -1;
+    for (int i = s->focus + direction; i >= 0 && i < count; i += direction) {
+        if (!s->shown[static_cast<size_t>(i)].enabled)
+            continue;
+        target = i;
+        const float y = s->shown[static_cast<size_t>(i)].element->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+        if (std::fabs(y - start_y) >= page)
+            break;
+    }
+    if (target >= 0) {
+        set_focus(s, target);
+        launcher_list_reveal(s->list, s->shown[static_cast<size_t>(target)].element);
+        launcher_list_mark_edges(s->list);
+    }
+}
+
 const char *row_markup(const SettingsRow &row) {
     switch (row.kind) {
     case SETTINGS_ROW_VALUE: return LAUNCHER_ROW_START LAUNCHER_ROW_VALUE;
@@ -212,6 +254,9 @@ const char *row_markup(const SettingsRow &row) {
     case SETTINGS_ROW_PATH:
         return LAUNCHER_ROW_START "<div class=\"value is-path\"><span class=\"path-clear\"/><span class=\"path-box\"/></div>";
     case SETTINGS_ROW_ITEM: return LAUNCHER_ROW_START "<div class=\"value\"><span class=\"item-text\"/></div>";
+    case SETTINGS_ROW_ACHIEVEMENT:
+        return "<div class=\"rim\"/><div class=\"plate\"/><div class=\"ach-picture\"/><div class=\"ach-main\"><span class=\"row-name\"/>"
+               "<span class=\"ach-about\"/></div><div class=\"ach-side\"><span class=\"ach-points\"/><span class=\"ach-note\"/></div>";
     case SETTINGS_ROW_BIND_HEAD:
         return "<span class=\"row-name\"/><span class=\"bind-cell\"/><span class=\"bind-cell\"/>";
     default: return "";
@@ -226,8 +271,9 @@ void build_rows(LauncherSettings *s) {
         Rml::ElementPtr made = s->document->CreateElement("div");
         const bool chosen = row.kind == SETTINGS_ROW_VALUE || row.kind == SETTINGS_ROW_BIND ||
                             row.kind == SETTINGS_ROW_LINK || row.kind == SETTINGS_ROW_ITEM ||
-                            row.kind == SETTINGS_ROW_PATH;
-        made->SetClassNames(chosen                                ? "row"
+                            row.kind == SETTINGS_ROW_PATH || row.kind == SETTINGS_ROW_ACHIEVEMENT;
+        made->SetClassNames(row.kind == SETTINGS_ROW_ACHIEVEMENT ? (row.locked ? "row achievement is-locked" : "row achievement")
+                            : chosen                                ? "row"
                             : row.kind == SETTINGS_ROW_HEAD      ? "rows-head"
                             : row.kind == SETTINGS_ROW_BIND_HEAD ? "bind-head"
                                                                  : "about");
@@ -240,6 +286,26 @@ void build_rows(LauncherSettings *s) {
             r.name = r.element->GetChild(2);
         else if (row.kind != SETTINGS_ROW_BIND_HEAD)
             r.name = r.element;
+        if (row.kind == SETTINGS_ROW_ACHIEVEMENT) {
+            r.name = r.element->GetChild(3)->GetChild(0);
+            r.element->GetChild(3)->GetChild(1)->SetInnerRML(launcher_encode(row.about));
+            r.element->GetChild(4)->GetChild(0)->SetInnerRML(launcher_encode(row.text));
+            std::string note = launcher_encode(row.note);
+            for (size_t at = note.find('\n'); at != std::string::npos; at = note.find('\n', at))
+                note.replace(at, 1, "<br/>");
+            r.element->GetChild(4)->GetChild(1)->SetInnerRML(note);
+            /* A picture that is not there yet leaves its place empty. */
+            std::error_code none;
+            if (std::filesystem::exists(std::filesystem::path(std::u8string(row.picture.begin(), row.picture.end())), none))
+            {
+                /* The path is set as an attribute, not written into markup. */
+                Rml::Element *frame = r.element->GetChild(2);
+                Rml::ElementPtr image = frame->GetOwnerDocument()->CreateElement("img");
+                image->SetAttribute("src", row.picture);
+                frame->SetInnerRML("");
+                frame->AppendChild(std::move(image));
+            }
+        }
         if (row.kind == SETTINGS_ROW_VALUE) {
             r.value = r.element->GetChild(3)->GetChild(1);
         } else if (row.kind == SETTINGS_ROW_PATH) {
@@ -357,6 +423,8 @@ bool controls_link(LauncherSettings *s, const SettingsRow &row) {
     return true;
 }
 
+ZcfgOption *account_option(LauncherSettings *s);
+
 void choose(LauncherSettings *s) {
     if (s->focus < 0)
         return;
@@ -381,6 +449,9 @@ void choose(LauncherSettings *s) {
             listen(s, s->focus);
     } else if (controls_link(s, row)) {
         return;
+    } else if (row.link == SETTINGS_LINK_ACCOUNT) {
+        const ZcfgOption *user = account_option(s);
+        ask(s, user && zcfg_get_string(user)[0] ? ASK_ACCOUNT_OUT : ASK_ACCOUNT_NAME);
     } else if (row.link != SETTINGS_LINK_NONE) {
         s->link = row.link;
         s->link_row = row;
@@ -418,6 +489,56 @@ void reset_row(LauncherSettings *s) {
         launcher_settings_reload(s);
 }
 
+/* Clears/unbinds the focused binding row (all sources, or keyboard/gamepad side only). */
+void clear_row(LauncherSettings *s, int scope) {
+    if (s->focus < 0)
+        return;
+    const SettingsRow row = s->shown[static_cast<size_t>(s->focus)].row;
+    if (s->page.kind == SETTINGS_PAGE_SOURCES && row.setting == SETTINGS_CONTROL_MODE) {
+        settings_remove_source(&s->rows, s->page, row.slot);
+        launcher_settings_reload(s);
+        return;
+    }
+    if (!settings_row_can_clear(&s->rows, row))
+        return;
+    settings_row_clear(&s->rows, row, scope);
+    press(s, s->focus, zp_time_ns() + kRowPressNs);
+    s->stale = true;
+}
+
+bool is_inside(Rml::Element *node, Rml::Element *ancestor) {
+    for (; node && ancestor; node = node->GetParentNode())
+        if (node == ancestor)
+            return true;
+    return false;
+}
+
+void save_category_place(LauncherSettings *s) {
+    if (!s->shown_category)
+        return;
+    SettingsCategoryPlace place;
+    int category = s->page.category;
+    if (s->before.empty()) {
+        place.focus = std::max(0, s->focus);
+        place.scroll = s->list.rows ? s->list.rows->GetScrollTop() : 0.0f;
+        if (s->focus >= 0 && s->focus < static_cast<int>(s->shown.size())) {
+            place.has_row = true;
+            place.row = s->shown[static_cast<size_t>(s->focus)].row;
+        }
+    } else {
+        const Place &root = s->before.front();
+        category = root.page.category;
+        place.focus = std::max(0, root.focus);
+        place.scroll = root.scroll;
+        place.has_row = root.has_row;
+        place.row = root.row;
+    }
+    /* The Achievements tabs are a screen of their own: the Settings screen opens on a Settings tab. */
+    if (category < settings_rows_achievements())
+        s->memory.last_category = category;
+    s->memory.categories[category] = place;
+}
+
 std::string owner_name(const InputOwner &owner) {
     if (owner.program)
         return ui_text(("input.program." + owner.id).c_str());
@@ -433,6 +554,118 @@ std::string free_name(InputRuntime *rt) {
         const std::string name = ui_format("launcher.controls.new_name", {std::to_string(n)});
         if (std::none_of(ids.begin(), ids.end(), [&](const std::string &id) { return input_scheme_label(rt, id) == name; }))
             return name;
+    }
+}
+
+ZcfgOption *account_option(LauncherSettings *s) {
+    return zcfg_find(s->rows.registry, "achievements.user");
+}
+
+bool is_account_ask(int ask) {
+    return ask >= ASK_ACCOUNT_NAME && ask <= ASK_ACCOUNT_OUT;
+}
+
+void account_dialog(LauncherSettings *s, HomeDialog *d) {
+    const auto button = [d](int id, const char *key) { d->buttons.push_back({id, ui_text(key)}); };
+    switch (s->ask) {
+    case ASK_ACCOUNT_NAME:
+    case ASK_ACCOUNT_PASSWORD:
+        d->title = ui_text("launcher.achievements.sign_in");
+        d->text = ui_text(s->ask == ASK_ACCOUNT_NAME ? "launcher.achievements.user" : "launcher.achievements.password");
+        d->has_field = true;
+        d->secret = s->ask == ASK_ACCOUNT_PASSWORD && !s->account_shown;
+        d->field = s->ask == ASK_ACCOUNT_NAME ? s->ask_name : s->account_typed;
+        d->message = s->ask_error;
+        button(kAskYes, s->ask == ASK_ACCOUNT_NAME ? "launcher.achievements.next" : "launcher.achievements.sign_in");
+        if (s->ask == ASK_ACCOUNT_PASSWORD)
+            button(kAskShow, s->account_shown ? "launcher.achievements.hide" : "launcher.achievements.show");
+        button(kAskNo, "input.profile.cancel");
+        return;
+    case ASK_ACCOUNT_WAIT:
+        d->title = ui_text("launcher.achievements.sign_in");
+        d->text = ui_text("launcher.achievements.signing_in");
+        button(kAskNo, "input.profile.cancel");
+        return;
+    default:
+        d->title = ui_text("launcher.achievements.sign_out");
+        d->text = ui_format("launcher.achievements.sign_out_text", {zcfg_get_string(account_option(s))});
+        button(kAskNo, "input.profile.cancel");
+        button(kAskYes, "launcher.achievements.sign_out");
+        return;
+    }
+}
+
+void account_answer(LauncherSettings *s, int choice, const std::string &text) {
+    const int asked = s->ask;
+    if (choice == kAskShow && asked == ASK_ACCOUNT_PASSWORD) {
+        s->account_typed = text;
+        s->account_shown = !s->account_shown;
+        return;
+    }
+    if (choice == kAskYes && (asked == ASK_ACCOUNT_NAME || asked == ASK_ACCOUNT_PASSWORD) && text.empty()) {
+        wipe_secret(s->account_typed);
+        return;
+    }
+    /* The password is forgotten whatever the answer. */
+    wipe_secret(s->account_typed);
+    s->account_shown = false;
+    if (choice != kAskYes) {
+        if (asked == ASK_ACCOUNT_WAIT)
+            account_cancel();
+        ask(s, ASK_NOTHING);
+        s->account_user.clear();
+        return;
+    }
+    switch (asked) {
+    case ASK_ACCOUNT_NAME:
+        s->account_user = text;
+        ask(s, ASK_ACCOUNT_PASSWORD);
+        return;
+    case ASK_ACCOUNT_PASSWORD:
+        account_sign_in(account_option(s), s->account_user, text, zlog_channel("achievements"));
+        ask(s, ASK_ACCOUNT_WAIT);
+        return;
+    case ASK_ACCOUNT_OUT:
+        account_sign_out(account_option(s), zlog_channel("achievements"));
+        ask(s, ASK_NOTHING);
+        launcher_settings_reload(s);
+        return;
+    default: return;
+    }
+}
+
+/* The answer of the server to a sign-in, when it is in. */
+void account_update(LauncherSettings *s) {
+    if (s->account_checking) {
+        const int state = account_turn();
+        if (state == ACCOUNT_WORKING)
+            return;
+        s->account_checking = false;
+        if (state == ACCOUNT_EXPIRED) {
+            ZcfgOption *user_opt = account_option(s);
+            const std::string saved_user = user_opt ? zcfg_get_string(user_opt) : "";
+            /* Clear the stale user name and cached lists now so cancelling leaves the signed-out state clean. */
+            account_sign_out(user_opt, zlog_channel("achievements"));
+            if (s->shown_category)
+                launcher_settings_reload(s);
+            if (s->ask == ASK_NOTHING) {
+                ask(s, ASK_ACCOUNT_NAME, saved_user);
+                s->ask_error = ui_text("launcher.achievements.expired");
+            }
+        }
+        return;
+    }
+    if (s->ask != ASK_ACCOUNT_WAIT)
+        return;
+    const int state = account_turn();
+    if (state == ACCOUNT_SIGNED_IN) {
+        ask(s, ASK_NOTHING);
+        s->account_user.clear();
+        launcher_settings_reload(s);
+    } else if (state == ACCOUNT_FAILED) {
+        const std::string why = account_message();
+        ask(s, ASK_ACCOUNT_NAME, s->account_user);
+        s->ask_error = why;
     }
 }
 
@@ -554,24 +787,101 @@ LauncherSettings *launcher_settings_create(Rml::ElementDocument *document, const
 }
 
 void launcher_settings_destroy(LauncherSettings *s) {
-    if (s && s->rows.input)
-        input_capture_cancel(s->rows.input);
+    if (s) {
+        wipe_secret(s->account_typed);
+        if (s->rows.input)
+            input_capture_cancel(s->rows.input);
+    }
+    /* A request still running must not outlive the settings it answers to. */
+    account_cancel();
+    achievement_lists_cancel();
     delete s;
 }
 
+int launcher_settings_category(const LauncherSettings *s) {
+    return s->page.category;
+}
+
 void launcher_settings_show(LauncherSettings *s, int category) {
-    if (!settings_rows_category(category))
+    if (!settings_rows_category_present(s->rows, category))
         return;
+    save_category_place(s);
+    /* Each entering of the screen, and each return to its list, fetches anew; between two episodes' lists nothing is fetched again. */
+    const bool between_lists = s->shown_category && settings_rows_achievement_list(s->page.category) &&
+                               settings_rows_achievement_list(category);
     s->page = SettingsPage();
     s->page.category = category;
     s->before.clear();
-    for (int i = 0; i < s->tabs->GetNumChildren(); i++)
+    if (settings_rows_achievement_list(category) && !s->rows.in_game && !between_lists)
+        s->lists_wanted = true;
+    s->shown_category = true;
+    if (category < settings_rows_achievements())
+        s->memory.last_category = category;
+    /* The settings and the Achievements screen each show their own tabs. */
+    const bool achievements = category >= settings_rows_achievements();
+    /* The list's boxes take the whole width, with nothing beside them. */
+    s->list.box->GetParentNode()->SetClass("is-boxes", settings_rows_achievement_list(category));
+    for (int i = 0; i < s->tabs->GetNumChildren(); i++) {
         s->tabs->GetChild(i)->SetClass("is-current", i == category);
-    show_page(s, 0, 0.0f);
+        s->tabs->GetChild(i)->SetClass("is-other", (i >= settings_rows_achievements()) != achievements ||
+                                                  !settings_rows_category_present(s->rows, i));
+    }
+    const auto it = s->memory.categories.find(category);
+    if (it != s->memory.categories.end()) {
+        show_page(s, it->second.focus, it->second.scroll);
+        if (it->second.has_row) {
+            for (size_t i = 0; i < s->shown.size(); i++) {
+                if (s->shown[i].enabled && same_row(s->shown[i].row, it->second.row)) {
+                    set_focus(s, static_cast<int>(i));
+                    break;
+                }
+            }
+        }
+        if (s->focus >= 0)
+            launcher_list_reveal(s->list, s->shown[static_cast<size_t>(s->focus)].element);
+        launcher_list_mark_edges(s->list);
+    } else {
+        show_page(s, 0, 0.0f);
+    }
 }
 
+void launcher_settings_hide(LauncherSettings *s) {
+    if (!s)
+        return;
+    save_category_place(s);
+    s->shown_category = false;
+    /* Nothing pumps a fetch once the screen is left, and the next entering fetches anew. */
+    if (s->rows.lists_fetching || s->lists_wanted) {
+        achievement_lists_cancel();
+        s->rows.lists_fetching = false;
+        s->lists_wanted = false;
+    }
+}
+
+int launcher_settings_last_category(const LauncherSettings *s) {
+    if (!s)
+        return 0;
+    return settings_rows_category(s->memory.last_category) ? s->memory.last_category : 0;
+}
+
+SettingsMemory launcher_settings_memory(const LauncherSettings *s) {
+    return s ? s->memory : SettingsMemory{};
+}
+
+void launcher_settings_set_memory(LauncherSettings *s, const SettingsMemory &memory) {
+    if (s)
+        s->memory = memory;}
+
 void launcher_settings_open(LauncherSettings *s, const SettingsPage &page) {
-    s->before.push_back({s->page, s->focus, s->list.rows->GetScrollTop()});
+    Place place;
+    place.page = s->page;
+    place.focus = s->focus;
+    place.scroll = s->list.rows->GetScrollTop();
+    if (s->focus >= 0 && s->focus < static_cast<int>(s->shown.size())) {
+        place.has_row = true;
+        place.row = s->shown[static_cast<size_t>(s->focus)].row;
+    }
+    s->before.push_back(place);
     const int category = s->page.category;
     s->page = page;
     s->page.category = category;
@@ -613,27 +923,44 @@ void launcher_settings_returned(LauncherSettings *s) {
 }
 
 std::string launcher_settings_select_text(const LauncherSettings *s) {
-    const int link = s->focus >= 0 ? s->shown[static_cast<size_t>(s->focus)].row.link : SETTINGS_LINK_NONE;
+    if (s->left)
+        return ui_text("launcher.home.select");
+    if (s->focus < 0)
+        return "";
+    const SettingsRow &row = s->shown[static_cast<size_t>(s->focus)].row;
+    if (row.kind == SETTINGS_ROW_ACHIEVEMENT)
+        return ""; /* there is nothing to choose */
+    const int link = row.link;
     return ui_text(link == SETTINGS_LINK_EXPORT     ? "launcher.saves.export"
                    : link == SETTINGS_LINK_LICENSES ? "launcher.setup.data_folder"
                                                     : "launcher.home.select");
 }
 
 std::string launcher_settings_reset_text(const LauncherSettings *s) {
+    if (s->left || s->focus < 0)
+        return "";
+    const SettingsRow &row = s->shown[static_cast<size_t>(s->focus)].row;
     if (s->page.kind == SETTINGS_PAGE_SOURCES) {
-        const bool source =
-            s->focus >= 0 && s->shown[static_cast<size_t>(s->focus)].row.setting == SETTINGS_CONTROL_MODE;
-        return source ? ui_text("launcher.mods.remove") : "";
+        return row.setting == SETTINGS_CONTROL_MODE ? ui_text("launcher.mods.remove") : "";
     }
-    const SettingsRow *row = s->focus >= 0 ? &s->shown[static_cast<size_t>(s->focus)].row : nullptr;
-    if (row && row->kind == SETTINGS_ROW_PATH)
-        return !zcfg_get_string(row->option)[0]       ? ""
-               : row->link == SETTINGS_LINK_FONT ? ui_text("launcher.options.default")
-                                                 : ui_text("launcher.controls.clear");
-    if (row && (row->kind == SETTINGS_ROW_LINK || row->link != SETTINGS_LINK_NONE))
+    if (row.kind == SETTINGS_ROW_ACHIEVEMENT)
+        return ""; /* its box holds it */
+    if (row.kind == SETTINGS_ROW_PATH)
+        return !zcfg_get_string(row.option)[0]       ? ""
+               : row.link == SETTINGS_LINK_FONT ? ui_text("launcher.options.default")
+                                                : ui_text("launcher.controls.clear");
+    if (row.kind == SETTINGS_ROW_LINK || row.link != SETTINGS_LINK_NONE)
         return "";
     const bool defaults = s->page.kind != SETTINGS_PAGE_SAVES && s->page.kind != SETTINGS_PAGE_LICENSES;
     return defaults ? ui_text("launcher.options.default") : "";
+}
+
+std::string launcher_settings_clear_text(LauncherSettings *s) {
+    if (s->focus < 0 || s->left || s->page.kind == SETTINGS_PAGE_SOURCES)
+        return "";
+    return settings_row_can_clear(&s->rows, s->shown[static_cast<size_t>(s->focus)].row)
+               ? ui_text("launcher.controls.clear")
+               : "";
 }
 
 void launcher_settings_move(LauncherSettings *s, HomeMove move, int size) {
@@ -641,12 +968,31 @@ void launcher_settings_move(LauncherSettings *s, HomeMove move, int size) {
     switch (move) {
     case MOVE_UP: focus_step(s, -1); break;
     case MOVE_DOWN: focus_step(s, 1); break;
+    case MOVE_PAGE_UP: focus_page(s, -1); break;
+    case MOVE_PAGE_DOWN: focus_page(s, 1); break;
     case MOVE_LEFT: step_value(s, -size); break;
     case MOVE_RIGHT: step_value(s, size); break;
     case MOVE_SELECT: choose(s); break;
     case MOVE_RESET: reset_row(s); break;
+    case MOVE_CLEAR: clear_row(s, SETTINGS_CLEAR_ALL); break;
     case MOVE_PREV:
-    case MOVE_NEXT: launcher_settings_show(s, s->page.category + (move == MOVE_PREV ? -1 : 1)); break;
+    case MOVE_NEXT: {
+        int count = 0;
+        while (settings_rows_category(count))
+            count++;
+        /* The Settings tabs and the Achievements tabs wrap on their own, past the ones not there. */
+        const int split = settings_rows_achievements();
+        const bool achievements = s->page.category >= split;
+        const int first = achievements ? split : 0, size = achievements ? count - split : split;
+        for (int step = 1; step < size; step++) {
+            const int offset = (s->page.category - first + (move == MOVE_PREV ? size - step : step)) % size;
+            if (settings_rows_category_present(s->rows, first + offset)) {
+                launcher_settings_show(s, first + offset);
+                break;
+            }
+        }
+        break;
+    }
     default: break;
     }
 }
@@ -700,6 +1046,18 @@ void launcher_settings_end_live(LauncherSettings *s) {
 
 HomeMove launcher_settings_pointer(LauncherSettings *s, Rml::Event &event) {
     Rml::Element *target = event.GetTargetElement();
+    if (event == Rml::EventId::Click) {
+        if (Rml::Element *prompt = launcher_with_class(target, "prompt-action")) {
+            if (prompt->GetId() == "prompt-clear-box") {
+                clear_row(s, SETTINGS_CLEAR_ALL);
+                return MOVE_NONE;
+            }
+            if (prompt->GetId() == "prompt-reset-box") {
+                reset_row(s);
+                return MOVE_NONE;
+            }
+        }
+    }
     if (Rml::Element *tab = launcher_with_class(target, "category")) {
         for (int i = 0; event == Rml::EventId::Click && i < s->tabs->GetNumChildren(); i++)
             if (s->tabs->GetChild(i) == tab)
@@ -719,10 +1077,24 @@ HomeMove launcher_settings_pointer(LauncherSettings *s, Rml::Event &event) {
             set_focus(s, index);
         if (event != Rml::EventId::Mousedown || launcher_with_class(target, "path-clear"))
             return MOVE_NONE;
+        const int button = event.GetParameter("button", 0);
+        if (button == 1) {
+            const Shown &shown = s->shown[static_cast<size_t>(index)];
+            if (shown.row.kind == SETTINGS_ROW_BIND) {
+                const int scope = is_inside(target, shown.value) ? SETTINGS_CLEAR_KEYBOARD
+                                  : is_inside(target, shown.pad) ? SETTINGS_CLEAR_GAMEPAD
+                                                                 : SETTINGS_CLEAR_ALL;
+                clear_row(s, scope);
+            } else if ((shown.row.kind == SETTINGS_ROW_ITEM && shown.row.page == SETTINGS_PAGE_SOURCES) ||
+                       (s->page.kind == SETTINGS_PAGE_SOURCES && shown.row.setting == SETTINGS_CONTROL_MODE)) {
+                clear_row(s, SETTINGS_CLEAR_ALL);
+            }
+            return MOVE_NONE;
+        }
         if (Rml::Element *arrow = launcher_with_class(target, "arrow")) {
-            if (event.GetParameter("button", 0) == 0)
+            if (button == 0)
                 return arrow->IsClassSet("arrow-left") ? MOVE_LEFT : MOVE_RIGHT;
-        } else if (activates(s, s->shown[static_cast<size_t>(index)].row)) {
+        } else if (button == 0 && activates(s, s->shown[static_cast<size_t>(index)].row)) {
             press(s, index, zp_time_ns() + kRowPressNs);
         }
     } else if (event == Rml::EventId::Click) {
@@ -740,6 +1112,9 @@ void launcher_settings_keep_focus(LauncherSettings *s) {
         Rml::Element *row = s->shown[static_cast<size_t>(s->focus)].element;
         if (!row->IsPseudoClassSet("focus"))
             row->Focus();
+    } else if (Rml::Context *ctx = s->document->GetContext()) {
+        if (Rml::Element *focused = ctx->GetFocusElement())
+            focused->Blur();
     }
 }
 
@@ -752,7 +1127,27 @@ void launcher_settings_refresh(LauncherSettings *s) {
     launcher_list_mark_edges(s->list);
 }
 
+/* The achievement lists, fetched while the Achievements screen wants them. */
+static void lists_update(LauncherSettings *s) {
+    bool changed = false;
+    if (s->lists_wanted && !s->account_checking && s->ask == ASK_NOTHING) {
+        s->lists_wanted = false;
+        s->rows.lists_fetching = achievement_lists_fetch(zlog_channel("achievements"));
+        changed = s->rows.lists_fetching;
+    }
+    if (achievement_lists_turn())
+        changed = true;
+    if (s->rows.lists_fetching && !achievement_lists_busy()) {
+        s->rows.lists_fetching = false;
+        changed = true;
+    }
+    if (changed && settings_rows_achievement_list(s->page.category))
+        launcher_settings_reload(s);
+}
+
 void launcher_settings_update(LauncherSettings *s, uint64_t now_ns) {
+    account_update(s);
+    lists_update(s);
     if (s->listening >= 0 && input_capture_update(s->rows.input, now_ns) != ZI_CAPTURE_WAITING) {
         listen(s, -1);
         if (s->page.kind == SETTINGS_PAGE_SOURCES)
@@ -776,14 +1171,41 @@ void launcher_settings_update(LauncherSettings *s, uint64_t now_ns) {
 }
 
 bool launcher_settings_moving(const LauncherSettings *s) {
-    return s->stale || s->pressed >= 0 || s->listening >= 0 || launcher_list_scrolled(s->list);
+    if (s->ask == ASK_ACCOUNT_WAIT || s->account_checking)
+        return true; /* the answer arrives in a later frame */
+    if (!s->shown_category)
+        return false;
+    return s->lists_wanted || s->rows.lists_fetching || s->stale || s->pressed >= 0 || s->listening >= 0 ||
+           launcher_list_scrolled(s->list);
 }
 
 bool launcher_settings_capturing(const LauncherSettings *s) {
     return s->listening >= 0;
 }
 
+/* At the launcher's start: the kept sign-in is checked, when achievements are on. */
+void launcher_settings_check_account(LauncherSettings *s) {
+    const ZcfgOption *enabled = zcfg_find(s->rows.registry, "achievements.enabled");
+    if (!enabled || !zcfg_get_bool(enabled))
+        return;
+    account_check(account_option(s), zlog_channel("achievements"));
+    s->account_checking = true;
+}
+
+bool launcher_settings_account_asks(LauncherSettings *s) {
+    account_update(s);
+    return is_account_ask(s->ask) || s->account_checking;
+}
+
+bool launcher_settings_account_dialog(const LauncherSettings *s) {
+    return is_account_ask(s->ask);
+}
+
 bool launcher_settings_question(LauncherSettings *s, HomeDialog *dialog) {
+    if (is_account_ask(s->ask)) {
+        account_dialog(s, dialog);
+        return true;
+    }
     if (s->ask != ASK_NOTHING) {
         profiles_dialog(s, dialog);
         return true;
@@ -810,6 +1232,10 @@ bool launcher_settings_question(LauncherSettings *s, HomeDialog *dialog) {
 }
 
 void launcher_settings_answer(LauncherSettings *s, int choice, const std::string &text) {
+    if (is_account_ask(s->ask)) {
+        account_answer(s, choice, text);
+        return;
+    }
     if (s->ask != ASK_NOTHING) {
         profiles_answer(s, choice, text);
         return;

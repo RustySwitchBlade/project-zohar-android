@@ -338,6 +338,7 @@ void x1_UmnMain(void) {
         break;
     }
     x1_StepPassLeave(&umnPass);
+    x1_tyaUmlDispCacheClear();
 
     /* Tear down: copy the last frame, run the remaining tasks and break every menu model. */
     UmnFrameCopy(x1_sRender.width << 5, x1_sRender.height << 5);
@@ -457,7 +458,8 @@ void x1_UmnMain2(int menuId) {
         x1_StepPassLeave(&mailPass);
     }
 
-    /* Leave UMN: restore the game state and reload its resources. */
+    /* Leave UMN: release UML page/database caches, restore the game state and reload its resources. */
+    x1_tyaUmlDispCacheClear();
     x1_MenuLoadCancel();
     UmnFrameCopy(x1_sRender.width << 5, x1_sRender.height << 5);
     x1_xglTaskExecute(x1_task_xmx);

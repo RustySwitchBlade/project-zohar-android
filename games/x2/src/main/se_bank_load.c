@@ -24,7 +24,7 @@ int x2_seBankLoadFile(int slot, const char *name, const char *directory, int ban
     int result;
     int size;
 
-    if (slot >= SE_BANK_SLOT_COUNT) {
+    if (slot < 0 || slot >= SE_BANK_SLOT_COUNT) {
         return 0;
     }
     x2_snd_bank_free(slot);
@@ -87,7 +87,7 @@ int x2_seBankLoadDefault(int slot, const char *name) {
 int x2_seBankLoadMemory(int slot, void *vsf, void *prj, int bank_address) {
     int result;
 
-    if (slot >= SE_BANK_SLOT_COUNT) {
+    if (slot < 0 || slot >= SE_BANK_SLOT_COUNT) {
         return 0;
     }
     x2_snd_bank_free(slot);

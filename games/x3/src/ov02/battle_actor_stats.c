@@ -2,8 +2,10 @@
  * OV02 original TU 75: 0x00aa6348..0x00aa6518 (4 functions)
  */
 #include "common.h"
+#include "main/battle_shared.h"
 #include "ov02/robo.h"
 #include "ov02/kmisc.h"
+#include "x3_cheats.h"
 
 typedef int s32;
 
@@ -42,6 +44,10 @@ void x3_battleHpAddClamped(BattleActor *actor, s32 delta) {
     BattleStats *capStoreStats;
     BattleStats *hpMaxSourceStats;
 
+    if (delta < 0 && x3_cheat_no_damage() && actor != 0 && actor->battleKey > 0 &&
+        actor->battleKey < BATTLE_UNIT_COUNT) {
+        return;
+    }
     owner = actor->battleUnit;
     hpStoreStats = 0;
     if (owner != 0) {
@@ -98,6 +104,10 @@ void x3_battleEpAddClamped(BattleActor *actor, s32 delta) {
     BattleStats *capStoreStats;
     BattleStats *epMaxSourceStats;
 
+    if (delta < 0 && x3_cheat_infinite_ep() && actor != 0 && actor->battleKey > 0 &&
+        actor->battleKey < BATTLE_UNIT_COUNT) {
+        return;
+    }
     owner = actor->battleUnit;
     epStoreStats = 0;
     if (owner != 0) {

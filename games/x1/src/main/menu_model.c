@@ -690,46 +690,60 @@ void x1_MenuModelResourceMain(void) {
         *result = resource;
         x1_MenuModelResourceState.resource = 0;
     }
-    /* Moves the first queued request into slot 0 when the slot is empty. */
-    if (x1_MenuModelResourceState.requests[0].result == 0) {
-        for (i = 1; i < MENU_MODEL_REGION_COUNT; i++) {
-            if (x1_MenuModelResourceState.requests[i].result != 0) {
-                x1_MenuModelResourceState.requests[0].result = x1_MenuModelResourceState.requests[i].result;
-                x1_MenuModelResourceState.requests[0].loadParam = x1_MenuModelResourceState.requests[i].loadParam;
-                x1_MenuModelResourceState.requests[0].resourceId = x1_MenuModelResourceState.requests[i].resourceId;
-                x1_MenuModelResourceState.requests[i].loadParam = 0;
-                x1_MenuModelResourceState.requests[i].result = 0;
-                x1_MenuModelResourceState.requests[i].resourceId = 0;
-                break;
+    /* Moves the first queued request into slot 0 when the slot is empty, immediately completing
+     * any already-resident cache hits in the same tick instead of burning a logic frame per hit. */
+    for (;;) {
+        if (x1_MenuModelResourceState.requests[0].result == 0) {
+            for (i = 1; i < MENU_MODEL_REGION_COUNT; i++) {
+                if (x1_MenuModelResourceState.requests[i].result != 0) {
+                    x1_MenuModelResourceState.requests[0].result = x1_MenuModelResourceState.requests[i].result;
+                    x1_MenuModelResourceState.requests[0].loadParam = x1_MenuModelResourceState.requests[i].loadParam;
+                    x1_MenuModelResourceState.requests[0].resourceId = x1_MenuModelResourceState.requests[i].resourceId;
+                    x1_MenuModelResourceState.requests[i].loadParam = 0;
+                    x1_MenuModelResourceState.requests[i].result = 0;
+                    x1_MenuModelResourceState.requests[i].resourceId = 0;
+                    break;
+                }
             }
         }
-    }
-    if (x1_MenuModelResourceState.requests[0].result == 0) {
-        return;
-    }
-    activeState = &x1_MenuModelResourceState;
-    resourceId = x1_MenuModelResourceState.requests[0].resourceId;
-    if (resourceId & MENU_MODEL_MOTION_ID_FLAG) {
-        activeState->resource = x1_MenuModelMemoryGet(resourceId, MENU_MODEL_MEMORY_TYPE_MOTION);
-    } else {
-        resourceClass = resourceId >> 12;
-        activeState->resource = x1_MenuModelMemoryGet(resourceId, memoryTypes[resourceClass]);
-    }
-    if (x1_MenuModelResourceState.resource == 0) {
-        MenuModelResourceAccess **result = x1_MenuModelResourceState.requests[0].result;
+        if (x1_MenuModelResourceState.requests[0].result == 0) {
+            return;
+        }
+        activeState = &x1_MenuModelResourceState;
+        resourceId = x1_MenuModelResourceState.requests[0].resourceId;
+        if (resourceId & MENU_MODEL_MOTION_ID_FLAG) {
+            activeState->resource = x1_MenuModelMemoryGet(resourceId, MENU_MODEL_MEMORY_TYPE_MOTION);
+        } else {
+            resourceClass = resourceId >> 12;
+            activeState->resource = x1_MenuModelMemoryGet(resourceId, memoryTypes[resourceClass]);
+        }
+        if (x1_MenuModelResourceState.resource == 0) {
+            MenuModelResourceAccess **result = x1_MenuModelResourceState.requests[0].result;
 
-        x1_MenuModelResourceState.requests[0].resourceId = 0;
-        *result = MENU_MODEL_RESOURCE_FAILED;
-        x1_MenuModelResourceState.requests[0].result = 0;
-        x1_MenuModelResourceState.requests[0].loadParam = 0;
+            x1_MenuModelResourceState.requests[0].resourceId = 0;
+            *result = MENU_MODEL_RESOURCE_FAILED;
+            x1_MenuModelResourceState.requests[0].result = 0;
+            x1_MenuModelResourceState.requests[0].loadParam = 0;
+            return;
+        }
+        if (x1_MenuModelResourceState.resource->status == 1 &&
+            x1_MenuModelResourceState.resource->resourceId == resourceId) {
+            MenuModelResourceAccess *resource = x1_MenuModelResourceState.resource;
+            MenuModelResourceAccess **result = x1_MenuModelResourceState.requests[0].result;
+
+            if (resourceId & MENU_MODEL_MOTION_ID_FLAG) {
+                x1_MenuModelFlag |= MENU_MODEL_FLAG_MOTION_LOADED;
+            }
+            x1_MenuModelResourceState.requests[0].result = 0;
+            *result = resource;
+            x1_MenuModelResourceState.resource = 0;
+            continue;
+        }
+        x1_MenuModelResourceState.resource->status = 0;
+        x1_MenuModelResourceLoad(resourceId, x1_MenuModelResourceState.resource, memoryTypes[resourceClass],
+                                 x1_MenuModelResourceState.requests[0].loadParam);
         return;
     }
-    if (x1_MenuModelResourceState.resource->status == 1 && x1_MenuModelResourceState.resource->resourceId == resourceId) {
-        return;
-    }
-    x1_MenuModelResourceState.resource->status = 0;
-    x1_MenuModelResourceLoad(resourceId, x1_MenuModelResourceState.resource, memoryTypes[resourceClass],
-                          x1_MenuModelResourceState.requests[0].loadParam);
 }
 
 /* Queues a request in the first free slot after the active one; drops it when none is free. */
@@ -790,6 +804,11 @@ static void MenuModelSubWindowApply(MenuModelUnit *unit) {
     }
     x1_xglCameraSetWindow(subWindow->camera, subWindow->x + shift, subWindow->y, subWindow->width + shift,
                           subWindow->height);
+    if (subWindow->camera != 0) {
+        /* Refresh screenScale/screenOffset/viewMatrix immediately so the scissor window and
+         * projection stay in sync on the same frame (both logic passes and >30 FPS draw runs). */
+        x1_xglCameraMove(subWindow->camera);
+    }
     x1_nmlModelUseSubWindow(subWindow->studioId, subWindow->mode);
     if (subWindow->mode == 1) {
         x1_actor->windowId = subWindow->studioId;
@@ -859,6 +878,9 @@ void x1_MenuModelSubWindowSet(MenuModelUnit *unit, int studioId, int mode) {
     x1_xglCameraInit(camera);
     x1_xglCameraSetWindow(camera, 0, 0, 0, 0);
     camera->state = camera->active = 1;
+    /* Seed screen->projection from resolution on creation so the first MenuModelSubWindowApply
+     * computes a valid guard band and frustum immediately. */
+    x1_xglCameraMove(camera);
     x1_nmlModelUseSubWindow(studioId, mode);
     if (mode == 1) {
         x1_nmlModelSetWindow(studioId);
@@ -1484,6 +1506,10 @@ static void MenuModelDrawAgain(MenuModelUnit *unit) {
     x1_xglStudioChange(0);
     x1_xglStudioGetCamera2(0)->active = 1;
     if (unit->subWindow != 0) {
+        x1_StepShownAgain(&unit->subWindow->x);
+        x1_StepShownAgain(&unit->subWindow->y);
+        x1_StepShownAgain(&unit->subWindow->width);
+        x1_StepShownAgain(&unit->subWindow->height);
         MenuModelSubWindowApply(unit);
     }
     /* The actor takes the control's pose again: the extra functions above moved the control to

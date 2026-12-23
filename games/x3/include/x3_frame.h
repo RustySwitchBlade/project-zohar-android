@@ -97,8 +97,10 @@ int x3_frame_soft_copies(void);
 void x3_frame_anchor_set(int anchor);
 int x3_frame_anchor(void);
 /* For a queue that draws later: makes an anchor current for the draws of one queued record
- * without changing what x3_frame_anchor gives. */
+ * without changing what x3_frame_anchor gives. x3_frame_anchor_applied returns the anchor
+ * currently in effect for draws (the last set or applied anchor). */
 void x3_frame_anchor_apply(int anchor);
+int x3_frame_anchor_applied(void);
 /* How far right of its place in the original picture a point of an element with the given
  * anchor lies in the coordinates of the wide picture (0 at its left edge): for code that places
  * something in those coordinates (a camera's window) inside an anchored element. 0 for the

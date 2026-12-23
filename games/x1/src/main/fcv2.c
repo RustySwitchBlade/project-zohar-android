@@ -538,88 +538,54 @@ static u32 FCV_getFKeyType(u32 keyIndex, u8 *types) {
  * the key and back within a logic frame (a hand that jerks off its place for two pictures).
  */
 static f32 FCV2_getPackValOnStep(FCV2Pack *pack, void *key_data, s32 key_count, f32 frame);
+static f32 FCV2_getPackValPair(FCV2Pack *pack, void *key_data, s32 key_count, f32 from, f32 to, f32 part);
 
 /* Set while the pose of a picture between two logic frames is produced (x1_FCV2_setBetween). */
 static int fcv2Between;
+static int fcv2BetweenSpan;
+static f32 fcv2SpanFrom;
+static f32 fcv2SpanTo;
+static f32 fcv2SpanPart;
 
 void x1_FCV2_setBetween(int between) {
     fcv2Between = between;
+    fcv2BetweenSpan = 0;
 }
 
-/* True when the curve key covering `frame` is a step key (type == 3), which must snap instead of
- * being linearly interpolated across sub-frames when fcv2Between is active. */
-static int fcv2IsStepKey(const FCV2Pack *pack, const void *key_data, s32 key_count, f32 frame) {
-    const FCV2Sample *previous = key_data;
-    const FCV2Sample *next = previous;
-    const FCV2Sample *near_previous = 0;
-    s32 index;
-    f32 frame_scale = pack->frame_scale;
-
-    if (key_count <= 1)
-        return 0;
-    frame += pack->frame_offset;
-    if (frame <= (f32)previous->frame * frame_scale)
-        return previous->type == 3;
-    switch (previous->type) {
-    case 0:
-    case 2:
-    case 3: next = (const FCV2Sample *)((const u16 *)previous + 4); break;
-    case 4: next = (const FCV2Sample *)((const u16 *)previous + 6); break;
-    case 1: next = previous + 1; break;
-    default: return 0;
-    }
-    for (index = 1; index < key_count; index++) {
-        f32 key_frame = (f32)next->frame * frame_scale;
-        if (near_previous == 0 && (frame - key_frame) < pack->step) {
-            near_previous = previous;
-            break;
-        }
-        previous = next;
-        switch (previous->type) {
-        case 0:
-        case 2:
-        case 3: next = (const FCV2Sample *)((const u16 *)previous + 4); break;
-        case 4: next = (const FCV2Sample *)((const u16 *)previous + 6); break;
-        case 1: next = previous + 1; break;
-        default: return 0;
-        }
-    }
-    return near_previous != 0 && near_previous->type == 3;
+void x1_FCV2_setBetweenSpan(f32 from, f32 to, f32 part) {
+    fcv2Between = 1;
+    fcv2BetweenSpan = 1;
+    fcv2SpanFrom = from;
+    fcv2SpanTo = to;
+    fcv2SpanPart = part;
 }
 
 static f32 FCV2_getPackVal(FCV2Pack *pack, void *key_data, s32 key_count, f32 frame) {
     /* x1_FCV2_setStep stores half the logic-frame step in pack->step. */
     const f32 step = __builtin_fabsf(pack->step) * 2.0f;
 
+    if (fcv2BetweenSpan) {
+        if (fcv2SpanPart > 0.001f && fcv2SpanPart < 0.999f) {
+            return FCV2_getPackValPair(pack, key_data, key_count, fcv2SpanFrom, fcv2SpanTo, fcv2SpanPart);
+        }
+        return FCV2_getPackValOnStep(pack, key_data, key_count, frame);
+    }
     if (fcv2Between && step > 0.0f) {
         const f32 steps = frame / step;
         const f32 whole = __builtin_floorf(steps + 0.001f);
         const f32 part = steps - whole;
 
         if (part > 0.001f && part < 0.999f) {
-            const f32 before = FCV2_getPackValOnStep(pack, key_data, key_count, whole * step);
-            if (fcv2IsStepKey(pack, key_data, key_count, whole * step))
-                return before;
-            const f32 after = FCV2_getPackValOnStep(pack, key_data, key_count, (whole + 1.0f) * step);
-
-            return before + (after - before) * part;
+            return FCV2_getPackValPair(pack, key_data, key_count, whole * step, (whole + 1.0f) * step, part);
         }
     }
     return FCV2_getPackValOnStep(pack, key_data, key_count, frame);
 }
 
-static f32 FCV2_getPackValOnStep(FCV2Pack *pack, void *key_data, s32 key_count, f32 frame) {
-    FCV2Sample *keys = key_data;
-    FCV2Sample *previous = keys;
-    FCV2Sample *next = previous;
-    FCV2Sample *near_previous;
-    FCV2Sample *near_next;
-    FCV2SampleValues *values;
+static f32 fcv2EvalInterval(const FCV2Sample *near_previous, const FCV2Sample *near_next, f32 frame, f32 frame_scale,
+                            f32 step_thresh, f32 near_distance, const FCV2Sample *last_previous) {
+    const FCV2SampleValues *values;
     u16 previous_type;
-    s32 index;
-    f32 frame_scale;
-    f32 first_frame;
-    f32 near_distance;
     f32 previous_frame;
     f32 next_frame;
     f32 previous_value;
@@ -627,63 +593,10 @@ static f32 FCV2_getPackValOnStep(FCV2Pack *pack, void *key_data, s32 key_count, 
     f32 previous_out_tangent;
     f32 next_in_tangent;
 
-    switch (previous->type) {
-    case 0:
-    case 2:
-    case 3: next = (FCV2Sample *)((u16 *)keys + 4); break;
-    case 4: next = (FCV2Sample *)((u16 *)keys + 6); break;
-    case 1: next = keys + 1; break;
-    default: break;
-    }
-
-    frame_scale = pack->frame_scale;
-    frame += pack->frame_offset;
-    first_frame = (f32)keys->frame * frame_scale;
-    /* near_distance starts at the first key's time; a key within pack->step replaces it. */
-    near_distance = first_frame;
-    if (frame <= first_frame) {
-        values = &keys->values;
-        for (index = 1; index < key_count; index++) {
-            switch (next->type) {
-            case 0:
-            case 2:
-            case 3: next = (FCV2Sample *)((u16 *)next + 4); break;
-            case 4: next = (FCV2Sample *)((u16 *)next + 6); break;
-            case 1: next = next + 1; break;
-            default: break;
-            }
-        }
-        pack->x1_cursor = next;
-        return values->value;
-    }
-
-    /* Scan the keys for one within pack->step of frame. */
-    near_previous = 0;
-    near_next = 0;
-    for (index = 1; index < key_count; index++) {
-        f32 key_frame = (f32)next->frame * frame_scale;
-        f32 distance = frame - key_frame;
-
-        if (near_previous == 0 && distance < pack->step) {
-            near_distance = __builtin_fabsf(distance);
-            near_previous = previous;
-            near_next = next;
-        }
-        previous = next;
-        switch (previous->type) {
-        case 0:
-        case 2:
-        case 3: next = (FCV2Sample *)((u16 *)next + 4); break;
-        case 4: next = (FCV2Sample *)((u16 *)next + 6); break;
-        case 1: next = next + 1; break;
-        default: break;
-        }
-    }
-    pack->x1_cursor = next;
     if (near_previous == 0) {
-        return previous->values.value;
+        return last_previous->values.value;
     }
-    if (near_distance < pack->step * 0.5f) {
+    if (near_distance < step_thresh * 0.5f) {
         return near_next->values.value;
     }
 
@@ -760,6 +673,166 @@ static f32 FCV2_getPackValOnStep(FCV2Pack *pack, void *key_data, s32 key_count, 
     }
     default: return 0.0f;
     }
+}
+
+/*
+ * Single-pass fused evaluation for high-FPS sub-frame interpolation between `from` and `to`:
+ * walks the variable-stride key array once to locate both intervals, test whether `from` lands
+ * on a step key (type == 3), and advance pack->x1_cursor, producing bit-for-bit identical
+ * results to calling FCV2_getPackValOnStep(from), fcv2IsStepKey(from), and FCV2_getPackValOnStep(to).
+ */
+static f32 FCV2_getPackValPair(FCV2Pack *pack, void *key_data, s32 key_count, f32 from, f32 to, f32 part) {
+    FCV2Sample *keys = key_data;
+    FCV2Sample *previous = keys;
+    FCV2Sample *next = previous;
+    FCV2Sample *near_prev_a = 0;
+    FCV2Sample *near_next_a = 0;
+    FCV2Sample *near_prev_b = 0;
+    FCV2Sample *near_next_b = 0;
+    f32 frame_scale = pack->frame_scale;
+    f32 step_thresh = pack->step;
+    f32 fa = from + pack->frame_offset;
+    f32 fb = to + pack->frame_offset;
+    f32 first_frame = (f32)keys->frame * frame_scale;
+    f32 near_dist_a = first_frame;
+    f32 near_dist_b = first_frame;
+    int a_before_first = (fa <= first_frame);
+    int b_before_first = (fb <= first_frame);
+    int a_bad_type = 0;
+    s32 index;
+    f32 before;
+    f32 after;
+    int is_step = 0;
+
+    switch (previous->type) {
+    case 0:
+    case 2:
+    case 3: next = (FCV2Sample *)((u16 *)keys + 4); break;
+    case 4: next = (FCV2Sample *)((u16 *)keys + 6); break;
+    case 1: next = keys + 1; break;
+    default: a_bad_type = 1; break;
+    }
+
+    for (index = 1; index < key_count; index++) {
+        if ((!a_before_first && near_prev_a == 0) || (!b_before_first && near_prev_b == 0)) {
+            f32 key_frame = (f32)next->frame * frame_scale;
+
+            if (!a_before_first && near_prev_a == 0) {
+                f32 dist_a = fa - key_frame;
+                if (dist_a < step_thresh) {
+                    near_dist_a = __builtin_fabsf(dist_a);
+                    near_prev_a = previous;
+                    near_next_a = next;
+                }
+            }
+            if (!b_before_first && near_prev_b == 0) {
+                f32 dist_b = fb - key_frame;
+                if (dist_b < step_thresh) {
+                    near_dist_b = __builtin_fabsf(dist_b);
+                    near_prev_b = previous;
+                    near_next_b = next;
+                }
+            }
+        }
+        previous = next;
+        switch (previous->type) {
+        case 0:
+        case 2:
+        case 3: next = (FCV2Sample *)((u16 *)next + 4); break;
+        case 4: next = (FCV2Sample *)((u16 *)next + 6); break;
+        case 1: next = next + 1; break;
+        default:
+            if (!a_before_first && near_prev_a == 0)
+                a_bad_type = 1;
+            break;
+        }
+    }
+    pack->x1_cursor = next;
+
+    before = a_before_first
+                 ? keys->values.value
+                 : fcv2EvalInterval(near_prev_a, near_next_a, fa, frame_scale, step_thresh, near_dist_a, previous);
+
+    if (key_count > 1) {
+        if (a_before_first)
+            is_step = (keys->type == 3);
+        else if (!a_bad_type && near_prev_a != 0)
+            is_step = (near_dist_a < step_thresh * 0.5f) ? (near_next_a->type == 3) : (near_prev_a->type == 3);
+    }
+    if (is_step)
+        return before;
+
+    after = b_before_first
+                ? keys->values.value
+                : fcv2EvalInterval(near_prev_b, near_next_b, fb, frame_scale, step_thresh, near_dist_b, previous);
+
+    return before + (after - before) * part;
+}
+
+static f32 FCV2_getPackValOnStep(FCV2Pack *pack, void *key_data, s32 key_count, f32 frame) {
+    FCV2Sample *keys = key_data;
+    FCV2Sample *previous = keys;
+    FCV2Sample *next = previous;
+    FCV2Sample *near_previous;
+    FCV2Sample *near_next;
+    s32 index;
+    f32 frame_scale;
+    f32 first_frame;
+    f32 near_distance;
+
+    switch (previous->type) {
+    case 0:
+    case 2:
+    case 3: next = (FCV2Sample *)((u16 *)keys + 4); break;
+    case 4: next = (FCV2Sample *)((u16 *)keys + 6); break;
+    case 1: next = keys + 1; break;
+    default: break;
+    }
+
+    frame_scale = pack->frame_scale;
+    frame += pack->frame_offset;
+    first_frame = (f32)keys->frame * frame_scale;
+    /* near_distance starts at the first key's time; a key within pack->step replaces it. */
+    near_distance = first_frame;
+    if (frame <= first_frame) {
+        for (index = 1; index < key_count; index++) {
+            switch (next->type) {
+            case 0:
+            case 2:
+            case 3: next = (FCV2Sample *)((u16 *)next + 4); break;
+            case 4: next = (FCV2Sample *)((u16 *)next + 6); break;
+            case 1: next = next + 1; break;
+            default: break;
+            }
+        }
+        pack->x1_cursor = next;
+        return keys->values.value;
+    }
+
+    /* Scan the keys for one within pack->step of frame. */
+    near_previous = 0;
+    near_next = 0;
+    for (index = 1; index < key_count; index++) {
+        f32 key_frame = (f32)next->frame * frame_scale;
+        f32 distance = frame - key_frame;
+
+        if (near_previous == 0 && distance < pack->step) {
+            near_distance = __builtin_fabsf(distance);
+            near_previous = previous;
+            near_next = next;
+        }
+        previous = next;
+        switch (previous->type) {
+        case 0:
+        case 2:
+        case 3: next = (FCV2Sample *)((u16 *)next + 4); break;
+        case 4: next = (FCV2Sample *)((u16 *)next + 6); break;
+        case 1: next = next + 1; break;
+        default: break;
+        }
+    }
+    pack->x1_cursor = next;
+    return fcv2EvalInterval(near_previous, near_next, frame, frame_scale, pack->step, near_distance, previous);
 }
 
 /*

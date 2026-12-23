@@ -27,6 +27,7 @@
 #
 # game.x1.limit.battle_file_areas          class d     default false     applies at restart
 # game.x1.fix.card_attack_palette          class c     default false     next card game
+# game.x1.fix.utic_card_question           class c     default false     next question
 #
 # ==============================================================================================
 # Class d: original limits with an option
@@ -93,6 +94,21 @@ C1  The card game's attack effect files overlap
           wrong colours in the overwritten palette entries.
     Port: each file has its own allocation and the overwritten bytes are copied over by
           default. Option game.x1.fix.card_attack_palette leaves atac_a whole.
+
+C2  The U-TIC Card question of a return visit never closes
+    Reported: at run time
+    Site: src/main/window.c, Window.print(String[], int), and port/x1_utic_question.c,
+          x1_utic_question_printed.
+    Original: ST1050, the first visit to the U-TIC battleship, ends the question with waitkey(64)
+          and close(). ST1059, the visit through the E.V.S., prints it without either.
+    Observable: the question stays on the screen, its Yes and No never open and the player can do
+          nothing more.
+    Port: as the original by default. Option game.x1.fix.utic_card_question prints the two tags
+          after the question, unless a string of the question already closes the window. A question
+          that stands already stays: the script waits for its window.
+    Proof: cf1059 with the card in the inventory, the card slot's area entered, Cross pressed four
+          times: default, the question still stands 1000 frames later; with the option on, Yes and
+          No open and the script goes on.
 
 # ==============================================================================================
 # Class b: always fixed (crash or memory corruption on the host)

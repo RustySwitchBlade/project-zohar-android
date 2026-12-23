@@ -6,6 +6,7 @@
 #include "x2_save_picture.h"
 #include "x2_saves.h"
 #include "zohar/zdbg_problems.h"
+#include "zohar/zrt.h"
 #include <stdint.h>
 
 /* xglMcRequest commands (the callers in yajima_test.c use the same values). */
@@ -38,8 +39,11 @@ static unsigned char xglMcQueueTop;
 static unsigned char xglMcQueueEnd;
 static McQueueEntry xglMcQueue[16];
 
+static int xglMcMainStep(void);
+
 /* Queues a memory-card request (the parameters are copied for the commands that use them),
- * clears *result and runs one step of xglMcMain. */
+ * clears *result and runs one step of xglMcMain (never draining the whole queue here, because
+ * callers such as save_screen.c set their waiting UI state right after x2_xglMcRequest returns). */
 int x2_xglMcRequest(int port, int command, McRequestParam *param, int *result) {
     int index;
     McQueueEntry *entry;
@@ -67,7 +71,7 @@ int x2_xglMcRequest(int port, int command, McRequestParam *param, int *result) {
         break;
     }
     xglMcQueueEnd = (index + 1) & MC_QUEUE_MASK;
-    x2_xglMcMain();
+    xglMcMainStep();
     return 0;
 }
 
@@ -607,7 +611,7 @@ int x2_xglMcCreateStep(int result);
  * next queued request, refreshes a card's status, or advances the running request (open/close,
  * read/write followed by icon.sys, create, or the directory/list/check-old scans). Returns
  * MC_STATUS_BUSY_BOTH while a request runs, otherwise the card status word. */
-int x2_xglMcMain(void) {
+static int xglMcMainStep(void) {
     XglClock clock;
     int result;
     int sync;
@@ -910,6 +914,33 @@ int x2_xglMcMain(void) {
         break;
     }
     return xglMcState.card_status.combined;
+}
+
+#define MC_FAST_STEPS_MAX 64
+
+int x2_xglMcMain(void) {
+    int status;
+    int steps = 0;
+
+    if (zrt_clock_mode() == ZRT_CLOCK_STEP) {
+        return xglMcMainStep();
+    }
+    for (;;) {
+        status = xglMcMainStep();
+        steps++;
+        if (steps >= MC_FAST_STEPS_MAX) {
+            break;
+        }
+        /* Stop once idle background card polling is running with no queued requests, or once
+         * all queued work has returned to idle with a non-busy status. */
+        if (xglMcState.state == MC_STATE_POLL_INFO && xglMcQueueEnd == xglMcQueueTop) {
+            break;
+        }
+        if (xglMcState.state == MC_STATE_IDLE && xglMcQueueEnd == xglMcQueueTop && status != MC_STATUS_BUSY_BOTH) {
+            break;
+        }
+    }
+    return status;
 }
 
 char *x2_xglMcBasePaths[4] = {x2_xglMcSaveDirBaslus20469, x2_xglMcSaveDirBislps29005, x2_xglMcSaveDirBislps25353, 0};

@@ -29,6 +29,10 @@ std::string text(const char *key, std::initializer_list<std::string> args = {}) 
 
 const char *const kKeyboardPads[] = {"pad1", "pad2", "none"};
 const char *const kButtonSymbols[INPUT_SYMBOLS_COUNT] = {"auto", "original", "xbox"};
+const uint8_t kControlCircle = 13;
+const uint8_t kControlCross = 14;
+static_assert((1u << kControlCircle) == ZI_CIRCLE && (1u << kControlCross) == ZI_CROSS,
+              "kControlCircle and kControlCross must match ZI_CIRCLE and ZI_CROSS");
 const char kSchemePrefix[] = "input.profiles.";
 const char kLegacyPrefix[] = "input.profile.";
 const size_t kMaxNameBytes = 48;
@@ -231,6 +235,12 @@ void input_register_options(ZcfgRegistry *r, const char *settings_path, InputOpt
     now.description_key = "settings.input.button_symbols";
     o->button_symbols =
         zcfg_register_enum(r, "input.button_symbols", INPUT_SYMBOLS_AUTO, kButtonSymbols, INPUT_SYMBOLS_COUNT, &now);
+    now.description_key = "settings.input.swap_confirm";
+    o->swap_confirm = zcfg_register_bool(r, "input.swap_confirm", false, &now);
+    now.description_key = "settings.input.launcher_swap_confirm";
+    o->launcher_swap_confirm = zcfg_register_bool(r, "input.launcher_swap_confirm", false, &now);
+    now.description_key = "settings.input.background_gamepad";
+    o->background_gamepad = zcfg_register_bool(r, "input.background_gamepad", false, &now);
     now.description_key = "settings.input.active_profile";
     o->active = zcfg_register_string(r, "input.active_profile", INPUT_SCHEME_DEFAULT, &now);
     o->games = games;
@@ -411,6 +421,14 @@ void apply_profile(InputRuntime *rt, InputScheme *s, InputProfileOptions *p) {
         return;
     }
     std::vector<ZiBinding> b = effective_bindings(rt, s, p->id);
+    if (rt->options->swap_confirm && zcfg_get_bool(rt->options->swap_confirm)) {
+        for (ZiBinding &x : b) {
+            if (x.control == kControlCross)
+                x.control = kControlCircle;
+            else if (x.control == kControlCircle)
+                x.control = kControlCross;
+        }
+    }
     ZiTuning t = effective_tuning(s, p->id);
     int result = zi_profile_set(p->id.c_str(), b.data(), static_cast<int>(b.size()), &t);
     if (result != Z_OK)
@@ -442,6 +460,7 @@ void follow(InputRuntime *rt, InputScheme *s, InputProfileOptions *p) {
 /* Gives the input module the device profiles of the scheme in effect, and takes away the models'
  * profiles of the one before. */
 void apply_scheme(InputRuntime *rt) {
+    zi_set_swap_confirm(rt->options->swap_confirm && zcfg_get_bool(rt->options->swap_confirm));
     InputScheme *s = find_scheme(rt, active_id(rt));
     follow(rt, s, nullptr);
     std::set<std::string> before = rt->applied_models;
@@ -663,6 +682,7 @@ InputRuntime *input_start(InputOptions *o, int log, const std::string &game) {
     for (ZcfgOption *option : {o->keyboard_pad, o->pad_gamepad[0], o->pad_gamepad[1]})
         zcfg_on_change(option, ports_changed, rt);
     zcfg_on_change(o->active, scheme_changed, rt);
+    zcfg_on_change(o->swap_confirm, scheme_changed, rt);
     zcfg_on_change(o->button_symbols, symbols_changed, rt);
     for (ZcfgOption *option : o->game_scheme)
         zcfg_on_change(option, scheme_changed, rt);
@@ -1261,6 +1281,36 @@ int input_button_symbols(InputRuntime *rt) {
     return zcfg_get_int(rt->options->button_symbols);
 }
 
+int input_set_swap_confirm(InputRuntime *rt, bool swap) {
+    int result = zcfg_set_bool(rt->options->swap_confirm, swap);
+    save(rt);
+    return result;
+}
+
+bool input_swap_confirm(InputRuntime *rt) {
+    return zcfg_get_bool(rt->options->swap_confirm);
+}
+
+int input_set_launcher_swap_confirm(InputRuntime *rt, bool swap) {
+    int result = zcfg_set_bool(rt->options->launcher_swap_confirm, swap);
+    save(rt);
+    return result;
+}
+
+bool input_launcher_swap_confirm(InputRuntime *rt) {
+    return zcfg_get_bool(rt->options->launcher_swap_confirm);
+}
+
+int input_set_background_gamepad(InputRuntime *rt, bool allow) {
+    int result = zcfg_set_bool(rt->options->background_gamepad, allow);
+    save(rt);
+    return result;
+}
+
+bool input_background_gamepad(InputRuntime *rt) {
+    return zcfg_get_bool(rt->options->background_gamepad);
+}
+
 ZcfgRegistry *input_registry(const InputRuntime *rt) {
     return rt->options->registry;
 }
@@ -1325,6 +1375,12 @@ int input_program_unbind(InputRuntime *rt, const std::string &name, int which) {
 
 int input_program_clear(InputRuntime *rt, const std::string &name) {
     return write_program(rt, name, {});
+}
+
+int input_program_clear_device(InputRuntime *rt, const std::string &name, bool keyboard) {
+    if (!program_option(rt, name))
+        return Z_ERROR_NOT_FOUND;
+    return write_program(rt, name, program_sources_of(rt, name, !keyboard));
 }
 
 int input_program_reset(InputRuntime *rt, const std::string &name) {

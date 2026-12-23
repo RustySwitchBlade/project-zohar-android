@@ -21,13 +21,28 @@ uint32_t get_u32(const uint8_t *p) {
 
 bool is_common_effect_package(const std::string &path) {
     std::string lower;
+    lower.reserve(path.size());
     for (char ch : path)
-        lower += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    auto ends_with = [&](const char *tail) {
+        lower += ch == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const size_t slash = lower.find_last_of('\\');
+    if (slash == std::string::npos)
+        return false;
+    const std::string base = lower.substr(slash + 1);
+    if (base != "default.esp" && base != "cfdef.esp")
+        return false;
+    /* Direct ("ef\esp\cfdef.esp") or under a language directory ("ef\esp\us\cfdef.esp", "ef\esp\jp\default.esp"). */
+    const std::string dir = lower.substr(0, slash);
+    auto ends_with = [](const std::string &s, const char *tail) {
         const std::string t(tail);
-        return lower.size() >= t.size() && lower.compare(lower.size() - t.size(), t.size(), t) == 0;
+        return s.size() >= t.size() && s.compare(s.size() - t.size(), t.size(), t) == 0;
     };
-    return ends_with("\\esp\\default.esp") || ends_with("\\esp\\cfdef.esp");
+    if (dir == "esp" || ends_with(dir, "\\esp"))
+        return true;
+    const size_t parent = dir.find_last_of('\\');
+    if (parent == std::string::npos)
+        return false;
+    const std::string grand = dir.substr(0, parent);
+    return grand == "esp" || ends_with(grand, "\\esp");
 }
 
 bool is_nested_effect_package(const std::string &path) {

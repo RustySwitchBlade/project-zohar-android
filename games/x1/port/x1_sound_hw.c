@@ -307,7 +307,7 @@ void x1_sound_hw_dry(int core, unsigned int mask) {
 
 void x1_sound_hw_master_volume(int core, int left, int right) {
     if (core_valid(core))
-        za_core_volume(hw.bank, core, (int16_t)left, (int16_t)right);
+        za_core_volume(hw.bank, core, (int16_t)(left & 0x7fff), (int16_t)(right & 0x7fff));
 }
 
 void x1_sound_hw_input_volume(int core, int left, int right) {

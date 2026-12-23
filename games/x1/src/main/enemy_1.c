@@ -4,6 +4,7 @@
 #include "main/xgl_thread.h"
 #include "enemy_1.h"
 #include "x1_original_defect.h"
+#include "x1_cheats.h"
 #include "zohar/zlog.h"
 
 #include <string.h>
@@ -291,7 +292,15 @@ void x1_Enemy_Damage_Explosion(Actor *x1_actor) {
         stiff = work->stiff_flag;
         if (stiff & ENEMY_STIFF_ACTIVE_BIT)
             x1_Enemy_ActionReady(x1_actor, ENEMY_ACT_STIFF);
-        else
+        else if (x1_cheat_enemies_ignore()) {
+            x1_actor->flags &= ~ACTOR_FLAG_FACE_PLAYER;
+            work->spline_parameter = 0;
+            x1_Homing_Search(x1_actor);
+            if (work->pause_kind == ENEMY_MOVE_STAND_A || work->pause_kind == ENEMY_MOVE_STAND_B)
+                x1_Enemy_ActionReady(x1_actor, ENEMY_ACT_PAUSE);
+            else
+                x1_Enemy_ActionReady(x1_actor, ENEMY_ACT_THREAT);
+        } else
             x1_Enemy_ActionReady(x1_actor, ENEMY_ACT_CHASE);
     }
 }
@@ -968,7 +977,9 @@ void x1_Enemy_Pause(Actor *x1_actor) {
                 work->spline_parameter += 2;
             break;
         case ENEMY_MOVE_ROUTE_THEN_ESCAPE: x1_Enemy_ActionReady(x1_actor, ENEMY_ACT_ESCAPE); break;
-        case ENEMY_MOVE_ROUTE_THEN_ROUTE_CHASE: x1_Enemy_ActionReady(x1_actor, ENEMY_ACT_ROUTE_CHASE); break;
+        case ENEMY_MOVE_ROUTE_THEN_ROUTE_CHASE:
+            x1_Enemy_ActionReady(x1_actor, x1_cheat_enemies_ignore() ? ENEMY_ACT_ROUTE : ENEMY_ACT_ROUTE_CHASE);
+            break;
         default: {
             unsigned short direction = x1_xglSRand() & 1;
 
@@ -1231,6 +1242,16 @@ void x1_ACT_updateEnemy(Actor *self) {
 
     if (self->inUseId != 8705)
         x1_Check_Locater(self);
+    if (x1_cheat_enemies_ignore() &&
+        (work->action == ENEMY_ACT_FOUND || work->action == ENEMY_ACT_CHASE || work->action == ENEMY_ACT_TENTACLE ||
+         work->action == ENEMY_ACT_ROUTE_CHASE)) {
+        work->spline_parameter = 0;
+        self->flags &= ~ACTOR_FLAG_FACE_PLAYER;
+        x1_Homing_Search(self);
+        x1_Enemy_ActionReady(
+            self, (work->pause_kind == ENEMY_MOVE_STAND_A || work->pause_kind == ENEMY_MOVE_STAND_B) ? ENEMY_ACT_PAUSE
+                                                                                                     : ENEMY_ACT_THREAT);
+    }
     /* Runs the handler of the current action. */
     switch (work->action) {
     case ENEMY_ACT_INIT: x1_Enemy_Init(self);
@@ -1310,16 +1331,18 @@ void x1_ACT_updateEnemy(Actor *self) {
         if (self->animation.slot.currentDataId == 1 || self->animation.slot.currentDataId == 3)
             x1_Sound_FootStep(self);
     } else {
-        if (work->action != ENEMY_ACT_ROUTE) {
-            x1_xglSoundEffectStopID(x1_RES_GetEnemySeBank(self->inUseId) + 2, self->number + 1);
-        } else if (x1_SCRIPT_getCfTime() >= 3) {
-            x1_xglSoundEffectPosID(x1_RES_GetEnemySeBank(self->inUseId) + ENEMY_SE_WALK, &self->position.x, 1,
-                                   self->number + 1);
-        }
-        if (work->action != ENEMY_ACT_CHASE) {
-            x1_xglSoundEffectStopID(x1_RES_GetEnemySeBank(self->inUseId) + 4, self->number + 1);
-        } else {
-            x1_xglSoundEffectPosID(x1_RES_GetEnemySeBank(self->inUseId) + 4, &self->position.x, 1, self->number + 1);
+        int bank = x1_RES_GetEnemySeBank(self->inUseId);
+        if (bank >= 0) {
+            if (work->action != ENEMY_ACT_ROUTE) {
+                x1_xglSoundEffectStopID(bank + 2, self->number + 1);
+            } else if (x1_SCRIPT_getCfTime() >= 3) {
+                x1_xglSoundEffectPosID(bank + ENEMY_SE_WALK, &self->position.x, 1, self->number + 1);
+            }
+            if (work->action != ENEMY_ACT_CHASE) {
+                x1_xglSoundEffectStopID(bank + 4, self->number + 1);
+            } else {
+                x1_xglSoundEffectPosID(bank + 4, &self->position.x, 1, self->number + 1);
+            }
         }
     }
     if (work->elec_timer > 0) {

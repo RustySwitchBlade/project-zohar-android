@@ -118,6 +118,7 @@ int main(int argc, char **argv) {
         return 77;
     }
     zr_views_keep_frames(c, 4);
+    zr_context_outputs_ask(c, 1 << ZR_GPU_OUTPUT_MOTION);
 
     /* ---- Frame 1: the draws and their rules ---- */
     const ZrViewParams view1 = make_view(0.0f, 7, 0);

@@ -278,11 +278,16 @@ Vector4 *x1_MEfScatterXY(Vector4 *out, const Vector4 *source, const Vector4 *x1_
 }
 
 /* Returns the world position of a weapon coordinate: the actor matrix applied to the local position, with w = 1. */
-Vector4 *x1_MEfCalcWeaponCoord(Vector4 *destination, const MEfWeaponCoord *weapon) {
+Vector4 *x1_MEfCalcWeaponCoord(Vector4 *destination, const MissileSpawn *weapon) {
     Matrix4 actor_matrix;
+    Vector4 local_position;
 
-    x1_MEfGetActorMatrix(&actor_matrix, weapon->x1_actor, weapon->coordinate);
-    x1_MMathApplyMatrix(destination, &actor_matrix, &weapon->local_position);
+    local_position.x = weapon->position[0];
+    local_position.y = weapon->position[1];
+    local_position.z = weapon->position[2];
+    local_position.w = weapon->position[3];
+    x1_MEfGetActorMatrix(&actor_matrix, (Actor *)weapon->spawn_context2, (u32)weapon->command_flag);
+    x1_MMathApplyMatrix(destination, &actor_matrix, &local_position);
     destination->w = 1.0f;
     return destination;
 }

@@ -14,6 +14,7 @@ typedef unsigned char u8;
 #include "x3_nj_draw.h"
 #include "main/xglFontDraw.h"
 #include "main/battleHudWidgets.h"
+#include "main/hudSequence.h"
 
 /* Zeroes one bar entry: position, length, alpha, fill, inner length and palette. */
 void x3_drawEntryReset(DrawEntry *drawEntry) {
@@ -919,30 +920,24 @@ void x3_reservePanelReset(void) {
     gDrawObjectRegistry.reserveOffsetX = gDrawObjectRegistry.reserveOffsetY = 0.0f;
 }
 
-typedef struct DrawObjectPackCall {
-    const char *nameText;
-    s32 unk_04;
-    s32 unk_08;
-    s32 unk_0C;
-    s32 unk_10;
-    s32 drawIndex;
-} DrawObjectPackCall;
-
 void x3_commandListClearStatusLatch(void);
-void x3_commandListModeBAppendEntry(void *call);
+void x3_commandListModeBAppendEntry(PackCall *call);
 
 /* Per frame: clears the status latch, then for every active reserve panel line packs (index, name text) into a call,
  * sends it through commandListModeBAppendEntry and updates its bar fills with drawObjectUpdateScales. */
 void x3_reservePanelUpdate(void) {
-    DrawObjectPackCall drawCall;
+    PackCall drawCall;
     s32 drawObjectSlot;
 
     x3_commandListClearStatusLatch();
     for (drawObjectSlot = 0; drawObjectSlot < 4; drawObjectSlot++) {
         if (gDrawObjectRegistry.drawObjectActive[drawObjectSlot] != 0) {
-            drawCall.drawIndex = drawObjectSlot;
-            drawCall.nameText = gDrawObjectRegistry.drawObjects[drawObjectSlot].nameText;
-            drawCall.unk_04 = 0;
+            drawCall.text = gDrawObjectRegistry.drawObjects[drawObjectSlot].nameText;
+            drawCall.sheetText = 0;
+            drawCall.w8 = 0;
+            drawCall.w12 = 0;
+            drawCall.w16 = 0;
+            drawCall.index = drawObjectSlot;
             x3_commandListModeBAppendEntry(&drawCall);
             x3_drawObjectUpdateScales(&gDrawObjectRegistry.drawObjects[drawObjectSlot]);
         }

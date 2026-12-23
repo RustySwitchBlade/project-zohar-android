@@ -5,6 +5,7 @@
 
 #include "main/act_1.h"
 #include "main/nml_model_set.h"
+#include "main/sc_get.h"
 
 /* Actor origin, raised origin, or an accessory coordinate selector. */
 typedef enum MEfActorPoint {
@@ -18,8 +19,8 @@ extern Matrix4 *x1_MEfGetActorMatrix(Matrix4 *destination, Actor *x1_actor, u32 
 extern Vector4 *x1_MEfGetActorCoord(Vector4 *destination, Actor *x1_actor, u32 coordinate);
 
 /* A weapon point: an actor, one of its points (MEfActorPoint) and a position in that
- * point's space. */
-typedef struct MEfWeaponCoord MEfWeaponCoord;
+ * point's space, passed as a MissileSpawn record. */
+extern Vector4 *x1_MEfCalcWeaponCoord(Vector4 *destination, const MissileSpawn *weapon);
 
 /* Functions and data used by other translation units. */
 extern int x1_MEfCheckWorkSize(const char *name, int size);
@@ -31,6 +32,5 @@ extern void x1_MEfMake4Vertex(Vector4 *dst, const Vector4 *source, float size);
 extern void x1_MEfMake4Vertex2(Vector4 *dst, const Vector4 *source, float size, float angleBase);
 extern Vector4 *x1_MEfCalcCircumXZ(Vector4 *out, Vector4 *center, float radius);
 extern Vector4 *x1_MEfScatterXY(Vector4 *out, const Vector4 *source, const Vector4 *actor, float spread);
-extern Vector4 *x1_MEfCalcWeaponCoord(Vector4 *destination, const MEfWeaponCoord *weapon);
 
 #endif /* INCLUDE_OV01_M_EF_H */

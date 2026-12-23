@@ -3441,10 +3441,15 @@ void x3_commandListModeBDraw(void) {
                     }
                 }
             }
-            x3_gNjPlaneRegistryStorage.sheetBox.entryCount =
-                (x3_gNjPlaneRegistryStorage.modeState.modeB.packEntryCount + 1) / 2;
-            x3_gNjPlaneRegistryStorage.sheetBox.scrollEntry = x3_gNjPlaneRegistryStorage.modeState.modeB.scrollBase / 2;
-            x3_sheetFrameDrawBox(&x3_gNjPlaneRegistryStorage.sheetBox);
+            /* PORT: pass a local copy to x3_sheetFrameDrawBox so between-frame draw runs (x3_StepDrawRun)
+             * still see the un-halved sheetBox.entryCount and sheetBox.scrollEntry set by ModeBLayout. */
+            {
+                TiFrameSheet scrollSheet = x3_gNjPlaneRegistryStorage.sheetBox;
+
+                scrollSheet.entryCount = (x3_gNjPlaneRegistryStorage.modeState.modeB.packEntryCount + 1) / 2;
+                scrollSheet.scrollEntry = x3_gNjPlaneRegistryStorage.modeState.modeB.scrollBase / 2;
+                x3_sheetFrameDrawBox(&scrollSheet);
+            }
             break;
         case 5:
             x3_xglFontSetDepthIndex(0xFFFFF1);
@@ -4304,8 +4309,8 @@ void x3_sceneSlotQueuePop(s32 slotNumber) {
     }
     if (x3_gTurnOrderLane.groups[slotNumber].enabled != 0) {
         x3_gTurnOrderLane.groups[3] = x3_gTurnOrderLane.groups[slotNumber];
-        slotHomeX = x3_gSceneOriginTable[slotNumber * 2];
-        slotHomeY = x3_gSceneOriginTable[slotNumber * 2 + 1];
+        slotHomeX = x3_gSceneOriginTable[slotNumber * 2 + 2];
+        slotHomeY = x3_gSceneOriginTable[slotNumber * 2 + 3];
         x3_gTurnOrderLane.groups[3].enabled = x3_gTurnOrderLane.groups[slotNumber].enabled;
         x3_gTurnOrderLane.groups[3].activityMode = x3_gTurnOrderLane.groups[slotNumber].activityMode;
         x3_gTurnOrderLane.groups[3].y = slotHomeY;
@@ -4395,9 +4400,9 @@ void x3_sceneSlotActivate(s32 slotNumber) {
                     x3_gTurnOrderLane.groups[2].activityMode = x3_gTurnOrderLane.groups[0].activityMode;
                     x3_gTurnOrderLane.groups[2] = x3_gTurnOrderLane.groups[0];
                     x3_gTurnOrderLane.groups[2].depth = 6.0f;
-                    x3_gTurnOrderLane.groups[2].x = x3_gSceneOriginTable[0];
+                    x3_gTurnOrderLane.groups[2].x = x3_gSceneOriginTable[2];
                     x3_gTurnOrderLane.groups[2].labelX = x3_gSceneOriginTable[0];
-                    x3_gTurnOrderLane.groups[2].y = x3_gSceneOriginTable[1];
+                    x3_gTurnOrderLane.groups[2].y = x3_gSceneOriginTable[3];
                     x3_gTurnOrderLane.groups[2].labelY = x3_gSceneOriginTable[1];
                     x3_gTurnOrderLane.groups[0].highlightFlag = 0;
                     x3_gTurnOrderLane.groups[2].scale = 0;
@@ -4410,9 +4415,9 @@ void x3_sceneSlotActivate(s32 slotNumber) {
                     x3_gTurnOrderLane.groups[2].activityMode = x3_gTurnOrderLane.groups[1].activityMode;
                     x3_gTurnOrderLane.groups[2] = x3_gTurnOrderLane.groups[1];
                     x3_gTurnOrderLane.groups[2].depth = 6.0f;
-                    x3_gTurnOrderLane.groups[2].x = x3_gSceneOriginTable[2];
+                    x3_gTurnOrderLane.groups[2].x = x3_gSceneOriginTable[4];
                     x3_gTurnOrderLane.groups[2].labelX = x3_gSceneOriginTable[0];
-                    x3_gTurnOrderLane.groups[2].y = x3_gSceneOriginTable[3];
+                    x3_gTurnOrderLane.groups[2].y = x3_gSceneOriginTable[5];
                     x3_gTurnOrderLane.groups[2].labelY = x3_gSceneOriginTable[1];
                     x3_gTurnOrderLane.groups[1].highlightFlag = 0;
                     x3_gTurnOrderLane.groups[2].scale = 0;
@@ -5229,6 +5234,7 @@ void x3_reticlesClearActors(void) {
     for (reticleIndex = 0; reticleIndex < 8; reticleIndex++) {
         x3_gEffectPool[reticleIndex].actor = 0;
         x3_gEffectPool[reticleIndex].prevActor = 0;
+        sReticleStep[reticleIndex].valid = 0;
     }
 }
 
@@ -5415,6 +5421,7 @@ void x3_reticleUpdate(ReticleRecord *effect) {
     f32 screenY;
     s32 poolIndex;
 
+    poolIndex = (s32)(effect - x3_gEffectPool);
     prevFadeLevel = effect->counter * 8 - 0x78;
     if (prevFadeLevel < 0) {
         prevFadeLevel = 0;
@@ -5423,7 +5430,13 @@ void x3_reticleUpdate(ReticleRecord *effect) {
         prevFadeLevel = 0x80;
     }
     prevViewVector = effect->viewVector;
-    sameActor = effect->actor != 0 && effect->actor == effect->prevActor && effect->projected != 0;
+    /* Only interpolate from the previous logic frame's viewVector when that frame actually populated
+     * it (changed != 0 -> sReticleStep[poolIndex].valid != 0). On a target switch, reticleSetActor
+     * zeroes viewVector to world origin (0,0,0) and the first update leaves changed == 0 while
+     * advancing prevActor, so the next update must snap to the new target instead of lerping from
+     * world origin. */
+    sameActor = effect->actor != 0 && effect->actor == effect->prevActor && effect->projected != 0 &&
+                poolIndex >= 0 && poolIndex < 8 && sReticleStep[poolIndex].valid != 0;
 
     effect->counter = effect->counter + 1;
     if (effect->counter >= 0x1F) {
@@ -5450,13 +5463,16 @@ void x3_reticleUpdate(ReticleRecord *effect) {
             effect->changed = 1;
         }
     }
-    poolIndex = (s32)(effect - x3_gEffectPool);
     if (poolIndex >= 0 && poolIndex < 8) {
-        sReticleStep[poolIndex].prevViewVector = sameActor ? prevViewVector : effect->viewVector;
-        sReticleStep[poolIndex].prevFadeLevel = sameActor ? prevFadeLevel : fadeLevel;
-        sReticleStep[poolIndex].curFadeLevel = fadeLevel;
-        sReticleStep[poolIndex].valid = 1;
-        sReticleStep[poolIndex].logic = x3_xglStepLogicFrame();
+        if (effect->changed != 0) {
+            sReticleStep[poolIndex].prevViewVector = sameActor ? prevViewVector : effect->viewVector;
+            sReticleStep[poolIndex].prevFadeLevel = sameActor ? prevFadeLevel : fadeLevel;
+            sReticleStep[poolIndex].curFadeLevel = fadeLevel;
+            sReticleStep[poolIndex].valid = 1;
+            sReticleStep[poolIndex].logic = x3_xglStepLogicFrame();
+        } else {
+            sReticleStep[poolIndex].valid = 0;
+        }
     }
     camera = x3_xglStudioGetActiveCamera();
     x3__CurMatrixSet(&camera->volume[0].viewMatrix);
@@ -5980,3 +5996,8 @@ CommandListAState x3_gCommandListA;
 
 /* .bss/.sbss, autobss: the uninitialized data of this file, in address order. */
 static s32 gSelectedPanelChanged;
+
+/* The slot the menu has chosen (3: none), for the achievements (port/x3_achievements.c). */
+int x3_achSelectedSlot(void) {
+    return gSelectedSlot[0];
+}

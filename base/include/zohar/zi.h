@@ -130,10 +130,11 @@ enum {
 
 /* A gamepad as the module knows it. */
 typedef struct ZiDeviceInfo {
-    int device;     /* the platform's gamepad id */
-    int port;       /* the pad it drives, -1 for none */
-    char model[32]; /* as reported when it connected, "" when unknown */
-    int family;     /* ZI_FAMILY_: whose layout and button names the gamepad has */
+    int device;       /* the platform's gamepad id */
+    int port;         /* the pad it drives, -1 for none */
+    char model[32];   /* as reported when it connected, "" when unknown */
+    int family;       /* ZI_FAMILY_: whose layout and button names the gamepad has */
+    int player_index; /* the platform's player index (0 for player 1), -1 when unknown */
 } ZiDeviceInfo;
 /* The make of a gamepad, for the names of its buttons: the face buttons are in the same places
  * on all of them but are called differently. Generic is any other make, shown by position. */
@@ -166,6 +167,11 @@ void zi_set_button_symbols(int choice);
 /* Whether auto may follow the devices (on after zi_init). The program turns it off for a run whose
  * pads stay at rest (--no-input), so that its pictures do not depend on what is plugged in. */
 void zi_set_symbols_follow_devices(bool follow);
+/* Whether Cross and Circle (or Xbox A and B) are swapped in-game (input.swap_confirm). One atomic
+ * read, safe from any thread and cheap enough for every symbol of every frame. Reset to false in
+ * zi_init. */
+bool zi_swap_confirm(void);
+void zi_set_swap_confirm(bool swap);
 
 /* Resets the pads, the devices, the profiles to the built-in ones and the pad rules to "auto".
  * The action table is kept. */
@@ -226,11 +232,15 @@ size_t zi_source_format(const ZiBinding *binding, char *out, size_t size);
 int zi_source_parse(const char *text, ZiBinding *out);
 
 /* Devices and pads. The keyboard and mouse drive one pad. Each pad takes a gamepad by its rule:
- * "auto" the first connected gamepad that no other pad has, "none" no gamepad, or a model id for
- * the first gamepad of that model. A gamepad keeps its pad while it stays connected; a pad that
- * loses its gamepad takes the next free one by its rule. The connected gamepads in the order
- * they connected; returns their number. */
+ * "auto" takes a gamepad automatically (preferring a gamepad whose platform player index matches
+ * the pad over connection order), "none" takes no gamepad, and a model id takes a gamepad of that
+ * model. A gamepad keeps its pad while it stays connected unless a better player-index match
+ * arrives or it claims an empty "auto" pad 1 on a button press; a pad that loses its gamepad takes
+ * the next free one by its rule. The connected gamepads in the order they connected; returns their
+ * number. */
 int zi_gamepad_list(ZiDeviceInfo *out, int max);
+/* The pad (0 for pad 1, 1 for pad 2) driven by a connected gamepad, or -1 if none. */
+int zi_gamepad_port(int device);
 /* The pad of the keyboard and mouse, -1 for none. */
 void zi_keyboard_set_port(int port);
 int zi_keyboard_port(void);

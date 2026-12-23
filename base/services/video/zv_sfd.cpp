@@ -83,15 +83,23 @@ struct ZvSfdAudio {
             if (code == kPackStart) {
                 /* An MPEG-1 pack header is 12 bytes, an MPEG-2 one 14 plus its stuffing. */
                 int length = 12;
-                if (ensure(14) && (buf[cursor + 4] & 0xC0) == 0x40)
-                    length = 14 + (buf[cursor + 13] & 7);
+                if (ensure(14)) {
+                    if ((buf[cursor + 4] & 0xC0) == 0x40)
+                        length = 14 + (buf[cursor + 13] & 7);
+                } else if (error != 0) {
+                    break;
+                }
+                if (length > fill - cursor && !ensure(length) && error != 0)
+                    break;
                 cursor += std::min(length, fill - cursor);
                 continue;
             }
-            if (code < kPackStart || !ensure(6)) {
-                cursor += std::min(4, fill - cursor);
+            if (code < kPackStart) {
+                cursor += 3; /* keep byte 3 so 00 00 01 00 00 01 BA does not skip the pack start */
                 continue;
             }
+            if (!ensure(6))
+                break;
             p = buf + cursor;
             int length = p[4] << 8 | p[5];
             if (code != stream_id) {
@@ -99,7 +107,8 @@ struct ZvSfdAudio {
                     break;
                 continue;
             }
-            ensure(6 + length); /* a packet that the file cuts short is taken as far as it goes */
+            if (!ensure(6 + length) && error != 0)
+                break; /* report I/O errors immediately; clean EOF takes a truncated packet as far as it goes */
             p = buf + cursor;
             const uint8_t *end = p + std::min(6 + length, fill - cursor);
             const uint8_t *q = p + 6;

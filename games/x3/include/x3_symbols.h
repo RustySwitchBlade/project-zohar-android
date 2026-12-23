@@ -21,7 +21,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* True when the symbols of the Xbox set are to be drawn now. Asked at each draw. */
+/* Non-zero while button symbols differ from the unswapped console set (Xbox symbols, confirm/cancel
+ * swap, or both). Encodes (xbox ? 1 : 0) | (swap ? 2 : 0) so callers can detect any change.
+ * Asked at each draw. */
 int x3_symbols_xbox(void);
 
 /* Notes that image is the picture of set at the given window, as the drawing code looked it up

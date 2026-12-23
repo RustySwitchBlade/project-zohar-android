@@ -316,6 +316,8 @@ extern unsigned char x1_mailSetCancelCaption[32];
 extern unsigned char x1_mailReplyBackCaption[32];
 
 void x1_UmnMailFolderSet(void);
+extern void x1_tyaUmlDispPreload(TyaUmlDispParam *parameter);
+extern void x1_tyaUmlDispCacheClear(void);
 
 /*
  * The value a slide field has after the move of this pass. In a loop that draws between passes
@@ -467,14 +469,6 @@ void x1_tskUmnMailPas(UmnObjectTask *task, void *data) {
  * bar's left end, so the text keeps that edge: a text that crossed the middle would be torn
  * apart by the span.
  */
-static void mailInfoLineText(WindowDX *window, void *argument) {
-    int outer = x1_frame_anchor();
-
-    x1_frame_anchor_set(ZR_ANCHOR_LEFT);
-    x1_MenuInfoWindow(window, argument);
-    x1_frame_anchor_set(outer);
-}
-
 /*
  * Info line task: fills the text buffer for the current mail step (mail summary, menu
  * help or reply price) and slides the line into view, or out for the other steps.
@@ -510,7 +504,7 @@ void x1_tskUmnMailInfo(UmnObjectTask *task, void *argument) {
         x1_WindowDXSet(&work->window);
         work->window.x = -16;
         work->window.style = work->color;
-        work->window.close_callback = mailInfoLineText;
+        work->window.close_callback = x1_MenuInfoWindow;
         work->window.state = 0;
         work->window.y = 480;
         work->window.width = 544;
@@ -838,7 +832,9 @@ void x1_tskUmnMailFolder(UmnObjectTask *task, void *data) {
             short tx;
             switch (work->state) {
             case UMN_MAIL_FOLDER_SLIDE_MENU: tx = 144; break;
-            case UMN_MAIL_FOLDER_SLIDE_OUT: tx = 528; break;
+            /* PORT: folder rows draw under ZR_ANCHOR_LEFT, so the right edge of the wider picture sits at
+             * 512 + x1_frame_anchor_shift(ZR_ANCHOR_RIGHT) in local coordinates. */
+            case UMN_MAIL_FOLDER_SLIDE_OUT: tx = (short)(528 + x1_frame_anchor_shift(ZR_ANCHOR_RIGHT)); break;
             }
             for (i = 0; i < work->count; i++) {
                 x1_MoveSlide(&work->records[i].x, &tx, 3.0f);
@@ -1173,6 +1169,9 @@ void x1_tskUmnMailDisp(UmnObjectTask *task, void *data) {
 
     mail_mode = x1_UmnWork.mode;
     if (mailTaskSkip(task)) {
+        if (!x1_StepDrawRun) {
+            x1_tyaUmlDispCacheClear();
+        }
         return;
     }
 
@@ -1254,6 +1253,9 @@ void x1_tskUmnMailDisp(UmnObjectTask *task, void *data) {
                 work->flag_06 = 0;
                 work->scroll_target = 0;
                 work->flag_07 = 0;
+                if (work->display.resource_id >= 0) {
+                    x1_tyaUmlDispPreload(&work->display);
+                }
             }
             break;
         case UMN_MAIL_DISP_OPEN:
@@ -1431,6 +1433,9 @@ void x1_tskUmnMailDisp(UmnObjectTask *task, void *data) {
             work->step = UMN_MAIL_DISP_NAME_OPEN;
             work->flag_06 = 0;
             work->flag_07 = 0;
+            if (work->display.resource_id >= 0) {
+                x1_tyaUmlDispPreload(&work->display);
+            }
             break;
         case UMN_MAIL_DISP_NAME_OPEN:
             work->state = 1;
@@ -2502,6 +2507,7 @@ void x1_UmnMail(int menu_id) {
         /* fall through */
     case UMN_STEP_LEAVE_WAIT:
         if (x1_UmnWork.moving == 0) {
+            x1_tyaUmlDispCacheClear();
             x1_UmnChangeTopLevel(0);
         }
         break;

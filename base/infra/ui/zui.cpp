@@ -5,6 +5,7 @@
 #include "zohar/zlog.h"
 
 #include <RmlUi/Core.h>
+#include <SDL3/SDL.h>
 #include <RmlUi/Core/DecorationTypes.h>
 
 #define STB_IMAGE_STATIC
@@ -55,6 +56,13 @@ class SystemInterface : public Rml::SystemInterface {
         else
             zp_set_cursor(ZP_CURSOR_DEFAULT);
     }
+    /* Pasting into a line to type in (Control+V, Command+V on macOS). */
+    void GetClipboardText(Rml::String &text) override {
+        char *clipboard = SDL_GetClipboardText();
+        text = clipboard ? clipboard : "";
+        SDL_free(clipboard);
+    }
+    void SetClipboardText(const Rml::String &text) override { SDL_SetClipboardText(text.c_str()); }
 
   private:
     uint64_t start_ = zp_time_ns();
@@ -166,7 +174,19 @@ class Recorder : public Rml::RenderInterface {
 
     Rml::TextureHandle LoadTexture(Rml::Vector2i &dimensions, const Rml::String &source) override {
         int w = 0, h = 0, channels = 0;
-        unsigned char *pixels = stbi_load(source.c_str(), &w, &h, &channels, 4);
+        /* Read through SDL, which takes UTF-8 paths on every system. RmlUi drops the leading slash of an
+         * absolute path when it resolves a picture against the document, so it is put back here. */
+        std::string path = source;
+#ifndef _WIN32
+        if (!path.empty() && path[0] != '/' && !SDL_GetPathInfo(path.c_str(), nullptr))
+            path.insert(path.begin(), '/');
+#endif
+        size_t file_size = 0;
+        void *file = SDL_LoadFile(path.c_str(), &file_size);
+        unsigned char *pixels = file ? stbi_load_from_memory(static_cast<const stbi_uc *>(file), static_cast<int>(file_size),
+                                                             &w, &h, &channels, 4)
+                                     : nullptr;
+        SDL_free(file);
         if (!pixels) {
             zlog_write(log_channel(), ZLOG_WARN, "the picture %s cannot be read", source.c_str());
             return {};

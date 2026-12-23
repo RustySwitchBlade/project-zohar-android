@@ -26,8 +26,9 @@ typedef struct ZgsQuickHealMember {
 typedef struct ZgsQuickHealItem {
     int id;
     int count;
-    int all_party; /* nonzero when the item heals every party member at once */
-    int tier;      /* 0 for pure-HP medicinal items, 1 for combo HP+EP / full-restore items */
+    int all_party;  /* nonzero when the item heals every party member at once */
+    int tier;       /* 0 for pure-HP medicinal items, 1 for combo HP+EP / full-restore items */
+    int no_consume; /* nonzero when using the item does not decrement inventory stock */
 } ZgsQuickHealItem;
 
 typedef struct ZgsQuickHealSkill {
@@ -65,10 +66,52 @@ typedef struct ZgsQuickHealResult {
     int hp_restored;
 } ZgsQuickHealResult;
 
+typedef struct ZgsQuickHealPlanItem {
+    int item_id;
+    int used;
+    int stock_before;
+    int stock_after;
+} ZgsQuickHealPlanItem;
+
+typedef struct ZgsQuickHealPlanSkill {
+    int caster_id;
+    int skill_id;
+    int casts;
+    int ep_cost;
+    int caster_ep_before;
+    int caster_ep_after;
+} ZgsQuickHealPlanSkill;
+
+typedef struct ZgsQuickHealPlanMember {
+    int member_id;
+    int hp_before;
+    int hp_after;
+    int max_hp;
+} ZgsQuickHealPlanMember;
+
+typedef struct ZgsQuickHealPlan {
+    int outcome; /* ZGAME_QUICK_HEAL_* */
+    int items_used;
+    int skills_used;
+    int ep_spent;
+    int hp_restored;
+    int item_count;
+    ZgsQuickHealPlanItem items[ZGAME_QUICK_HEAL_PREVIEW_MAX_ITEMS];
+    int skill_count;
+    ZgsQuickHealPlanSkill skills[ZGAME_QUICK_HEAL_PREVIEW_MAX_SKILLS];
+    int member_count;
+    ZgsQuickHealPlanMember members[ZGAME_QUICK_HEAL_PREVIEW_MAX_MEMBERS];
+} ZgsQuickHealPlan;
+
 /* Runs the two-phase field quick heal in the requested order (priority: ZGAME_QUICK_HEAL_ITEMS_FIRST
  * or ZGAME_QUICK_HEAL_SKILLS_FIRST) and writes the summary into out (when non-null). Returns the
  * ZGAME_QUICK_HEAL_* outcome. */
 int zgs_quick_heal_run(const ZgsQuickHealOps *ops, void *ctx, int priority, ZgsQuickHealResult *out);
+
+/* Simulates the same two-phase field quick heal without mutating game state (never calls use_item
+ * or use_skill) and writes the per-item, per-skill, and per-member breakdown into out. Returns the
+ * predicted ZGAME_QUICK_HEAL_* outcome. */
+int zgs_quick_heal_plan(const ZgsQuickHealOps *ops, void *ctx, int priority, ZgsQuickHealPlan *out);
 
 ZOHAR_EXTERN_C_END
 

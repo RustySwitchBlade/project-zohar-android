@@ -19,6 +19,7 @@
       <div class="menu-item" id="play"><div class="halo"/><div class="fill"><div class="shine"/></div><span id="play-text"/></div>
       <div class="menu-item" id="settings"><div class="halo"/><div class="fill"><div class="shine"/></div><span id="settings-text"/></div>
       <div class="menu-item" id="mods"><div class="halo"/><div class="fill"><div class="shine"/></div><span id="mods-text"/></div>
+      <div class="menu-item" id="achievements"><div class="halo"/><div class="fill"><div class="shine"/></div><span id="achievements-text"/></div>
       <div class="menu-item" id="quit"><div class="halo"/><div class="fill"><div class="shine"/></div><span id="quit-text"/></div>
     </div>
 
@@ -30,9 +31,9 @@
 
   <div class="settings screen" id="settings-screen">
     <div class="settings-head">
-      <span class="key" id="prev-key">L1</span>
+      <span class="key prompt-action" id="prev-key">L1</span>
       <div class="categories" id="categories"/>
-      <span class="key" id="next-key">R1</span>
+      <span class="key prompt-action" id="next-key">R1</span>
     </div>
     <div class="settings-body">
       <div class="rows-box" id="rows-box">
@@ -49,9 +50,9 @@
 
   <div class="settings screen" id="mods-screen">
     <div class="settings-head">
-      <span class="key" id="mods-prev-key">L1</span>
+      <span class="key prompt-action" id="mods-prev-key">L1</span>
       <div class="categories" id="mods-games"/>
-      <span class="key" id="mods-next-key">R1</span>
+      <span class="key prompt-action" id="mods-next-key">R1</span>
     </div>
     <div class="settings-body">
       <div class="rows-box" id="mods-box">
@@ -67,19 +68,21 @@
     <div class="dialog-button bar-button mods-only" id="mods-folder"><div class="halo"/><div class="fill"/><span id="mods-folder-text"/></div>
     <span class="mods-only" id="mods-note-box"><span id="mods-note"/></span>
     <div class="prompts mods-only">
-      <span class="prompt-remove" id="prompt-remove-box"><span class="key" id="remove-key">X</span><span id="prompt-remove"/></span>
+      <span class="prompt-remove prompt-action" id="prompt-remove-box"><span class="key" id="remove-key">X</span><span id="prompt-remove"/></span>
       <span><span class="key" id="move-key">A</span><span id="prompt-move"/></span>
-      <span><span class="key" id="back-key-2">B</span><span id="prompt-back-2"/></span>
+      <span class="prompt-action" id="prompt-back-box-2"><span class="key" id="back-key-2">B</span><span id="prompt-back-2"/></span>
     </div>
+    <div class="dialog-button bar-button game-only" id="achievements-row"><div class="halo"/><div class="fill"/><span id="achievements-row-text"/></div>
     <div class="dialog-button bar-button game-only" id="quit-row"><div class="halo"/><div class="fill"/><span id="quit-row-text"/></div>
     <span class="status home-only" id="status"/>
     <div class="prompts settings-only">
       <span><span class="key" id="select-key-2">A</span><span id="prompt-select-2"/></span>
-      <span id="prompt-reset-box"><span class="key" id="reset-key">X</span><span id="prompt-reset"/></span>
-      <span><span class="key" id="back-key">B</span><span id="prompt-back"/></span>
+      <span class="prompt-action" id="prompt-clear-box"><span class="key" id="clear-key">Y</span><span id="prompt-clear"/></span>
+      <span class="prompt-action" id="prompt-reset-box"><span class="key" id="reset-key">X</span><span id="prompt-reset"/></span>
+      <span class="prompt-action" id="prompt-back-box"><span class="key" id="back-key">B</span><span id="prompt-back"/></span>
     </div>
     <div class="prompts home-only">
-      <span id="prompt-data-box"><span class="key" id="data-key">Tab</span><span id="prompt-data"/></span>
+      <span class="prompt-action" id="prompt-data-box"><span class="key" id="data-key">Tab</span><span id="prompt-data"/></span>
       <span><span class="key">▲▼</span><span id="prompt-episode"/></span>
       <span><span class="key" id="select-key">A</span><span id="prompt-select"/></span>
     </div>
@@ -89,7 +92,7 @@
   <div class="live-strip">
     <span class="live-name" id="live-name"/>
     <div class="value"><span class="arrow arrow-left">◀</span><span class="value-text" id="live-value"/><span class="arrow arrow-right">▶</span></div>
-    <div class="prompts"><span><span class="key" id="live-key">B</span><span id="live-done"/></span></div>
+    <div class="prompts"><span class="prompt-action" id="prompt-live-done-box"><span class="key" id="live-key">B</span><span id="live-done"/></span></div>
   </div>
 
   <!-- The steps of setting a game up: choosing the disc, converting it, what went wrong. -->
@@ -97,7 +100,7 @@
     <div class="confirm">
       <div class="dialog-title" id="dialog-title"/>
       <div class="dialog-part" id="dialog-text"/>
-      <div class="dialog-part" id="dialog-field-box"><input type="text" id="dialog-field" maxlength="48"/></div>
+      <div class="dialog-part" id="dialog-field-box"><input type="text" id="dialog-field" class="dialog-input" maxlength="128"/><input type="password" id="dialog-secret" class="dialog-input" maxlength="128"/></div>
       <div class="dialog-part" id="dialog-rows"/>
       <div class="dialog-part" id="dialog-progress">
         <div class="convert-track"><div class="convert-fill" id="dialog-fill"/></div>

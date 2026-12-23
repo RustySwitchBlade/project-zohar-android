@@ -46,6 +46,45 @@ bool ends_with(const std::string &text, const char *tail) {
     return text.size() >= n && text.compare(text.size() - n, n, tail) == 0;
 }
 
+/* The name with the extension. The system's dialog asked about the name as it was typed, so a file that has the
+ * longer name is kept and a number is added. */
+std::string free_name(const std::string &name, const char *extension) {
+    std::string path = name + extension;
+    std::error_code ec;
+    for (int n = 2; std::filesystem::exists(std::filesystem::path(std::u8string(path.begin(), path.end())), ec); n++)
+        path = name + " (" + std::to_string(n) + ")" + extension;
+    return path;
+}
+
+/* The file that an export writes. Its name decides between a card image and a .psu file, else card does, the kind
+ * the player chose. A name without the extension of its kind gets it, except that of a file that is there: a card
+ * image may be named anything. */
+std::string export_target(const std::string &name, bool card, bool *image) {
+    std::string lower = name;
+    for (char &c : lower)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool psu_name = ends_with(lower, ".psu");
+    *image = true;
+    if (ends_with(lower, ".ps2") || ends_with(lower, ".mcd") || ends_with(lower, ".mc2") || ends_with(lower, ".bin"))
+        return name;
+    *image = card;
+    if (!card)
+        return psu_name ? name : free_name(name, ".psu");
+    if (psu_name)
+        return free_name(name.substr(0, name.size() - 4), ".ps2");
+    std::error_code ec;
+    const bool there = std::filesystem::exists(std::filesystem::path(std::u8string(name.begin(), name.end())), ec);
+    return there ? name : free_name(name, ".ps2");
+}
+
+const char *export_error(int result) {
+    return result == Z_ERROR_NOT_FOUND ? ui_text("launcher.saves.no_icons")
+           : result == Z_ERROR_RANGE   ? ui_text("launcher.saves.card_full")
+           : result == Z_ERROR_FORMAT  ? ui_text("launcher.saves.not_a_card")
+           : result == Z_ERROR_CORRUPT ? ui_text("launcher.saves.damaged")
+                                       : ui_text("launcher.saves.not_written");
+}
+
 } // namespace
 
 bool save_files_list(const ZsvTransfer *t, const std::string &program, std::vector<SaveFilesSlot> *out) {
@@ -102,7 +141,7 @@ SaveFilesResult save_files_import(const ZsvTransfer *t, const std::string &progr
     return r;
 }
 
-SaveFilesResult save_files_export(const ZsvTransfer *t, const std::string &program, int slot, std::string target,
+SaveFilesResult save_files_export(const ZsvTransfer *t, const std::string &program, int slot, const std::string &target,
                                   bool card_image, const std::string &main_pack) {
     SaveFilesResult r;
     ZsvStore *store = open_store(t, program);
@@ -110,29 +149,47 @@ SaveFilesResult save_files_export(const ZsvTransfer *t, const std::string &progr
         r.message = ui_text("launcher.saves.no_folder");
         return r;
     }
-    /* The kind of file from its name, else from the kind chosen in the dialog. */
-    std::string lower = target;
-    for (char &c : lower)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    const bool image_name = ends_with(lower, ".mcd") || ends_with(lower, ".mc2") || ends_with(lower, ".bin");
-    const bool image = !ends_with(lower, ".psu") && (image_name || card_image);
-    if (!image && !ends_with(lower, ".psu")) {
-        /* The system's dialog asked about the name as it was typed: a file that has the longer one is kept. */
-        const std::string typed = target;
-        std::error_code ec;
-        target = typed + ".psu";
-        for (int n = 2; std::filesystem::exists(std::filesystem::path(std::u8string(target.begin(), target.end())), ec); n++)
-            target = typed + " (" + std::to_string(n) + ").psu";
-    }
-    const int result = zsv_transfer_export(t, store, slot, target.c_str(),
-                                           image ? ZSV_TRANSFER_IMAGE : ZSV_TRANSFER_PSU, main_pack.c_str());
+    bool image = false;
+    const std::string path = export_target(target, card_image, &image);
+    const int result = zsv_transfer_export(t, store, slot, path.c_str(), image ? ZSV_TRANSFER_IMAGE : ZSV_TRANSFER_PSU,
+                                           main_pack.c_str());
     zsv_store_close(store);
     r.good = result == Z_OK;
-    r.message = result == Z_OK                ? ui_format("launcher.saves.exported", {target})
-                : result == Z_ERROR_NOT_FOUND ? ui_text("launcher.saves.no_icons")
-                : result == Z_ERROR_RANGE     ? ui_text("launcher.saves.card_full")
-                : result == Z_ERROR_FORMAT    ? ui_text("launcher.saves.not_a_card")
-                : result == Z_ERROR_CORRUPT   ? ui_text("launcher.saves.damaged")
-                                              : ui_text("launcher.saves.not_written");
+    r.message = r.good ? ui_format("launcher.saves.exported", {path}) : export_error(result);
+    return r;
+}
+
+SaveFilesResult save_files_export_all(const ZsvTransfer *t, const std::string &program, const std::string &target,
+                                      const std::string &main_pack) {
+    SaveFilesResult r;
+    ZsvStore *store = open_store(t, program);
+    if (!store) {
+        r.message = ui_text("launcher.saves.no_folder");
+        return r;
+    }
+    bool image = true;
+    const std::string path = export_target(target, true, &image);
+    int saves = 0, exported = 0, error = Z_OK;
+    for (int slot = t->slot_first; slot < t->slot_first + t->slot_count; slot++) {
+        ZsvSlotInfo info = {};
+        if (zsv_slot_info(store, slot, &info) != Z_OK || info.state == ZSV_SLOT_ABSENT ||
+            info.state == ZSV_SLOT_OTHER_DATA_SET)
+            continue;
+        saves++;
+        if (error == Z_ERROR_RANGE)
+            continue; /* the card is full: the rest is only counted */
+        const int result = zsv_transfer_export(t, store, slot, path.c_str(), ZSV_TRANSFER_IMAGE, main_pack.c_str());
+        exported += result == Z_OK;
+        if (result != Z_OK)
+            error = result;
+    }
+    zsv_store_close(store);
+    r.good = exported > 0 && exported == saves;
+    if (exported > 0)
+        r.message = ui_format("launcher.saves.exported_all", {std::to_string(exported), std::to_string(saves), path});
+    if (!r.good)
+        r.message += (exported > 0 ? " " : "") + std::string(exported > 0 && error == Z_ERROR_RANGE
+                                                                 ? ui_text("launcher.saves.card_full_rest")
+                                                                 : export_error(error));
     return r;
 }

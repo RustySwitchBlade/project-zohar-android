@@ -3,6 +3,7 @@
 #include "main/ssd_init.h"
 #include "main/ssd_set.h"
 #include "ssd/ssd_out.h"
+#include "ssd/ssd_voic.h"
 
 void x1_SsdSetOutputMode(int mode) {
     RSSD_CALL(x1_ssd_SsdSetOutputMode(mode));
@@ -39,9 +40,12 @@ void x1_SsdSetCDVolume(int unused, int volume) {
  */
 void x1_SsdSetReverbParameter(int effectSelector, int effectAttr1, int effectAttr2, int effectAttr3) {
     if (x1_RssdCallBegin(0) != 0) {
+        int core = effectSelector == SSD_REVERB_MODE_NONE ? 0 : (effectSelector >> 8);
         x1_ssd_SsdSetReverbParameter(effectSelector, effectAttr1, effectAttr2, effectAttr3);
-        x1_SsdReverbClearCompleted(effectSelector >> 8, 1);
-        x1_SsdEnableReverbParam(effectSelector >> 8);
+        if (core >= 0 && core < SSD_CORE_COUNT) {
+            x1_SsdReverbClearCompleted(core, 1);
+            x1_SsdEnableReverbParam(core);
+        }
         x1_RssdCallEnd();
     }
 }

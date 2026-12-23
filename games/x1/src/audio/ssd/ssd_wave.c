@@ -96,18 +96,20 @@ int x1_ssd_SsdAddWaveData(void *data, int size, int spu_address) {
             x1_SsdWork.wave_transfer.callback(SSD_WAVE_RESULT_FAILED, x1_SsdWork.wave_transfer.argument);
         return SSD_ERROR_NO_SPU_MEMORY;
     }
+    wave = x1_SsdNewPtr2(sample_size + program_size + sizeof(SsdWaveBank));
+    if (wave == 0) {
+        x1_SsdSpuMFree(spu_address);
+        x1_SsdErrorProc(SSD_ERROR_NO_MEMORY, header->bank_id);
+        if (x1_SsdWork.wave_transfer.callback != 0)
+            x1_SsdWork.wave_transfer.callback(SSD_WAVE_RESULT_FAILED, x1_SsdWork.wave_transfer.argument);
+        return SSD_ERROR_NO_MEMORY;
+    }
     /* Send the body bytes already in this buffer. SsdNextWaveData continues after them. The bytes are in the
      * sound memory, and the transfer callback has run, when the write returns. */
     transfer_size = size - header->body_offset;
     x1_SsdSpuDmaWrite(spu_address, chunk, transfer_size, x1_SsdWork.wave_transfer.callback,
                       x1_SsdWork.wave_transfer.argument);
     x1_SsdWork.wave_transfer.next_spu_address = spu_address + transfer_size;
-    wave = x1_SsdNewPtr2(sample_size + program_size + sizeof(SsdWaveBank));
-    if (wave == 0) {
-        x1_SsdSpuMFree(spu_address);
-        x1_SsdErrorProc(SSD_ERROR_NO_MEMORY, header->bank_id);
-        return SSD_ERROR_NO_MEMORY;
-    }
     wave->signature = SSD_WAVE_BANK_SIGNATURE;
     wave->bank_id = header->bank_id;
     wave->sample_count = header->sample_count;

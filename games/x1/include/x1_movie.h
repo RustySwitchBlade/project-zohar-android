@@ -148,4 +148,12 @@ typedef struct X1MovieSprite {
  * Does nothing while the record has no picture. */
 void x1_movie_draw(const void *work, const X1MovieSprite *sprite);
 
+/* Opacity percentage (0..100, 0 = off) for the dark background band behind cutscene .cap captions
+ * (mod.toml: caption_background). */
+int x1_movie_caption_background(void);
+/* Draws a centered dark band covering console X [left_x, right_x] and Y [top_y, bottom_y] at
+ * opacity_pct (1..100) with soft fade_x / fade_y gradients on all four sides. */
+void x1_movie_draw_caption_band(int left_x, int right_x, int top_y, int bottom_y, int fade_x, int fade_y,
+                                int opacity_pct);
+
 #endif

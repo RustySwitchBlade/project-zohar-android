@@ -16,6 +16,7 @@
 #include "main/menu_pages_draw.h"
 #include "x1_frame.h"
 #include "x1_text.h"
+#include "x1_cheats.h"
 
 #define MENU_ITEM_SPECIAL_ID 36
 #define MENU_ITEM_USE_ALLOWED 0x8000
@@ -2098,7 +2099,8 @@ void x1_MenuItemSegmentMain(void) {
                 x1_WindowDXSet(&segment->windows[i]);
                 segment->windows[i].style = 0;
                 segment->windows[i].tag_id = tag_msg_5[i];
-                segment->windows[i].x = 544;
+                /* PORT: keep hidden sub-windows beyond the right edge on ultrawide screens during INIT. */
+                segment->windows[i].x = 544 + x1_frame_picture_extend();
                 segment->windows[i].width = 247;
                 segment->windows[i].height = (2 - i) * 24 + 7;
                 segment->windows[i].state = 1;
@@ -2635,7 +2637,9 @@ int x1_MenuItem(void) {
                         x1_xglSoundEffectNormalID(SE_BUZZER, 0);
                         break;
                     }
-                    x1_MenuBoxDec(itemKey);
+                    if (!x1_cheat_no_item_consume()) {
+                        x1_MenuBoxDec(itemKey);
+                    }
                     if (x1_MenuBoxChk(itemKey) == 0) {
                         x1_WindowSPKeepSelect(&x1_MenuItemList->window,
                                            &x1_MenuKeepSelect[menu->listTab * MENU_ITEM_KEEP_SELECT_SIZE]);
@@ -2738,7 +2742,9 @@ int x1_MenuItem(void) {
                             }
                         }
                     }
-                    x1_MenuBoxDec(itemKey);
+                    if (!x1_cheat_no_item_consume()) {
+                        x1_MenuBoxDec(itemKey);
+                    }
                     if (x1_MenuBoxChk(itemKey) == 0) {
                         x1_WindowSPKeepSelect(&x1_MenuItemList->window,
                                            &x1_MenuKeepSelect[x1_MenuWork.listTab * MENU_ITEM_KEEP_SELECT_SIZE]);

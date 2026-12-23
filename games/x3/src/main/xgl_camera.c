@@ -879,6 +879,7 @@ void x3_xglCameraViewRecord(const XglCamera *camera, ZrViewCamera *out) {
     out->aspect = screen->projection.y != 0.0f ? zgs_console_div(screen->projection.x, screen->projection.y) : 0.0f;
     guard = screen->projection.y != 0.0f ? zgs_console_div(screen->clipRange.component[3], screen->projection.y) : 0.0f;
     out->guard = guard;
+    out->guard_x = 0.0f;
     out->near_z = screen->clipRange.component[0];
     out->far_z = screen->clipRange.component[1];
     out->flags = 0;

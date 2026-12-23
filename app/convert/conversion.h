@@ -21,6 +21,8 @@ struct ConvertControl {
     /* Converts a disc that is not complete (ZGameDiscIdentity.complete) as far as its archives can
      * be read, for an expert's study of a damaged or reworked disc. */
     bool skip_checks = false;
+    /* The zstd level of the packs, 0 for the converter's own. */
+    int compression_level = 0;
     /* A test only: the room taken as left on the drive, less than 0 to ask the system. */
     int64_t test_free_bytes = -1;
 };

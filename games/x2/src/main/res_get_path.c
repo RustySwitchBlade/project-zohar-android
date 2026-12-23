@@ -2211,7 +2211,7 @@ void x2_seVoiceRecordSet(u32 voice, u32 volume, u32 pan) {
                 return;
             }
             /* With volume 0 (stop), pan is read as a record index. */
-            if (!(resRecordTable[i].flags & SE_RECORD_HAS_PARAMS) &&
+            if (!(resRecordTable[i].flags & SE_RECORD_HAS_PARAMS) && pan < SE_RECORD_COUNT &&
                 (resRecordTable[pan].flags & SE_VOICE_ID_MASK) == voice) {
                 resRecordTable[pan].flags = 0;
                 for (i = 0; i < SE_RECORD_COUNT; i++) {
@@ -2227,7 +2227,7 @@ void x2_seVoiceRecordSet(u32 voice, u32 volume, u32 pan) {
             return;
         }
     }
-    if (volume != 0) {
+    if (volume != 0 && freeSlot >= 0 && freeSlot < SE_RECORD_COUNT) {
         resRecordTable[freeSlot].flags = voice | SE_RECORD_HAS_PARAMS;
         resRecordTable[freeSlot].u.params.volume = volume;
         resRecordTable[freeSlot].u.params.pan = pan;
@@ -2252,6 +2252,9 @@ void x2_seVoiceRecordAddAt(int voice, f32 *src) {
         if ((flagsWord & SE_VOICE_ID_MASK) == voice) {
             running = 1;
         }
+    }
+    if (freeSlot < 0 || freeSlot >= SE_RECORD_COUNT) {
+        return;
     }
     {
         f32 *slotPos = resRecordTable[freeSlot].u.position;

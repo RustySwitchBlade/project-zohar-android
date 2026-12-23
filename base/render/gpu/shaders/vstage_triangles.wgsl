@@ -26,16 +26,21 @@
 @group(0) @binding(4) var<storage, read_write> I: array<u32>;
 @group(0) @binding(5) var<storage, read_write> C: array<atomic<u32>>;
 
+const H_VIEWS: u32 = 0u;
 const H_ITEMS: u32 = 1u;
 const H_RUNS: u32 = 2u;
 const H_VERTICES: u32 = 5u;
 const H_LIGHTS: u32 = 9u;
+const H_FLAGS: u32 = 15u;
+const FLAG_COUNT_TRIANGLES: u32 = 2u;
+const VIEW_WORDS: u32 = 12u;
+const V_CAMERA: u32 = 8u;
 const ITEM_WORDS: u32 = 56u;
 const I_CLIP: u32 = 0u;
+const I_VIEW: u32 = 16u;
 const I_FLAGS: u32 = 17u;
 const I_LIGHT: u32 = 28u;
 const I_WORLD: u32 = 32u; // rows 0 to 3 of the world matrix, 3 words each
-const I_CAMERA_Y: u32 = 55u;
 const FLAG_CAMERA_VALID: u32 = 0x80000000u;
 const LIGHT_WORDS: u32 = 92u;
 const L_CAMERA: u32 = 28u;
@@ -45,9 +50,11 @@ const R_ITEM: u32 = 0u;
 const R_FIRST: u32 = 2u;
 const R_BLOCK: u32 = 3u;
 const R_LOCAL: u32 = 4u;
-const R_MODES: u32 = 6u; // bits 0 and 1: 0 no face test, 1 the stored face normals, 2 from the positions, bit 4: keep_beyond
+const R_MODES: u32 = 6u; // bits 0 and 1: 0 no face test, 1 the stored face normals, 2 from the positions, bit 4: keep_beyond, bit 5: keep_sloped
 const ZERO: u32 = 0u;
 const ONE: u32 = 0x3f800000u;
+const FOUR: u32 = 0x40800000u;
+const MIN_SLOPE_DIST2: u32 = 0x3d800000u; // 0.0625 = 0.25^2
 // Trivial frustum rejection outcode bits (w <= 0, x < -4w, x > 4w, y < -w, y > w).
 const FRUSTUM_MASK: u32 = 128u | 256u | 512u | 1024u | 2048u;
 
@@ -82,12 +89,14 @@ fn face_skip(R: u32, item: u32, mode: u32, v: u32, i: u32) -> bool {
     return select(front, !front, front_pass);
 }
 
-// stage_ground_guard for the triangle that ends at vertex v: true when a beyond triangle
-// should be dropped. Kept when (a) flat in the world (unless it has a vertex with w <= 0 and
-// lies wholly above the camera's world Y), or (b) all 3 vertices lie strictly on one side and
-// either all 3 are only horizontally outside the clip volume or its camera-space geometric
-// normal faces sideways.
-fn ground_skip(item: u32, v: u32, all_flags: u32, any_flags: u32) -> bool {
+// stage_ground_guard for the triangle that ends at vertex v (the i-th of its run): true when a
+// beyond triangle should be dropped. Kept when (a) keep_sloped and non-vertical (world.x^2 +
+// world.z^2 <= 4 * world.y^2), (b) flat in the world (unless it has a vertex with w <= 0 and
+// fails the upward ground clearance check: downward-facing, wholly above camera Y, behind/on
+// the plane, or rising above camera Y within 0.25 units of the camera), or (c) all 3 vertices
+// lie strictly on one side and either all 3 are only horizontally outside the clip volume or
+// its camera-space geometric normal faces sideways.
+fn ground_skip(item: u32, v: u32, i: u32, all_flags: u32, any_flags: u32, keep_sloped: bool) -> bool {
     if ((all_flags & 16u) != 0u && (all_flags & (32u | 64u)) != 0u) {
         return false;
     }
@@ -103,16 +112,39 @@ fn ground_skip(item: u32, v: u32, all_flags: u32, any_flags: u32) -> bool {
     for (var c = 0u; c < 3u; c = c + 1u) {
         world[c] = x_add(x_add(x_mul(n.x, P[WM + c]), x_mul(n.y, P[WM + 3u + c])), x_mul(n.z, P[WM + 6u + c]));
     }
-    if (x_le(x_add(x_mul(world.x, world.x), x_mul(world.z, world.z)), x_mul(world.y, world.y))) {
+    let horiz2 = x_add(x_mul(world.x, world.x), x_mul(world.z, world.z));
+    let vert2 = x_mul(world.y, world.y);
+    if (keep_sloped && x_le(horiz2, x_mul(FOUR, vert2))) {
+        return false;
+    }
+    if (x_le(horiz2, vert2)) {
         if ((any_flags & 128u) == 0u || (P[item + I_FLAGS] & FLAG_CAMERA_VALID) == 0u) {
             return false;
         }
-        let cam_y = P[item + I_CAMERA_Y];
-        let wy0 = x_add(x_add(x_add(x_mul(p0.x, P[WM + 1u]), x_mul(p0.y, P[WM + 4u])), x_mul(p0.z, P[WM + 7u])), P[WM + 10u]);
-        let wy1 = x_add(x_add(x_add(x_mul(p1.x, P[WM + 1u]), x_mul(p1.y, P[WM + 4u])), x_mul(p1.z, P[WM + 7u])), P[WM + 10u]);
-        let wy2 = x_add(x_add(x_add(x_mul(p2.x, P[WM + 1u]), x_mul(p2.y, P[WM + 4u])), x_mul(p2.z, P[WM + 7u])), P[WM + 10u]);
-        if (!(x_gt(wy0, cam_y) && x_gt(wy1, cam_y) && x_gt(wy2, cam_y))) {
-            return false;
+        let downward = select(x_lt(world.y, ZERO), x_gt(world.y, ZERO), (i & 1u) != 0u);
+        if (!downward) {
+            let view = P[H_VIEWS] + P[item + I_VIEW] * VIEW_WORDS;
+            let cam_x = P[view + V_CAMERA];
+            let cam_y = P[view + V_CAMERA + 1u];
+            let cam_z = P[view + V_CAMERA + 2u];
+            let wy0 = x_add(x_add(x_add(x_mul(p0.x, P[WM + 1u]), x_mul(p0.y, P[WM + 4u])), x_mul(p0.z, P[WM + 7u])), P[WM + 10u]);
+            let wy1 = x_add(x_add(x_add(x_mul(p1.x, P[WM + 1u]), x_mul(p1.y, P[WM + 4u])), x_mul(p1.z, P[WM + 7u])), P[WM + 10u]);
+            let wy2 = x_add(x_add(x_add(x_mul(p2.x, P[WM + 1u]), x_mul(p2.y, P[WM + 4u])), x_mul(p2.z, P[WM + 7u])), P[WM + 10u]);
+            let above = x_gt(wy0, cam_y) && x_gt(wy1, cam_y) && x_gt(wy2, cam_y);
+            if (!above) {
+                let wx0 = x_add(x_add(x_add(x_mul(p0.x, P[WM]), x_mul(p0.y, P[WM + 3u])), x_mul(p0.z, P[WM + 6u])), P[WM + 9u]);
+                let wz0 = x_add(x_add(x_add(x_mul(p0.x, P[WM + 2u]), x_mul(p0.y, P[WM + 5u])), x_mul(p0.z, P[WM + 8u])), P[WM + 11u]);
+                let sign = select(ONE, 0xbf800000u, (i & 1u) != 0u);
+                let ox = x_mul(sign, world.x);
+                let oy = x_mul(sign, world.y);
+                let oz = x_mul(sign, world.z);
+                let dot = x_add(x_add(x_mul(x_sub(cam_x, wx0), ox), x_mul(x_sub(cam_y, wy0), oy)), x_mul(x_sub(cam_z, wz0), oz));
+                let below_all = x_le(wy0, cam_y) && x_le(wy1, cam_y) && x_le(wy2, cam_y);
+                let len2 = x_add(horiz2, vert2);
+                if (x_gt(dot, ZERO) && (below_all || x_le(x_mul(MIN_SLOPE_DIST2, len2), x_mul(dot, dot)))) {
+                    return false;
+                }
+            }
         }
     }
     if ((all_flags & (32u | 64u)) != 0u) {
@@ -161,7 +193,8 @@ fn triangle_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
             decision = 2u;
         } else if (mode != 0u && face_skip(R, item, mode, v, v - P[R + R_FIRST])) {
             decision = 2u;
-        } else if ((P[R + R_MODES] & 16u) == 0u && ((f | f1 | f0) & 8u) != 0u && ground_skip(item, v, f & f1 & f0, f | f1 | f0)) {
+        } else if ((P[R + R_MODES] & 16u) == 0u && ((f | f1 | f0) & 8u) != 0u &&
+                   ground_skip(item, v, v - P[R + R_FIRST], f & f1 & f0, f | f1 | f0, (P[R + R_MODES] & 32u) != 0u)) {
             decision = 2u;
         }
     }
@@ -169,5 +202,7 @@ fn triangle_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
     I[t * 3u] = select(v - 2u, v, dropped);
     I[t * 3u + 1u] = select(v - 1u, v, dropped);
     I[t * 3u + 2u] = v;
-    atomicAdd(&C[item_index * 3u + decision], 1u);
+    if ((P[H_FLAGS] & FLAG_COUNT_TRIANGLES) != 0u) {
+        atomicAdd(&C[item_index * 3u + decision], 1u);
+    }
 }

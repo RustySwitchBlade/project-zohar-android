@@ -27,15 +27,11 @@ typedef struct TiCameraChannel {
     int unknown_0c; /* travel.scale */
 } TiCameraChannel;
 
+#include "main/TiXacAnimCurve.h"
+
 extern const char x2_tiCameraAssertPData[];
 extern const char x2_tiCameraSourceFile[];
 extern const char x2_tiCameraAssertPCam[];
-/* Declared void here although TiXacAnimCurve.h gives them a pointer return: the return value is unused, and a
- * pointer return changes the register allocation of the callers (check.py: the dead v0 result forces the camera
- * address into v1). The definitions really return the advanced cursor (a void definition changes TiXacAnimCurve.c), so
- * the header form cannot be used here. */
-void x2_xacEvalJointPose(f32 *values, u8 **ppJointHeader, f32 curveParam);
-void x2_xacEvalJointValue(f32 curveParam, f32 *values, u8 **ppJointHeader);
 
 void x2_tiCameraReadPose(XglCamera *camera, u8 **ppData, f32 curveParam) {
     /* Three position values, then three rotation angles, as xacEvalJointPose writes them. */

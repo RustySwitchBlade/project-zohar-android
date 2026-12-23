@@ -2,7 +2,9 @@
  * on a made font file, and, when Episode III's converted data are there, every container of the
  * packs unpacked to the size its header states and both font files made into twins. */
 #include "engine/zgc_font_twin.h"
+#include "engine/zgc_texture_twin.h"
 #include "x3_font_twin.h"
+#include "x3_texture_windows.h"
 #include "x3_xc.h"
 #include "zohar/zfs.h"
 #include "ztest.h"
@@ -132,6 +134,49 @@ void test_font() {
     ZTEST_CHECK(!x3::build_font_twin(font.data(), font.size(), twin, why));
 }
 
+/* The non-localized packed XTX sheets match regardless of case and emit every palette window. */
+void test_texture_windows() {
+    const struct {
+        const char *path;
+        const char *upper_path;
+        uint32_t width, height;
+        std::vector<uint32_t> palettes;
+    } cases[] = {
+        {"mnu\\ctrl.xtx", "MNU\\CTRL.XTX", 256, 256, {776}},
+        {"mnu\\segcap.xtx",
+         "MNU\\SEGCAP.XTX",
+         492,
+         256,
+         {776, 780, 792, 796, 808, 812, 824, 828, 840, 844, 856, 860, 872, 876, 888}},
+        {"mnu\\itemcap.xtx",
+         "MNU\\ITEMCAP.XTX",
+         640,
+         512,
+         {1800, 1804, 1816, 1820, 1832, 1836, 1864, 1868, 1880, 1884, 1896, 1900, 1928, 1932, 1944}},
+    };
+    for (const auto &entry : cases) {
+        for (const char *path : {entry.path, entry.upper_path}) {
+            std::vector<zgc::TextureWindow> windows;
+            x3::texture_set_windows(path, windows);
+            ZTEST_CHECK_EQ(windows.size(), entry.palettes.size());
+            for (size_t i = 0; i < windows.size() && i < entry.palettes.size(); i++) {
+                ZTEST_CHECK_EQ(windows[i].base_block, 0u);
+                ZTEST_CHECK_EQ(windows[i].buffer_width, 16u);
+                ZTEST_CHECK_EQ(windows[i].pixel_format, zgc::kPixelFormatT8);
+                ZTEST_CHECK_EQ(windows[i].palette_block, entry.palettes[i]);
+                ZTEST_CHECK_EQ(windows[i].width, entry.width);
+                ZTEST_CHECK_EQ(windows[i].height, entry.height);
+            }
+        }
+    }
+    /* Localized paths do not match non-localized sheet entries. */
+    std::vector<zgc::TextureWindow> none;
+    x3::texture_set_windows("mnu\\us\\ctrl.xtx", none);
+    x3::texture_set_windows("mnu\\jp\\segcap.xtx", none);
+    x3::texture_set_windows("mnu\\us\\itemcap.xtx", none);
+    ZTEST_CHECK_EQ(none.size(), 0u);
+}
+
 /* Every container of a pack, and the containers inside items.chp. Counts by version. */
 bool test_pack(const std::string &path, std::map<uint16_t, uint64_t> &versions, uint64_t &embedded) {
     int error = 0;
@@ -227,6 +272,26 @@ void test_data(bool &ran) {
         std::string why;
         ZTEST_CHECK(x3::build_font_twin(font.data(), font.size(), twin, why));
     }
+    /* The non-localized packed XTX sheets decode every table window inside their uploads. */
+    for (const char *path : {"mnu\\ctrl.xtx", "mnu\\segcap.xtx", "mnu\\itemcap.xtx"}) {
+        int64_t index = pack ? zpk_find(pack, path, 0) : -1;
+        ZTEST_CHECK(index >= 0);
+        ZpkEntryInfo info;
+        if (index < 0 || zpk_entry_info(pack, static_cast<uint64_t>(index), &info) != Z_OK)
+            continue;
+        std::vector<uint8_t> xtx(static_cast<size_t>(info.size)), twin;
+        ZTEST_CHECK(zpk_read(pack, static_cast<uint64_t>(index), 0, xtx.data(), xtx.size()) == Z_OK);
+        zgc::TextureSetSource set;
+        std::string why;
+        ZTEST_CHECK(set.load_xtx(xtx.data(), xtx.size(), why));
+        std::vector<zgc::TextureWindow> windows;
+        x3::texture_set_windows(path, windows);
+        ZTEST_CHECK(!windows.empty());
+        for (const zgc::TextureWindow &window : windows)
+            ZTEST_CHECK(set.covers(window));
+        std::vector<uint32_t> flags(windows.size(), zgc::kTextureImageFromTable);
+        ZTEST_CHECK(zgc::build_texture_twin(set, windows.data(), flags.data(), windows.size(), twin, why));
+    }
     if (pack)
         zpk_close(pack);
 }
@@ -236,6 +301,7 @@ void test_data(bool &ran) {
 int main() {
     test_streams();
     test_font();
+    test_texture_windows();
     bool ran = false;
     test_data(ran);
     if (!ran && ztest_failures == 0) {

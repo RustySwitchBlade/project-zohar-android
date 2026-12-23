@@ -104,12 +104,11 @@ uint32_t samples_from_units(uint32_t units) {
     return units * 4u;
 }
 
-/* The 39-tap half-band filter of the hardware's reverb resampling, in units of 1/32768, from
- * the public hardware documentation of the family. Every other tap is zero except the centre.
- * It brings the reverb input down to 24 kHz and, with its gain doubled, the output back up. */
-const int16_t kResampleTaps[39] = {-1,   0,    2,   0,     -10,  0,     35,    0,     -103, 0,     266, 0,    -616,
-                                   0,    1332, 0,   -2960, 0,    10246, 16384, 10246, 0,    -2960, 0,   1332, 0,
-                                   -616, 0,    266, 0,     -103, 0,     35,    0,     -10,  0,     2,   0,    -1};
+/* The 10 symmetric non-zero even-index tap pairs of the hardware's 39-tap half-band filter
+ * (indices 2*j and 38 - 2*j, in units of 1/32768; all odd taps are 0 except the centre tap 19
+ * which is 16384 = 1 << 14). Sum of |taps| = 47526, so 47526 * 32768 < INT32_MAX: folding
+ * symmetric pairs tap * (a + b) is 100% bit-exact with no int32 overflow. */
+const int32_t kHalfTaps[10] = {-1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246};
 
 int32_t gain(uint16_t word) {
     return static_cast<int16_t>(word);
@@ -120,10 +119,11 @@ int32_t gain(uint16_t word) {
 void Reverb::configure(int type, int delay, int feedback) {
     if (type < 0 || type >= ZA_REVERB_TYPE_COUNT)
         type = ZA_REVERB_OFF;
-    const bool echo_kind = type == ZA_REVERB_ECHO || type == ZA_REVERB_DELAY;
-    if (!echo_kind || delay < 1 || delay > 127)
+    const bool has_delay = type == ZA_REVERB_ECHO || type == ZA_REVERB_DELAY;
+    const bool has_feedback = type == ZA_REVERB_ECHO;
+    if (!has_delay || delay < 1 || delay > 127)
         delay = 0;
-    if (!echo_kind || feedback < 1 || feedback > 127)
+    if (!has_feedback || feedback < 1 || feedback > 127)
         feedback = 0;
     if (type == type_ && delay == delay_ && feedback == feedback_ && (type == ZA_REVERB_OFF || !buffer_.empty()))
         return;
@@ -279,11 +279,13 @@ int32_t Reverb::side_step(const Side &s, int32_t in) {
 
     /* Reflections: a one-pole low-pass of input plus wall feedback, same side and cross side. */
     const int32_t same_previous = read(s.same + size - 1);
-    const int32_t same_target = input + ((read(s.same_source) * wall_) >> 15);
-    write(s.same, (((same_target - same_previous) * iir_) >> 15) + same_previous);
+    const int32_t same_target = clamp16(input + ((read(s.same_source) * wall_) >> 15));
+    const int32_t same_delta = static_cast<int32_t>((static_cast<int64_t>(same_target - same_previous) * iir_) >> 15);
+    write(s.same, same_delta + same_previous);
     const int32_t diff_previous = read(s.diff + size - 1);
-    const int32_t diff_target = input + ((read(s.diff_source) * wall_) >> 15);
-    write(s.diff, (((diff_target - diff_previous) * iir_) >> 15) + diff_previous);
+    const int32_t diff_target = clamp16(input + ((read(s.diff_source) * wall_) >> 15));
+    const int32_t diff_delta = static_cast<int32_t>((static_cast<int64_t>(diff_target - diff_previous) * iir_) >> 15);
+    write(s.diff, diff_delta + diff_previous);
 
     /* Early echoes: four taps. */
     int32_t out = 0;
@@ -320,9 +322,16 @@ void Reverb::step(int32_t in_left, int32_t in_right) {
 int32_t Reverb::downsample(int side) const {
     if (silent_frames_ >= kInputHistory)
         return 0; /* every tap reads a zero */
-    int32_t sum = 0;
-    for (int k = 0; k < 39; k++)
-        sum += kResampleTaps[k] * input_[side][(input_count_ - 1u - static_cast<uint32_t>(k)) % kInputHistory];
+    const int16_t *in = input_[side];
+    const uint32_t base = input_count_ - 1u;
+    constexpr uint32_t kMask = static_cast<uint32_t>(kInputHistory - 1);
+    int32_t sum = static_cast<int32_t>(in[(base - 19u) & kMask]) * 16384;
+    for (uint32_t j = 0; j < 10u; j++) {
+        const uint32_t k = j * 2u;
+        const int32_t a = in[(base - k) & kMask];
+        const int32_t b = in[(base - (38u - k)) & kMask];
+        sum += kHalfTaps[j] * (a + b);
+    }
     return clamp16(sum >> 15);
 }
 
@@ -331,9 +340,15 @@ int32_t Reverb::downsample(int side) const {
 int32_t Reverb::upsample_midpoint(int side) const {
     if (zero_results_ >= 20)
         return 0; /* every tap reads a zero */
+    const int16_t *out = output_[side];
+    const uint32_t base = output_count_ - 1u;
+    constexpr uint32_t kMask = static_cast<uint32_t>(kOutputHistory - 1);
     int32_t sum = 0;
-    for (int j = 0; j < 20; j++)
-        sum += kResampleTaps[2 * j] * output_[side][(output_count_ - 1u - static_cast<uint32_t>(j)) % kOutputHistory];
+    for (uint32_t j = 0; j < 10u; j++) {
+        const int32_t a = out[(base - j) & kMask];
+        const int32_t b = out[(base - (19u - j)) & kMask];
+        sum += kHalfTaps[j] * (a + b);
+    }
     return clamp16((sum * 2) >> 15);
 }
 

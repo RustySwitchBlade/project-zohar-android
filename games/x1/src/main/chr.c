@@ -14,6 +14,8 @@
 #include "x1_script_mem.h"
 #include "x1_script_peers.h"
 
+extern void x1_ActStepScriptTransform(const Actor *x1_actor, unsigned int mask);
+
 /* Bind a following target together with the enabled rotation axes. */
 #define CHR_SET_FOLLOW_TARGET(rotation_value, target_value, flags_value)                                               \
     do {                                                                                                               \
@@ -1368,6 +1370,7 @@ void x1_Java_xeno_Chr_setRotate__(JThread *thread, VMSlot *x1_slots, VMSlot *x1_
     rotation->y = *(float *)(object + field->offset) / 180.0f * 3.1415927f;
     field = x1_lookupClassField(x1_classJava_xeno_Chr, x1_loadConstString(x1_chrRotateZKey, -1), 0);
     rotation->z = *(float *)(object + field->offset) / 180.0f * 3.1415927f;
+    x1_ActStepScriptTransform(peer, 0x38u);
 }
 
 /*
@@ -1406,6 +1409,7 @@ void x1_Java_xeno_Chr_setTranslate__(JThread *thread, VMSlot *x1_slots, VMSlot *
     if (peer->moved_hair_mode & 1) {
         peer->moved_hair_mode = 2;
     }
+    x1_ActStepScriptTransform(peer, 0x07u);
 }
 
 void x1_Java_xeno_Chr_getRotate__(JThread *thread, VMSlot *x1_slots, VMSlot *x1_slotResult) {
@@ -1722,6 +1726,7 @@ void x1_Java_xeno_Chr_setScale__FFF(JThread *thread, VMSlot *x1_slots, VMSlot *x
     peer->scale.x = arguments->x;
     peer->scale.y = arguments->y;
     peer->scale.z = arguments->z;
+    x1_ActStepScriptTransform(peer, 0x1c0u);
 }
 
 void x1_Java_xeno_Chr_getScale__(JThread *thread, VMSlot *x1_slots, VMSlot *x1_slotResult) {

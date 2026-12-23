@@ -69,6 +69,7 @@ struct ConvertOptions {
     std::function<bool()> stop_requested;                  /* may be empty: asked between files */
     uint64_t stop_after_files = 0;                         /* for tests: stop as if interrupted */
     bool skip_checks = false; /* convert a disc that is not complete, as far as its archives can be read */
+    unsigned threads = 0;     /* decoding threads of the render pack builder, 0 for one per processor */
 };
 
 struct ConvertReport {

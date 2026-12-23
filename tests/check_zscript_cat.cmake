@@ -1,0 +1,18 @@
+# Packs a small file with zpack and prints it with "zscript cat": the output has to be the file byte
+# for byte, line feeds included. Needs -DZSCRIPT=<tool> -DZPACK=<tool> -DOUT=<folder>.
+set(_root "${OUT}/zscript_cat")
+file(MAKE_DIRECTORY "${_root}")
+file(WRITE "${_root}/lines.txt" "one\ntwo\r\nthree\n\n")
+execute_process(COMMAND "${ZPACK}" "${_root}/lines.zpk" "${_root}" "${_root}/lines.txt" RESULT_VARIABLE _result)
+if(NOT _result EQUAL 0)
+    message(FATAL_ERROR "zpack failed")
+endif()
+execute_process(COMMAND "${ZSCRIPT}" cat "${_root}/lines.zpk" "lines.txt" OUTPUT_FILE "${_root}/printed.txt" RESULT_VARIABLE _result)
+if(NOT _result EQUAL 0)
+    message(FATAL_ERROR "zscript failed")
+endif()
+file(READ "${_root}/lines.txt" _expected HEX)
+file(READ "${_root}/printed.txt" _got HEX)
+if(NOT _got STREQUAL _expected)
+    message(FATAL_ERROR "zscript cat changed the bytes: ${_got}, expected ${_expected}")
+endif()

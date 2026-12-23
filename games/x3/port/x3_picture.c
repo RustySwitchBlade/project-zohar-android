@@ -8,6 +8,7 @@
 #include "x3_files.h"
 #include "x3_frame.h"
 #include "x3_symbols.h"
+#include "zohar/zfs.h"
 #include "zohar/zlog.h"
 
 /* Pictures alive at the same time: the title picture, a logo, the thumbnails of a save
@@ -19,6 +20,7 @@ typedef struct Picture {
     const void *owner;
     ZrContext *context;
     ZrImage *image;
+    uint64_t generation;
     int width, height;
 } Picture;
 
@@ -31,6 +33,7 @@ typedef struct Area {
 
 static Picture pictures[PICTURE_SLOTS];
 static Area areas[AREA_SLOTS];
+static uint64_t next_picture_generation = 0;
 
 static ZrContext *render_context(void) {
     const ZGameRunArgs *session = x3_frame_session();
@@ -64,13 +67,28 @@ ZrImage *x3_picture_image(const void *owner_key, int width, int height) {
         slot->image = 0;
     }
     slot->image = zr_image_create(context, width, height);
-    if (!slot->image)
+    if (!slot->image) {
+        slot->generation = 0;
         return 0;
+    }
     slot->owner = owner_key;
     slot->context = context;
+    slot->generation = ++next_picture_generation;
     slot->width = width;
     slot->height = height;
     return slot->image;
+}
+
+uint64_t x3_picture_image_generation(const void *owner_key) {
+    int i;
+
+    if (!owner_key)
+        return 0;
+    for (i = 0; i < PICTURE_SLOTS; i++) {
+        if (pictures[i].image && pictures[i].owner == owner_key)
+            return pictures[i].generation;
+    }
+    return 0;
 }
 
 void x3_picture_release(const void *owner_key) {
@@ -335,19 +353,37 @@ static struct {
     int width;
     int height;
     int valid;
+    ZrImage *image;
+    uint64_t generation;
+    const void *source;
+    unsigned char key[16];
+    int key_valid;
 } loaded;
 
 extern unsigned int x3_draw_texture_base_blocks(void);
 
 void x3_picture_load(unsigned int base_block, const void *rgba, int width, int height) {
     ZrImage *image;
+    uint64_t generation;
+    unsigned char key[16];
 
     if (!rgba || width <= 0 || height <= 0)
         return;
     image = x3_picture_image(&loaded, width, height);
     if (!image)
         return;
-    zr_image_update(image, rgba);
+    generation = x3_picture_image_generation(&loaded);
+    zfs_content_key(rgba, (size_t)width * (size_t)height * 4, key);
+    if (loaded.image != image || generation == 0 || loaded.generation != generation || loaded.source != rgba ||
+        loaded.width != width || loaded.height != height || !loaded.key_valid ||
+        memcmp(loaded.key, key, sizeof(key)) != 0) {
+        zr_image_update(image, rgba);
+        loaded.image = image;
+        loaded.generation = generation;
+        loaded.source = rgba;
+        memcpy(loaded.key, key, sizeof(key));
+        loaded.key_valid = 1;
+    }
     loaded.base_block = base_block - x3_draw_texture_base_blocks();
     loaded.width = width;
     loaded.height = height;

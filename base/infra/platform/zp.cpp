@@ -11,6 +11,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -67,6 +68,7 @@ struct State {
     bool redrawing = false;
     SDL_Cursor *cursors[3] = {};
     int cursor = ZP_CURSOR_DEFAULT;
+    std::map<SDL_JoystickID, int> pad_player_index;
     /* zp_set_surface_callback */
     ZpSurfaceFn surface_fn = nullptr;
     void *surface_user = nullptr;
@@ -310,6 +312,96 @@ int copy_path(const std::string &path, char *out, size_t size) {
     return Z_OK;
 }
 
+/* Parses a trailing Steam virtual gamepad slot number (e.g. "Microsoft X-Box 360 pad 0" -> 0),
+ * or -1 when the name does not end in a space followed by a slot 0..15. */
+int parse_trailing_slot(const char *name) {
+    if (!name || !name[0])
+        return -1;
+    size_t len = std::strlen(name);
+    while (len > 0 && (name[len - 1] == ' ' || name[len - 1] == '\n' || name[len - 1] == '\r'))
+        len--;
+    const size_t end = len;
+    while (len > 0 && name[len - 1] >= '0' && name[len - 1] <= '9')
+        len--;
+    if (len == end || len == 0 || name[len - 1] != ' ')
+        return -1;
+    int slot = 0;
+    for (size_t i = len; i < end; i++) {
+        slot = slot * 10 + (name[i] - '0');
+        if (slot > 15)
+            return -1;
+    }
+    return slot;
+}
+
+#if defined(__linux__)
+/* On Linux/SteamOS, Steam Input creates uinput virtual gamepads (VID 28de, PID 11ff) named
+ * "Microsoft X-Box 360 pad <slot>". Read the slot from sysfs even if SDL renamed the device via
+ * SteamVirtualGamepadInfo or opened higher evdev numbers first. */
+int linux_steam_virtual_slot(SDL_JoystickID id) {
+    const char *path = SDL_GetGamepadPathForID(id);
+    if (!path)
+        path = SDL_GetJoystickPathForID(id);
+    static const char kPrefix[] = "/dev/input/event";
+    if (!path || std::strncmp(path, kPrefix, sizeof(kPrefix) - 1) != 0)
+        return -1;
+    const char *node = path + sizeof("/dev/input/") - 1;
+    const char *digits = path + sizeof(kPrefix) - 1;
+    if (!*digits)
+        return -1;
+    for (const char *p = digits; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return -1;
+    }
+    auto read_line = [](const std::string &file, std::string &out) {
+        std::FILE *f = std::fopen(file.c_str(), "r");
+        if (!f)
+            return false;
+        char buf[256] = {};
+        const bool ok = std::fgets(buf, sizeof(buf), f) != nullptr;
+        std::fclose(f);
+        if (!ok)
+            return false;
+        out = buf;
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' '))
+            out.pop_back();
+        return true;
+    };
+    const std::string base = std::string("/sys/class/input/") + node + "/device/";
+    std::string vendor, product, name;
+    if (!read_line(base + "id/vendor", vendor) || !read_line(base + "id/product", product))
+        return -1;
+    if (SDL_strcasecmp(vendor.c_str(), "28de") != 0 || SDL_strcasecmp(product.c_str(), "11ff") != 0)
+        return -1;
+    if (!read_line(base + "name", name))
+        return -1;
+    return parse_trailing_slot(name.c_str());
+}
+#endif
+
+/* Determines a gamepad's platform player index before SDL_OpenGamepad can assign an arbitrary
+ * open-order index. Prefers the Steam Input virtual pad slot when present, then SDL's driver
+ * player index. Returns -1 when unknown. */
+int detect_gamepad_player_index(SDL_JoystickID id) {
+    if (!g.started)
+        return -1;
+    if (SDL_GetGamepadVendorForID(id) == 0x28de && SDL_GetGamepadProductForID(id) == 0x11ff) {
+        const char *name = SDL_GetGamepadNameForID(id);
+        if (!name)
+            name = SDL_GetJoystickNameForID(id);
+        const int slot = parse_trailing_slot(name);
+        if (slot >= 0)
+            return slot;
+    }
+#if defined(__linux__)
+    const int linux_slot = linux_steam_virtual_slot(id);
+    if (linux_slot >= 0)
+        return linux_slot;
+#endif
+    const int sdl_index = SDL_GetGamepadPlayerIndexForID(id);
+    return sdl_index >= 0 ? sdl_index : -1;
+}
+
 } // namespace
 
 int zp_init(const char *app_name) {
@@ -360,6 +452,10 @@ void zp_shutdown(void) {
         }
     }
     g.cursor = ZP_CURSOR_DEFAULT;
+    g.pad_player_index.clear();
+    if (!SDL_CursorVisible())
+        SDL_ShowCursor();
+    zp_set_background_execution(false);
     SDL_Quit();
     g.started = false;
 }
@@ -684,6 +780,10 @@ bool zp_window_shown(ZpWindow *w) {
     return (SDL_GetWindowFlags(w->window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) == 0;
 }
 
+bool zp_window_focused(ZpWindow *w) {
+    return w && w->window && (SDL_GetWindowFlags(w->window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+}
+
 void *zp_window_library_handle(ZpWindow *w) {
     return w->window;
 }
@@ -719,6 +819,18 @@ void zp_set_cursor(int cursor) {
     }
     if (g.cursors[cursor])
         SDL_SetCursor(g.cursors[cursor]);
+}
+
+void zp_set_cursor_visible(bool visible) {
+    if (!g.started)
+        return;
+    if (visible) {
+        if (!SDL_CursorVisible())
+            SDL_ShowCursor();
+    } else {
+        if (SDL_CursorVisible())
+            SDL_HideCursor();
+    }
 }
 
 int zp_display_list(ZpDisplayInfo *out, int max) {
@@ -845,7 +957,10 @@ int zp_poll_event(ZpEvent *out) {
             out->type = ZP_EVENT_KEY_DOWN;
             out->a = key_scancode(e.key.scancode);
             out->b = e.key.repeat ? 1 : 0;
-            out->c = (e.key.mod & SDL_KMOD_ALT) ? 1 : 0;
+            out->c = ((e.key.mod & SDL_KMOD_ALT) ? ZP_KEY_MOD_ALT : 0) |
+                     ((e.key.mod & SDL_KMOD_CTRL) ? ZP_KEY_MOD_CTRL : 0) |
+                     ((e.key.mod & SDL_KMOD_SHIFT) ? ZP_KEY_MOD_SHIFT : 0) |
+                     ((e.key.mod & SDL_KMOD_GUI) ? ZP_KEY_MOD_GUI : 0);
             return 1;
         case SDL_EVENT_KEY_UP:
             out->type = ZP_EVENT_KEY_UP;
@@ -881,16 +996,21 @@ int zp_poll_event(ZpEvent *out) {
             out->x = e.wheel.x;
             out->y = e.wheel.y;
             return 1;
-        case SDL_EVENT_GAMEPAD_ADDED:
+        case SDL_EVENT_GAMEPAD_ADDED: {
+            const int player_index = detect_gamepad_player_index(e.gdevice.which);
+            g.pad_player_index[e.gdevice.which] = player_index;
             /* A gamepad sends button and axis events only while it is open. */
             if (!SDL_OpenGamepad(e.gdevice.which))
                 zlog_write(log_channel(), ZLOG_WARN, "gamepad %d could not be opened: %s",
                            static_cast<int>(e.gdevice.which), SDL_GetError());
             out->type = ZP_EVENT_GAMEPAD_ADDED;
             out->a = static_cast<int>(e.gdevice.which);
+            out->b = player_index >= 0 ? player_index + 1 : 0;
             zp_gamepad_model(out->a, out->text, sizeof(out->text));
             return 1;
+        }
         case SDL_EVENT_GAMEPAD_REMOVED:
+            g.pad_player_index.erase(e.gdevice.which);
             if (SDL_Gamepad *pad = SDL_GetGamepadFromID(e.gdevice.which))
                 SDL_CloseGamepad(pad);
             out->type = ZP_EVENT_GAMEPAD_REMOVED;
@@ -966,6 +1086,67 @@ int zp_gamepad_family(int device) {
     case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return ZP_GAMEPAD_NINTENDO;
     default: return ZP_GAMEPAD_GENERIC;
     }
+}
+
+int zp_gamepad_player_index(int device) {
+    const SDL_JoystickID id = static_cast<SDL_JoystickID>(device);
+    auto it = g.pad_player_index.find(id);
+    if (it != g.pad_player_index.end())
+        return it->second;
+    return detect_gamepad_player_index(id);
+}
+
+void zp_gamepad_set_background_events(bool allow) {
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, allow ? "1" : "0");
+}
+
+bool zp_gamepad_background_events(void) {
+    return SDL_GetHintBoolean(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, false);
+}
+
+void zp_set_background_execution(bool keep_active) {
+#ifdef _WIN32
+    /* On Windows 11, an unfocused window (e.g. clicking onto a second monitor while playing with
+     * "Gamepad in the background") triggers EcoQoS CPU throttling (E-core/clock demotion),
+     * timer-resolution throttling (clamping sleeps to 15.6 ms), and foreground priority boost for
+     * the focused app that can starve background execution. Opt out of power throttling and raise
+     * process priority from Normal to Above Normal while keeping unfocused execution active
+     * (without clobbering a priority class externally raised by the user, e.g. High). */
+    HANDLE proc = GetCurrentProcess();
+    static bool elevated_priority = false;
+    const DWORD prio = GetPriorityClass(proc);
+    if (keep_active) {
+        if (prio == NORMAL_PRIORITY_CLASS && SetPriorityClass(proc, ABOVE_NORMAL_PRIORITY_CLASS))
+            elevated_priority = true;
+    } else if (elevated_priority) {
+        if (prio == ABOVE_NORMAL_PRIORITY_CLASS)
+            SetPriorityClass(proc, NORMAL_PRIORITY_CLASS);
+        elevated_priority = false;
+    }
+
+    struct PowerThrottlingState {
+        ULONG version;
+        ULONG control_mask;
+        ULONG state_mask;
+    };
+    using SetProcessInfoFn = BOOL(WINAPI *)(HANDLE, UINT, LPVOID, DWORD);
+    static const auto set_info = reinterpret_cast<SetProcessInfoFn>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation"));
+    if (set_info) {
+        constexpr UINT kProcessPowerThrottling = 4;
+        constexpr ULONG kVersion = 1;
+        constexpr ULONG kExecutionSpeed = 0x1;
+        constexpr ULONG kIgnoreTimerResolution = 0x4;
+        PowerThrottlingState state = {kVersion, keep_active ? (kExecutionSpeed | kIgnoreTimerResolution) : 0ul, 0ul};
+        if (!set_info(proc, kProcessPowerThrottling, &state, sizeof(state)) && keep_active) {
+            /* Windows 10 does not recognize IGNORE_TIMER_RESOLUTION; fall back to EXECUTION_SPEED alone. */
+            state.control_mask = kExecutionSpeed;
+            set_info(proc, kProcessPowerThrottling, &state, sizeof(state));
+        }
+    }
+#else
+    (void)keep_active;
+#endif
 }
 
 uint64_t zp_time_ns(void) {
@@ -1072,6 +1253,56 @@ int zp_path(int which, char *out, size_t size) {
     if (!SDL_CreateDirectory(path.c_str()))
         return Z_ERROR_IO;
     return copy_path(path, out, size);
+}
+
+int zp_system_fallback_font(char *out, size_t size) {
+    auto readable = [](const std::string &path) {
+        std::FILE *f = std::fopen(path.c_str(), "rb");
+        if (!f)
+            return false;
+        std::fclose(f);
+        return true;
+    };
+#if defined(_WIN32)
+    const char *windir = std::getenv("WINDIR");
+    const std::string base = (windir && windir[0]) ? std::string(windir) + "\\Fonts\\" : "C:\\Windows\\Fonts\\";
+    static const char *const kNames[] = {"segoeui.ttf", "arial.ttf"};
+    for (const char *name : kNames) {
+        const std::string path = base + name;
+        if (readable(path))
+            return copy_path(path, out, size);
+    }
+#elif defined(__APPLE__)
+    static const char *const kPaths[] = {
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    };
+    for (const char *path : kPaths) {
+        if (readable(path))
+            return copy_path(path, out, size);
+    }
+#else
+    static const char *const kPaths[] = {
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/gnu-free/FreeSans.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    };
+    for (const char *path : kPaths) {
+        if (readable(path))
+            return copy_path(path, out, size);
+    }
+#endif
+    return Z_ERROR_NOT_FOUND;
 }
 
 int zp_preferred_languages(char *out, size_t size) {

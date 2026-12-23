@@ -3,6 +3,7 @@
  * special attacks and items.
  */
 #include "common.h"
+#include "main/battle_shared.h"
 #include "ov02/battle_data_records.h"
 #include "ov02/battle_target.h"
 #include "ov02/boost_gauge.h"
@@ -10,6 +11,7 @@
 #include "ov02/robo.h"
 #include "shared.h"
 #include "ov02/command_usable.h"
+#include "x3_cheats.h"
 
 struct BattleUnit;
 
@@ -32,7 +34,9 @@ s32 x3_unitTechAttackUsable(BattleUnit *battleUnit, s32 techAttackNumber) {
     s32 slotUsableFlags;
     s32 flagMask;
     techAttack = x3_battleArtsEntryGet(techAttackNumber);
-    if (!(battleUnit->stats->ep >= x3_entryCostGet(battleUnit, techAttack))) {
+    if (!(x3_cheat_infinite_ep() && battleUnit->stats->lookupKey > 0 &&
+          battleUnit->stats->lookupKey < BATTLE_UNIT_COUNT) &&
+        !(battleUnit->stats->ep >= x3_entryCostGet(battleUnit, techAttack))) {
         return 0;
     }
     slotUsableFlags = techAttack->flags;
@@ -45,7 +49,9 @@ s32 x3_unitEtherUsable(BattleUnit *battleUnit, s32 etherNumber) {
     CombatCommand *ether;
 
     ether = x3_battleEtherEntryGet(etherNumber);
-    if (!(battleUnit->stats->ep >= x3_entryCostGet(battleUnit, ether))) {
+    if (!(x3_cheat_infinite_ep() && battleUnit->stats->lookupKey > 0 &&
+          battleUnit->stats->lookupKey < BATTLE_UNIT_COUNT) &&
+        !(battleUnit->stats->ep >= x3_entryCostGet(battleUnit, ether))) {
         return 0;
     }
     return x3_unitCountCommandTargets(battleUnit, ether) > 0;
@@ -58,7 +64,9 @@ s32 x3_unitSpecialAttackUsable(BattleUnit *battleUnit, s32 specialAttackNumber) 
 
     specialAttack = x3_battleSpecialEntryGet(specialAttackNumber);
     boostStock = x3_boostGaugeGet(battleUnit)->stock;
-    if (!(boostStock >= x3_entryCostGet(battleUnit, specialAttack))) {
+    if (!(x3_cheat_max_boost() && battleUnit->stats->lookupKey > 0 &&
+          battleUnit->stats->lookupKey < BATTLE_UNIT_COUNT) &&
+        !(boostStock >= x3_entryCostGet(battleUnit, specialAttack))) {
         return 0;
     }
     return x3_unitCountCommandTargets(battleUnit, specialAttack) > 0;

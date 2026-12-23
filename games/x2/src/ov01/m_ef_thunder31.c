@@ -212,8 +212,7 @@ static void MEfThunder31EmitSetup(void) {
 /*
  * One textured square: the four corners verts[i] MEfMake4Vertex2 projected, in strip order, in grey at half alpha,
  * drawn as a blended, textured strip (the original's PRIM 0x54) with the picture tex0 names ("sh_hikari.bmp" of the
- * effect's resources, svGetPrmFromName). Until the effect pictures can be found by their place the square is drawn
- * in its colour alone (mefDrawTexturedSquare).
+ * effect's resources, svGetPrmFromName).
  */
 static void MEfThunder31EmitQuad(u64 tex0, const Vector4 verts[4]) {
     mefDrawTexturedSquare(&mefThunder31Draw, tex0, verts, mefThunder31Corners, mefThunder31Colour);

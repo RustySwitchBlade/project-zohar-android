@@ -90,13 +90,13 @@ int x1_nml_data_pointer_ok(const void *data) {
 
 /* ---- Twin table ---- */
 
-/* Open addressing with linear probing. A removed entry leaves a marker so that the
- * entries behind it stay reachable. */
+/* Open addressing with linear probing and backward-shift deletion (Knuth Algorithm R)
+ * so removed entries never leave tombstones behind and probe chains stay short. */
 #define TWIN_SLOTS 4096
 
 typedef struct TwinEntry {
-    const void *game_data; /* null: never used */
-    void *twin;            /* null: removed */
+    const void *game_data; /* null: empty slot */
+    void *twin;
 } TwinEntry;
 
 static TwinEntry sTwins[TWIN_SLOTS];
@@ -110,7 +110,6 @@ static unsigned twin_hash(const void *game_data) {
 int x1_nml_twin_set(const void *game_data, void *twin) {
     unsigned slot;
     unsigned probe;
-    int free_slot = -1;
 
     if (!game_data)
         return -1;
@@ -122,34 +121,53 @@ int x1_nml_twin_set(const void *game_data, void *twin) {
     for (probe = 0; probe < TWIN_SLOTS; probe++) {
         TwinEntry *entry = &sTwins[(slot + probe) & (TWIN_SLOTS - 1)];
 
+        if (!entry->game_data) {
+            entry->game_data = game_data;
+            entry->twin = twin;
+            return 0;
+        }
         if (entry->game_data == game_data) {
             entry->twin = twin;
             return 0;
         }
-        if (!entry->twin && free_slot < 0)
-            free_slot = (int)((slot + probe) & (TWIN_SLOTS - 1));
-        if (!entry->game_data)
-            break;
     }
-    if (free_slot < 0)
-        return -1;
-    sTwins[free_slot].game_data = game_data;
-    sTwins[free_slot].twin = twin;
-    return 0;
+    return -1;
 }
 
 void x1_nml_twin_remove(const void *game_data) {
-    unsigned slot = twin_hash(game_data);
+    const unsigned mask = TWIN_SLOTS - 1;
+    unsigned slot;
     unsigned probe;
 
+    if (!game_data)
+        return;
+    slot = twin_hash(game_data);
     for (probe = 0; probe < TWIN_SLOTS; probe++) {
-        TwinEntry *entry = &sTwins[(slot + probe) & (TWIN_SLOTS - 1)];
+        unsigned hole = (slot + probe) & mask;
+        TwinEntry *entry = &sTwins[hole];
 
         if (!entry->game_data)
             return;
         if (entry->game_data == game_data) {
+            unsigned curr = hole;
+
+            entry->game_data = NULL;
             entry->twin = NULL;
-            return;
+            for (;;) {
+                unsigned home;
+
+                curr = (curr + 1u) & mask;
+                if (!sTwins[curr].game_data)
+                    return;
+                home = twin_hash(sTwins[curr].game_data);
+                /* Shift curr back to hole iff hole lies cyclically in [home, curr). */
+                if (((hole - home) & mask) < ((curr - home) & mask)) {
+                    sTwins[hole] = sTwins[curr];
+                    sTwins[curr].game_data = NULL;
+                    sTwins[curr].twin = NULL;
+                    hole = curr;
+                }
+            }
         }
     }
 }
@@ -354,7 +372,9 @@ static void show_picture(FileTwin *entry, uint32_t index, const unsigned char *r
         twin.index = (int)index;
         twin.window = window;
         if (entry->buttons_shown) {
-            snprintf(path, sizeof(path), "%s#xbox", own && own[0] ? own : entry->path);
+            static const char *const kSuffixes[4] = {"", "#xbox", "#swap", "#xbox-swap"};
+            snprintf(path, sizeof(path), "%s%s", own && own[0] ? own : entry->path,
+                     kSuffixes[entry->buttons_shown & 3]);
             twin.path = path;
             zr_image_update_twin(image, entry->buttons_rgba[i], &twin);
         } else {
@@ -378,10 +398,20 @@ static void buttons_sync(void) {
 
         if (entry->kind != TWIN_SET)
             continue;
-        if (!entry->buttons_checked) {
-            if (!xbox)
-                continue;
-            entry->buttons_checked = 1;
+        if (xbox && entry->buttons_checked != xbox) {
+            int k;
+            if (entry->buttons_count > 0 && entry->buttons_shown) {
+                entry->buttons_shown = 0;
+                twin_pictures(entry, show_picture);
+            }
+            for (k = 0; k < entry->buttons_count; k++)
+                free(entry->buttons_rgba[k]);
+            free(entry->buttons_rgba);
+            free(entry->buttons_index);
+            entry->buttons_rgba = 0;
+            entry->buttons_index = 0;
+            entry->buttons_count = 0;
+            entry->buttons_checked = xbox;
             twin_pictures(entry, paint_picture);
         }
         if (entry->buttons_count > 0 && entry->buttons_shown != xbox) {
@@ -561,7 +591,8 @@ void x1_nml_twin_register_member(const char *archive_path, int member, const cha
 /* The header of an effect file, which the game leaves as it read it. */
 #define EFFECT_HEADER_BYTES 0x40
 
-void x1_nml_twin_register_effect_chunk(const void *file, size_t chunk_offset, int is_model, const void *data) {
+void x1_nml_twin_register_effect_chunk_keyed(const void *file, uint64_t file_key, size_t chunk_offset, int is_model,
+                                             const void *data) {
     const ZGameRunArgs *session = x1_frame_session();
     char path[64];
     char file_path[ZGS_LOADED_PATH_BYTES];
@@ -569,7 +600,7 @@ void x1_nml_twin_register_effect_chunk(const void *file, size_t chunk_offset, in
 
     if (!file || !data)
         return;
-    snprintf(path, sizeof(path), "effect:%016llx#%zu", (unsigned long long)x1_effect_file_key(file), chunk_offset);
+    snprintf(path, sizeof(path), "effect:%016llx#%zu", (unsigned long long)file_key, chunk_offset);
     /* The images of the chunk are replaced by the game path of the effect file and the chunk's place
      * in it. */
     image_path[0] = 0;
@@ -577,6 +608,12 @@ void x1_nml_twin_register_effect_chunk(const void *file, size_t chunk_offset, in
         zgs_loaded_path(session->files, file, EFFECT_HEADER_BYTES, file_path, sizeof(file_path)) == 0)
         snprintf(image_path, sizeof(image_path), "%s@%zu", file_path, chunk_offset);
     register_twin(path, is_model != 0, data, image_path);
+}
+
+void x1_nml_twin_register_effect_chunk(const void *file, size_t chunk_offset, int is_model, const void *data) {
+    if (!file || !data)
+        return;
+    x1_nml_twin_register_effect_chunk_keyed(file, x1_effect_file_key(file), chunk_offset, is_model, data);
 }
 
 void x1_nml_twin_release_data(const void *data) {

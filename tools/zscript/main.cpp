@@ -38,6 +38,11 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 namespace {
 
 using namespace x1::script;
@@ -800,6 +805,10 @@ int command_cat(const Pack &pack, const char *key) {
         std::fprintf(stderr, "zscript: no entry %s\n", key);
         return 1;
     }
+#ifdef _WIN32
+    /* The entry goes out byte for byte: in text mode Windows writes a carriage return before each 0x0A. */
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     return std::fwrite(bytes.data(), 1, bytes.size(), stdout) == bytes.size() ? 0 : 1;
 }
 

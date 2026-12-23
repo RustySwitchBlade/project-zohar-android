@@ -18,16 +18,19 @@ void x3_xenoActorPlayAdxSound(const char *fileName);
  */
 void x3_xenoActorPlayAdxSound(const char *fileName) {
     char soundName[64];
-    char adxPath[64];
+    char adxPath[80];
     char *cursor;
     /* kept: the second pointer to adxPath is needed to match the call order */
     char *adxText = adxPath;
 
-    strcpy(soundName, fileName);
-    for (cursor = soundName; *cursor != '.'; cursor++) {
+    if (fileName == 0) {
+        return;
+    }
+    snprintf(soundName, sizeof(soundName), "%s", fileName);
+    for (cursor = soundName; *cursor != '\0' && *cursor != '.'; cursor++) {
     }
     *cursor = '\0';
-    sprintf(adxText, "snd/adx/%s.adx", soundName);
+    snprintf(adxText, sizeof(adxPath), "snd/adx/%s.adx", soundName);
     if (x3_xglCdGetFileSize(adxText) > 0) {
         /* Bit 2 of the event descriptor's mode word (+0x3F4C): an ADX sound plays from the disc. The port reaches it
          * through the member, the original through a view of the descriptor. */
@@ -35,9 +38,19 @@ void x3_xenoActorPlayAdxSound(const char *fileName) {
         x3_soundSlotSetPause(1, 1);
         x3_soundSlotSetVolume(1, -1, 0);
         x3_soundSlotStartNumbered(1, soundName);
-        /* A loop of logic frames that draws nothing of its own: it waits for slot 1 to report the end. */
-        while (x3_soundSlotStatus(1) != 3) {
-            x3_xglSleep();
+        /* A loop of logic frames that draws nothing of its own: it waits for slot 1 to finish priming.
+         * PORT: wait only while priming (DECINFO=1 / PREP=2) so a refused ADX stream or unopened slot
+         * (ERROR=6 / STOP=0 / -1) cannot deadlock the event, and disarm audio sync (mode bit 2) if
+         * priming did not reach PLAYING (3). */
+        {
+            s32 status;
+
+            while ((status = x3_soundSlotStatus(1)) == 1 || status == 2) {
+                x3_xglSleep();
+            }
+            if (status != 3) {
+                x3_gXevDesc.mode &= ~4;
+            }
         }
         x3_soundSlotSetPause(1, 0);
     }

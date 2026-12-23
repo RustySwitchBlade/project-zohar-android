@@ -12,10 +12,24 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace {
+
+struct StringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+    size_t operator()(const std::string &s) const noexcept { return std::hash<std::string_view>{}(s); }
+    size_t operator()(const char *s) const noexcept { return std::hash<std::string_view>{}(s); }
+};
+
+struct StringEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+};
 
 /* A translated text, checked against the English placeholders on first use (the English text of
  * an option's description may come after the language). */
@@ -28,13 +42,13 @@ struct Translation {
 struct Language {
     std::string code;
     std::deque<std::string> texts; /* owns the texts of the map */
-    std::map<std::string, Translation> map;
+    std::unordered_map<std::string, Translation, StringHash, StringEqual> map;
 };
 
 struct Store {
     std::mutex mutex;
-    std::map<std::string, const char *> english;
-    std::map<std::string, bool> copied; /* keys whose English text came from zstr_add */
+    std::unordered_map<std::string, const char *, StringHash, StringEqual> english;
+    std::unordered_map<std::string, bool, StringHash, StringEqual> copied; /* keys whose English text came from zstr_add */
     std::deque<std::string> owned;      /* texts of zstr_add, kept for the life of the process */
     /* Languages are never freed, so that a text returned before a change stays valid. */
     std::vector<std::unique_ptr<Language>> languages;
@@ -68,7 +82,7 @@ int placeholders(const char *text) {
 }
 
 /* The translation of key if it may be shown. The store is locked. */
-const char *usable(Store &s, const std::string &key) {
+const char *usable(Store &s, std::string_view key) {
     if (!s.current)
         return nullptr;
     auto t = s.current->map.find(key);
@@ -228,17 +242,19 @@ void zstr_add(const char *key, const char *text) {
         return;
     Store &s = store();
     std::lock_guard<std::mutex> lock(s.mutex);
-    auto e = s.english.find(key);
+    const std::string_view sv(key);
+    auto e = s.english.find(sv);
     if (e != s.english.end()) {
-        if (!s.copied.count(key) || !std::strcmp(e->second, text))
+        if (s.copied.find(sv) == s.copied.end() || !std::strcmp(e->second, text))
             return;
     }
     s.owned.emplace_back(text);
-    s.english[key] = s.owned.back().c_str();
-    s.copied[key] = true;
+    std::string key_str(sv);
+    s.english[key_str] = s.owned.back().c_str();
+    s.copied[key_str] = true;
     s.sorted_valid = false;
     for (auto &language : s.languages) {
-        auto t = language->map.find(key);
+        auto t = language->map.find(sv);
         if (t != language->map.end())
             t->second.state = Translation::UNCHECKED;
     }
@@ -247,13 +263,13 @@ void zstr_add(const char *key, const char *text) {
 bool zstr_known(const char *key) {
     Store &s = store();
     std::lock_guard<std::mutex> lock(s.mutex);
-    return s.english.count(key) != 0;
+    return s.english.find(std::string_view(key)) != s.english.end();
 }
 
 const char *zstr_get(const char *key) {
     Store &s = store();
     std::lock_guard<std::mutex> lock(s.mutex);
-    std::string k = key;
+    const std::string_view k(key);
     if (const char *t = usable(s, k))
         return t;
     auto e = s.english.find(k);
@@ -263,7 +279,7 @@ const char *zstr_get(const char *key) {
 const char *zstr_english(const char *key) {
     Store &s = store();
     std::lock_guard<std::mutex> lock(s.mutex);
-    auto e = s.english.find(key);
+    auto e = s.english.find(std::string_view(key));
     return e != s.english.end() ? e->second : nullptr;
 }
 
@@ -301,8 +317,11 @@ const char *zstr_key_at(int index) {
     std::lock_guard<std::mutex> lock(s.mutex);
     if (!s.sorted_valid) {
         s.sorted.clear();
+        s.sorted.reserve(s.english.size());
         for (const auto &e : s.english)
-            s.sorted.push_back(e.first.c_str()); /* map nodes do not move */
+            s.sorted.push_back(e.first.c_str()); /* unordered_map node keys do not move on rehash */
+        std::sort(s.sorted.begin(), s.sorted.end(),
+                  [](const char *a, const char *b) { return std::strcmp(a, b) < 0; });
         s.sorted_valid = true;
     }
     if (index < 0 || index >= static_cast<int>(s.sorted.size()))
@@ -378,9 +397,18 @@ int zstr_check_file(const char *path, ZstrProblemFunction problem, void *user) {
     /* Keys the parse left out (not a text, empty, other placeholders) were reported already. */
     for (const std::string &key : parsed.dropped)
         in_file.emplace(key, 0);
-    for (const auto &e : s.english) {
-        if (!in_file.count(e.first))
-            report(count, &counter, ZSTR_PROBLEM_MISSING, e.first, 0, "the file has no text for this key");
+    if (!s.sorted_valid) {
+        s.sorted.clear();
+        s.sorted.reserve(s.english.size());
+        for (const auto &e : s.english)
+            s.sorted.push_back(e.first.c_str());
+        std::sort(s.sorted.begin(), s.sorted.end(),
+                  [](const char *a, const char *b) { return std::strcmp(a, b) < 0; });
+        s.sorted_valid = true;
+    }
+    for (const char *key : s.sorted) {
+        if (!in_file.count(key))
+            report(count, &counter, ZSTR_PROBLEM_MISSING, key, 0, "the file has no text for this key");
     }
     return counter.count;
 }

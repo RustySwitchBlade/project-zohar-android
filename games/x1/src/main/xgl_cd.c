@@ -12,9 +12,11 @@
 #include "main/xgl_thread.h"
 #include "engine/zgs_loaded.h"
 #include "x1_files.h"
+#include "x1_frame.h"
 #include "zohar/zfs.h"
 #include "zohar/zlog.h"
 #include "zohar/zp.h"
+#include "zohar/zrt.h"
 
 #include <limits.h>
 
@@ -225,30 +227,56 @@ void x1_xglCdControlThread(void *argument) {
             ReadClockInterval--;
 
         switch (CD_READ_CONTROL->dispatch_state) {
-        case CD_STATE_ASYNC_READ:
-            /* The progress is reported before the read is tested for its end, so a read
-             * that is already complete still reports once. */
-            bytes_done = CD_READ_CONTROL->valid_bytes;
-            status = 1;
-            if (CD_READ_CONTROL->active_job != 0)
-                status = zfs_job_poll(CD_READ_CONTROL->active_job, &bytes_done);
-            CD_READ_CONTROL->completion_callback(CD_EVENT_PROGRESS_ASYNC, (int)bytes_done);
-            /* The callback may have cancelled the read. */
-            if (CD_READ_CONTROL->dispatch_state != CD_STATE_ASYNC_READ || status == 0)
-                continue;
-            abandon_active_read();
-            if (status < 0) {
-                /* The original had no failure here: the drive retried without end. A pack
-                 * that cannot be read is reported and the queue goes on. */
-                zlog_write(log_channel(), ZLOG_ERROR, "asynchronous read failed with error %d", status);
-                memset(CD_READ_CONTROL->destination, 0, (size_t)CD_READ_CONTROL->sector_bytes);
-                CD_READ_CONTROL->completion_callback(CD_EVENT_READ_ERROR, status);
-                queue_start_next();
-                continue;
+        case CD_STATE_ASYNC_READ: {
+            /* In interactive sessions (non-step mode), drain multiple completed/small queued
+             * reads within a 3 ms per-tick budget in strict FIFO order so multi-file queues
+             * do not waste a full 33 ms logic frame per file. In --step mode or unit tests
+             * without a session, complete at most one read per tick for exact determinism. */
+            const int drain_multi = (zrt_clock_mode() != ZRT_CLOCK_STEP && x1_frame_session() != 0);
+            const uint64_t deadline = drain_multi ? zp_time_ns() + 3000000ull : 0;
+            int completed = 0;
+
+            for (;;) {
+                ZfsJob *polled_job = CD_READ_CONTROL->active_job;
+                ZfsFile *polled_file = CD_READ_CONTROL->active_file;
+
+                /* The progress is reported before the read is tested for its end, so a read
+                 * that is already complete still reports once. */
+                bytes_done = CD_READ_CONTROL->valid_bytes;
+                status = 1;
+                if (polled_job != 0) {
+                    status = zfs_job_poll(polled_job, &bytes_done);
+                    if (status == 0 && drain_multi && completed > 0 && CD_READ_CONTROL->valid_bytes <= 256 * 1024 &&
+                        zp_time_ns() < deadline) {
+                        zfs_job_wait(polled_job);
+                        status = zfs_job_poll(polled_job, &bytes_done);
+                    }
+                }
+                CD_READ_CONTROL->completion_callback(CD_EVENT_PROGRESS_ASYNC, (int)bytes_done);
+                /* The callback may have cancelled or replaced the active read. */
+                if (CD_READ_CONTROL->dispatch_state != CD_STATE_ASYNC_READ ||
+                    CD_READ_CONTROL->active_job != polled_job || CD_READ_CONTROL->active_file != polled_file ||
+                    status == 0)
+                    break;
+                abandon_active_read();
+                if (status < 0) {
+                    /* The original had no failure here: the drive retried without end. A pack
+                     * that cannot be read is reported and the queue goes on. */
+                    zlog_write(log_channel(), ZLOG_ERROR, "asynchronous read failed with error %d", status);
+                    memset(CD_READ_CONTROL->destination, 0, (size_t)CD_READ_CONTROL->sector_bytes);
+                    CD_READ_CONTROL->completion_callback(CD_EVENT_READ_ERROR, status);
+                    queue_start_next();
+                } else {
+                    clear_sector_tail();
+                    queue_next();
+                }
+                completed++;
+                if (!drain_multi || completed >= CD_QUEUE_SIZE ||
+                    CD_READ_CONTROL->dispatch_state != CD_STATE_ASYNC_READ || zp_time_ns() >= deadline)
+                    break;
             }
-            clear_sector_tail();
-            queue_next();
             continue;
+        }
         /* Refill each registered stream. */
         case CD_STATE_STREAM: {
             CdStreamParam **stream_cursor;

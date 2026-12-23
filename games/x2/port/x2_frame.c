@@ -16,6 +16,10 @@ static int cinema_frame = 1;
 static int cinema_set;
 static int cinema_logic = 1;
 
+/* The anchor of the interface draws that follow (x2_frame_anchor_set). */
+static int current_anchor;
+static int applied_anchor; /* the one the draws take now (x2_frame_anchor_apply) */
+
 /* The clear recorded at the start of every frame. */
 static int clear_color;
 static int clear_depth;
@@ -41,11 +45,10 @@ void x2_frame_session_set(const ZGameRunArgs *args) {
     cinema_frame = 1;
     cinema_set = 0;
     cinema_logic = 1;
+    current_anchor = applied_anchor = ZR_ANCHOR_CENTRE;
 }
 
 
-/* The anchor of the interface draws that follow (x2_frame_anchor_set). */
-static int current_anchor;
 /* The clear comes first in the frame, so everything drawn later lands on top of it. The
  * original sent its clear sprite to the hardware ahead of the frame's packet list. */
 static void begin(void) {
@@ -57,8 +60,9 @@ static void begin(void) {
     current = zr_frame_begin(session->render);
     cinema_frame = 1;
     cinema_set = 0;
+    zr_frame_set_anchor(current, applied_anchor);
     /* PORT: the screen-space reflections follow the reflection strips of Episode II's places and
-     * models (video.reflections); Episode I does not ask for them. */
+     * models (video.reflections). */
     zr_frame_reflections(current);
     if (clear_color || clear_depth)
         zr_clear(current, clear_color, clear_depth, clear_rgba);
@@ -69,6 +73,8 @@ static int muted;
 
 void x2_frame_mute(int mute) {
     muted = mute;
+    if (!muted && current)
+        zr_frame_set_anchor(current, applied_anchor);
 }
 
 ZrFrame *x2_frame_current(void) {
@@ -103,7 +109,7 @@ void x2_frame_flip(void) {
     if (x2_StepDrawTick)
         drawn_logic++;
     /* A frame starts with its draws in the middle of the picture. */
-    current_anchor = ZR_ANCHOR_CENTRE;
+    current_anchor = applied_anchor = ZR_ANCHOR_CENTRE;
     /* The limit of an automated run counts logic frames, so that a run lasts the same game time
      * at every frame rate. */
     if (x2_StepDrawTick)
@@ -122,7 +128,7 @@ void x2_frame_repeat(void) {
         zr_frame_submit(zr_frame_begin(session->render));
     flips++;
     /* A frame starts with its draws in the middle of the picture. */
-    current_anchor = ZR_ANCHOR_CENTRE;
+    current_anchor = applied_anchor = ZR_ANCHOR_CENTRE;
     if (x2_StepDrawTick)
         logic_flips++;
     if (session != 0 && session->frame_limit > 0 && logic_flips >= (uint32_t)session->frame_limit)
@@ -163,7 +169,7 @@ int x2_frame_soft_copies(void) {
 }
 
 void x2_frame_anchor_set(int anchor) {
-    current_anchor = anchor;
+    current_anchor = applied_anchor = anchor;
     zr_frame_set_anchor(frame_if_drawing(), anchor);
 }
 
@@ -188,6 +194,7 @@ int x2_frame_anchor_shift(int anchor) {
 }
 
 void x2_frame_anchor_apply(int anchor) {
+    applied_anchor = anchor;
     zr_frame_set_anchor(frame_if_drawing(), anchor);
 }
 

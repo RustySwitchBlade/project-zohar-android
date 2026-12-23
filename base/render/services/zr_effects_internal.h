@@ -22,6 +22,9 @@ void zr_frame_effect_draw(ZrFrame *f, ZrEffectShape shape, const Zr2dVertex *ver
  * last scene or world effect vertex. For tests. */
 const ZrGpuSurface *zr_frame_surface(ZrFrame *f, size_t *count);
 
+/* zr_frame.cpp: whether the frame has ZR_GPU_OUTPUT_MOTION requested. */
+bool zr_frame_wants_motion(const ZrFrame *f);
+
 /* zr_effects.cpp: notes the camera of a scene view begun in the frame, as the camera the next
  * frame's world effects find as the one before (zr_effect_previous_view). */
 void zr_effects_note_view(ZrFrame *f, const ZrViewParams *view);

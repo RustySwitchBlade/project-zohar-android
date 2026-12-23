@@ -113,7 +113,7 @@ int test_import_forms(ZfsSystem *files, const char *path, const void *data, size
 
 const ZGameModding kModding = {7,       test_is_container, test_split, test_join, test_feeds_twins, test_build_twins,
                                nullptr, test_import_forms, nullptr,    nullptr,   nullptr,          nullptr,
-                               nullptr};
+                               nullptr, nullptr,           nullptr};
 
 void make_pack(const fs::path &path, uint32_t kind, const std::vector<std::pair<std::string, std::string>> &entries) {
     fs::create_directories(path.parent_path());
@@ -190,10 +190,14 @@ int main(int argc, char **argv) {
         };
         const Case cases[] = {
             {"textures/data/chara/kosmos.xtx/03.png", "data\\chara\\kosmos.xtx.edit\\03.png", ZMOD_KIND_TEXTURES},
+            {"textures/data/chara/kosmos.xtx/03.dds", "data\\chara\\kosmos.xtx.edit\\03.dds", ZMOD_KIND_TEXTURES},
+            {"textures/data/chara/kosmos.xtx/03_n.dds", "data\\chara\\kosmos.xtx.edit\\03_n.dds", ZMOD_KIND_TEXTURES},
             {"textures/data/scene/ST0210.a#2/01.png", "data\\scene\\ST0210.a#2.edit\\01.png", ZMOD_KIND_TEXTURES},
             {"textures/data/chara/kosmos.lex#set/00.png", "data\\chara\\kosmos.lex#set.edit\\00.png",
              ZMOD_KIND_TEXTURES},
             {"textures/data/effect/e01.bin@2048/00.png", "data\\effect\\e01.bin@2048.edit\\00.png", ZMOD_KIND_TEXTURES},
+            {"textures/mdl/chr/pc/C3kosmos01.chr~txy#0/17.png", "mdl\\chr\\pc\\C3kosmos01.chr|txy#0.edit\\17.png",
+             ZMOD_KIND_TEXTURES},
             {"textures/font0.us/00.png", "font0.us.edit\\00.png", ZMOD_KIND_TEXTURES},
             {"models/data/char/pc/shion.lex/model.gltf", "data\\char\\pc\\shion.lex.edit\\model.gltf",
              ZMOD_KIND_MODELS},
@@ -212,6 +216,7 @@ int main(int argc, char **argv) {
             {"files/data/scene/ST0210.a#3", "data\\scene\\ST0210.a#3", ZMOD_KIND_FILES},
             {"files/cf/cf0010.txt", "cf\\cf0010.txt", ZMOD_KIND_FILES},
             {"files/twin/data/font1.tex", "twin:data\\font1.tex", ZMOD_KIND_FILES},
+            {"files/twin/mdl/chr/pc/C3kosmos01.chr~txy#0", "twin:mdl\\chr\\pc\\C3kosmos01.chr|txy#0", ZMOD_KIND_FILES},
             {"files/0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef", ZMOD_KIND_FILES},
             /* A form whose name says no kind lies below files/ with its forms folder. */
             {"files/data/base.evt.edit/xeno/Enepc.txt", "data\\base.evt.edit\\xeno\\Enepc.txt", ZMOD_KIND_FILES},
@@ -259,6 +264,8 @@ int main(int argc, char **argv) {
         ZTEST_CHECK_STR(zmod_kind_folder(ZMOD_KIND_TEXTURES), "textures");
         ZTEST_CHECK(zmod_kind_folder(ZMOD_KIND_NONE) == nullptr);
         ZTEST_CHECK_EQ(zmod_form_kind("bank0/03.WAV"), ZMOD_KIND_SOUNDS);
+        ZTEST_CHECK_EQ(zmod_form_kind("03.DDS"), ZMOD_KIND_TEXTURES);
+        ZTEST_CHECK_EQ(zmod_form_kind("03_n.dds"), ZMOD_KIND_TEXTURES);
         ZTEST_CHECK_EQ(zmod_form_kind("index.txt"), ZMOD_KIND_NONE);
         ZTEST_CHECK_EQ(zmod_form_kind("ST2510.txt"), ZMOD_KIND_FILES);
         ZTEST_CHECK_STR(zmod_kind_folder(ZMOD_KIND_TABLES), "tables");
@@ -339,12 +346,51 @@ int main(int argc, char **argv) {
         ZTEST_CHECK_STR(m.version, "2.1");
         ZTEST_CHECK_STR(m.game, "x1");
         ZTEST_CHECK_STR(m.author, "Someone");
+        ZTEST_CHECK_EQ(m.font_shadow, 0);
+        ZTEST_CHECK_EQ(m.font_margin, -1);
+        ZTEST_CHECK_EQ(m.caption_background, -1);
+        const std::string with_cap_bg = good + "caption_background = true\n";
+        ZTEST_CHECK_EQ(zmod_parse_manifest(with_cap_bg.data(), with_cap_bg.size(), &m, error, sizeof(error)), Z_OK);
+        ZTEST_CHECK_EQ(m.caption_background, 85);
+        const std::string no_cap_bg = good + "caption_background = false\n";
+        ZTEST_CHECK_EQ(zmod_parse_manifest(no_cap_bg.data(), no_cap_bg.size(), &m, error, sizeof(error)), Z_OK);
+        ZTEST_CHECK_EQ(m.caption_background, 0);
+        const std::string pct_cap_bg = good + "caption_background = 75\n";
+        ZTEST_CHECK_EQ(zmod_parse_manifest(pct_cap_bg.data(), pct_cap_bg.size(), &m, error, sizeof(error)), Z_OK);
+        ZTEST_CHECK_EQ(m.caption_background, 75);
+        const std::string full_cap_bg = good + "caption_background = 100\n";
+        ZTEST_CHECK_EQ(zmod_parse_manifest(full_cap_bg.data(), full_cap_bg.size(), &m, error, sizeof(error)), Z_OK);
+        ZTEST_CHECK_EQ(m.caption_background, 100);
+        const std::string no_shadow = good + "font_shadow = false\n";
+        ZTEST_CHECK_EQ(zmod_parse_manifest(no_shadow.data(), no_shadow.size(), &m, error, sizeof(error)), Z_OK);
+        ZTEST_CHECK_EQ(m.font_shadow, -1);
+        ZTEST_CHECK_EQ(m.font_margin, -1);
+        const std::string with_shadow = good + "font_shadow = true\n";
+        ZTEST_CHECK_EQ(zmod_parse_manifest(with_shadow.data(), with_shadow.size(), &m, error, sizeof(error)), Z_OK);
+        ZTEST_CHECK_EQ(m.font_shadow, 1);
+        const std::string margin0 = good + "font_margin = 0\n";
+        ZTEST_CHECK_EQ(zmod_parse_manifest(margin0.data(), margin0.size(), &m, error, sizeof(error)), Z_OK);
+        ZTEST_CHECK_EQ(m.font_margin, 0);
+        const std::string margin1 = good + "font_margin = 1\n";
+        ZTEST_CHECK_EQ(zmod_parse_manifest(margin1.data(), margin1.size(), &m, error, sizeof(error)), Z_OK);
+        ZTEST_CHECK_EQ(m.font_margin, 1);
+        const std::string margin4 = good + "font_margin = 4\n";
+        ZTEST_CHECK_EQ(zmod_parse_manifest(margin4.data(), margin4.size(), &m, error, sizeof(error)), Z_OK);
+        ZTEST_CHECK_EQ(m.font_margin, 4);
         const char *bad[] = {
             "name = \"a\"\nversion = \"1\"\ngame = \"x1\"\n",               /* no id */
             "id = \"Big\"\nname = \"a\"\nversion = \"1\"\ngame = \"x1\"\n", /* upper case in the id */
             "id = \"a,b\"\nname = \"a\"\nversion = \"1\"\ngame = \"x1\"\n", /* a comma */
             "id = \"a\"\nname = \"a\"\nversion = 1\ngame = \"x1\"\n",       /* a number */
             "id = \"a\"\nname = \"a\"\nversion = \"1\"\n",                  /* no game */
+            "id = \"a\"\nname = \"a\"\nversion = \"1\"\ngame = \"x1\"\nfont_shadow = \"no\"\n", /* not bool */
+            "id = \"a\"\nname = \"a\"\nversion = \"1\"\ngame = \"x1\"\nfont_margin = -1\n",     /* negative */
+            "id = \"a\"\nname = \"a\"\nversion = \"1\"\ngame = \"x1\"\nfont_margin = 5\n",      /* out of range */
+            "id = \"a\"\nname = \"a\"\nversion = \"1\"\ngame = \"x1\"\nfont_margin = \"2\"\n",  /* not int */
+            "id = \"a\"\nname = \"a\"\nversion = \"1\"\ngame = \"x1\"\nfont_margin = 1.5\n",    /* float */
+            "id = \"a\"\nname = \"a\"\nversion = \"1\"\ngame = \"x1\"\ncaption_background = \"yes\"\n", /* not bool/int */
+            "id = \"a\"\nname = \"a\"\nversion = \"1\"\ngame = \"x1\"\ncaption_background = -1\n",    /* negative */
+            "id = \"a\"\nname = \"a\"\nversion = \"1\"\ngame = \"x1\"\ncaption_background = 101\n",   /* out of range */
             "id = \"a\" name",                                              /* not TOML */
         };
         for (const char *text : bad) {
@@ -356,6 +402,39 @@ int main(int argc, char **argv) {
             "id = \"a\"\nname = \"" + std::string(200, 'n') + "\"\nversion = \"1\"\ngame = \"x1\"\n";
         ZTEST_CHECK_EQ(zmod_parse_manifest(long_name.data(), long_name.size(), &m, error, sizeof(error)),
                        Z_ERROR_FORMAT);
+
+        /* Priority resolution of font_shadow, font_margin and caption_background across active mods. */
+        const fs::path fs_mods = root / "font-shadow-mods";
+        write_file(fs_mods / "off" / "mod.toml",
+                   manifest("off", "x1") + "font_shadow = false\nfont_margin = 2\ncaption_background = true\n");
+        write_file(fs_mods / "neutral" / "mod.toml", manifest("neutral", "x1"));
+        write_file(fs_mods / "on" / "mod.toml",
+                   manifest("on", "x1") + "font_shadow = true\nfont_margin = 0\ncaption_background = false\n");
+        write_file(fs_mods / "wide" / "mod.toml", manifest("wide", "x1") + "font_margin = 4\n");
+        ZmodList *fs_list = zmod_list_create();
+        ZTEST_CHECK(zmod_list_font_shadow(fs_list));
+        ZTEST_CHECK_EQ(zmod_list_font_margin(fs_list), 0);
+        ZTEST_CHECK_EQ(zmod_list_caption_background(fs_list), 0);
+        ZTEST_CHECK_EQ(zmod_list_add(fs_list, (fs_mods / "off").string().c_str(), "x1"), Z_OK);
+        ZTEST_CHECK(!zmod_list_font_shadow(fs_list));
+        ZTEST_CHECK_EQ(zmod_list_font_margin(fs_list), 2);
+        ZTEST_CHECK_EQ(zmod_list_caption_background(fs_list), 85);
+        /* A higher mod that leaves font_shadow/font_margin/caption_background unspecified keeps the lower mod's settings. */
+        ZTEST_CHECK_EQ(zmod_list_add(fs_list, (fs_mods / "neutral").string().c_str(), "x1"), Z_OK);
+        ZTEST_CHECK(!zmod_list_font_shadow(fs_list));
+        ZTEST_CHECK_EQ(zmod_list_font_margin(fs_list), 2);
+        ZTEST_CHECK_EQ(zmod_list_caption_background(fs_list), 85);
+        /* A higher mod that explicitly sets font_shadow = true / font_margin = 0 / caption_background = false overrides them. */
+        ZTEST_CHECK_EQ(zmod_list_add(fs_list, (fs_mods / "on").string().c_str(), "x1"), Z_OK);
+        ZTEST_CHECK(zmod_list_font_shadow(fs_list));
+        ZTEST_CHECK_EQ(zmod_list_font_margin(fs_list), 0);
+        ZTEST_CHECK_EQ(zmod_list_caption_background(fs_list), 0);
+        /* A higher mod that sets font_margin = 4 overrides 0 without affecting font_shadow or caption_background. */
+        ZTEST_CHECK_EQ(zmod_list_add(fs_list, (fs_mods / "wide").string().c_str(), "x1"), Z_OK);
+        ZTEST_CHECK(zmod_list_font_shadow(fs_list));
+        ZTEST_CHECK_EQ(zmod_list_font_margin(fs_list), 4);
+        ZTEST_CHECK_EQ(zmod_list_caption_background(fs_list), 0);
+        zmod_list_destroy(fs_list);
     }
 
     /* ---- Discovery and the active list ---- */
@@ -629,6 +708,29 @@ int main(int argc, char **argv) {
         ZTEST_CHECK_EQ(zmod_layer_prepare(&job), Z_OK);
         ZTEST_CHECK_EQ(job.containers, 0);
         ZTEST_CHECK_EQ(notes.lines.size(), 1);
+        /* Cross-extension conflict: PNG in lower mod vs DDS in higher mod for the same twin picture,
+         * and DDS pictures are runtime-only (not passed to the form importer). */
+        write_file(root / "dds-lo" / "mod.toml", manifest("dds-lo", "t1"));
+        write_file(root / "dds-lo" / "textures" / "data" / "pic.xtx" / "00.png", "png lo");
+        write_file(root / "dds-hi" / "mod.toml", manifest("dds-hi", "t1"));
+        write_file(root / "dds-hi" / "textures" / "data" / "pic.xtx" / "00.dds", "dds hi");
+        write_file(root / "dds-hi" / "textures" / "data" / "pic.xtx" / "00_n.dds", "dds normal hi");
+        ZmodList *dds_pair = zmod_list_create();
+        zmod_list_add(dds_pair, (root / "dds-lo").string().c_str(), "t1");
+        zmod_list_add(dds_pair, (root / "dds-hi").string().c_str(), "t1");
+        {
+            Conflicts dc;
+            ZTEST_CHECK_EQ(zmod_conflicts(dds_pair, &kModding, nullptr, add_conflict, &dc), 1);
+            ZTEST_CHECK_EQ(dc.list.size(), 1u);
+            ZTEST_CHECK_EQ(dc.list[0].kind, ZMOD_CONFLICT_IMAGE);
+            ZTEST_CHECK(dc.list[0].winner == 1 && dc.list[0].loser == 0);
+            ZTEST_CHECK_STR(dc.paths[0].c_str(), "textures/data/pic.xtx/00.dds");
+            ZTEST_CHECK_STR(dc.keys[0].c_str(), "data\\pic.xtx.edit\\00.dds");
+            ZTEST_CHECK_EQ(prepare(dds_pair, job), Z_OK);
+            ZTEST_CHECK(!job.needed);
+        }
+        zmod_list_destroy(dds_pair);
+
         zmod_list_destroy(far);
         zmod_list_destroy(plain);
         zmod_list_destroy(under);

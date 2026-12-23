@@ -1,4 +1,5 @@
 #include "common.h"
+#include "x2_cheats.h"
 #include "main/yg2path.h"
 #include "main/xgl_render.h"
 #include "shared.h"
@@ -63,6 +64,11 @@ static Matrix4 menuModelDrawMatrix;
 static Vector4 menuModelDrawVector;
 static Matrix4 menuModelRotatedMatrix[1];
 static Vector4 menuModelRotatedVector[1];
+
+static int x2_menuFastTextOn(void) {
+    const ZGameRunArgs *session = x2_frame_session();
+    return session != 0 && session->fast_text_on != 0 && session->fast_text_on(session->service_user);
+}
 static ListCursor mainCommandCursors[2];
 
 struct ControlSlot;
@@ -1430,7 +1436,9 @@ void x2_menuSceneInit(void) {
     x2_menuHide(&itemMenuBlock, 4);
     x2_menuSetValuesMode(&itemMenuBlock, 0);
     x2_fontTrackSetBoth(&extraPanelTrack, 0x200, 0);
-    x2_fontTrackSetBoth(equipPanelTrack, -0x110, x2_menuEquipRowCount * 16 + x2_menuCopilotModeFlag * 12 + 0x104);
+    /* PORT: keep the parked button-hint panel past the left edge of wider pictures while hidden. */
+    x2_fontTrackSetBoth(equipPanelTrack, -0x110 - (x2_frame_picture_extend() > 0 ? x2_frame_picture_extend() : 0),
+                        x2_menuEquipRowCount * 16 + x2_menuCopilotModeFlag * 12 + 0x104);
 
     r = x2_xglFlagsGet8(401);
     flag = r < 12 || (unsigned int)(r - 102) < 4;
@@ -2326,7 +2334,11 @@ void x2_menuDrawEquipPage(ControlSlot *slot) {
     if (menuTabCursor[0].cursor == 0 && (u8)slot->state != 1) {
         x2_fontTrackSetTarget(equipPanelTrack, -0x10, (x2_menuEquipRowCount << 4) + x2_menuCopilotModeFlag * 12 + 0x104);
     } else {
-        x2_fontTrackSetTarget(equipPanelTrack, -0x110, (x2_menuEquipRowCount << 4) + x2_menuCopilotModeFlag * 12 + 0x104);
+        /* PORT: park the hidden panel past the left edge of ultrawide screens while keeping the active position beside
+         * the equip boxes. */
+        int extend = x2_frame_picture_extend() > 0 ? x2_frame_picture_extend() : 0;
+        x2_fontTrackSetTarget(equipPanelTrack, -0x110 - extend,
+                              (x2_menuEquipRowCount << 4) + x2_menuCopilotModeFlag * 12 + 0x104);
     }
     x = equipPanelTrack[0].current_pair.x;
     y = equipPanelTrack[0].current_pair.y;
@@ -2971,6 +2983,8 @@ void x2_menuTutorialStep(void) {
                 } else {
                     x2_menuTutorialHintFlags |= 2;
                 }
+            } else if (x2_menuFastTextOn() && x2_padCirclePressedAlone()) {
+                x2_msgRangeRevealAll(menuMessageRangeState);
             }
             break;
         case 'P':
@@ -2983,6 +2997,8 @@ void x2_menuTutorialStep(void) {
                 } else {
                     x2_menuTutorialHintFlags |= 4;
                 }
+            } else if (x2_menuFastTextOn() && x2_padCirclePressedAlone()) {
+                x2_msgRangeRevealAll(menuMessageRangeState);
             }
             break;
         case 't':
@@ -3135,6 +3151,8 @@ void x2_menuTutorialStep(void) {
                     }
                     x2_menuTutorialStage = 0;
                 }
+            } else if (x2_menuFastTextOn() && x2_padCirclePressedAlone()) {
+                x2_msgRangeRevealAll(menuMessageRangeState);
             }
             break;
         case 'g':
@@ -3522,7 +3540,8 @@ int x2_menuEtherPlaceStep(ControlSlot *slot) {
                 int index = slot->link->cursor;
                 limit = (int)x2_ptGetMenuMemberState()->ep;
                 ctxS4 = x2_ptGetMenuMember();
-                if (x2_calcTakeEpGetMenu(ctxS4->id, learnedEtherList[slot->link->cursor]) > limit) {
+                if (!x2_cheat_infinite_ep() &&
+                    x2_calcTakeEpGetMenu(ctxS4->id, learnedEtherList[slot->link->cursor]) > limit) {
                     x2_seVoiceStartDefault(MENU_SE_REFUSE);
                 } else {
                     x2_seVoiceStartDefault(MENU_SE_CONFIRM);
@@ -3571,7 +3590,8 @@ int x2_menuEtherPlaceStep(ControlSlot *slot) {
                 x2_calcUseEtherMenu(ctx->id, id20, learnedEtherList[slot->link->cursor]);
                 t16 = (short)x2_ptGetMenuMemberState()->ep;
                 ctx = x2_ptGetMenuMember();
-                if (!(t16 >= x2_calcTakeEpGetMenu(ctx->id, learnedEtherList[slot->link->cursor]))) {
+                if (!x2_cheat_infinite_ep() &&
+                    !(t16 >= x2_calcTakeEpGetMenu(ctx->id, learnedEtherList[slot->link->cursor]))) {
                     x2_menuSceneFlags = x2_menuSceneFlags | 1;
                     menu->flags = menu->flags & ~1;
                     slot->state = 4;
@@ -5342,8 +5362,10 @@ int x2_menuSceneRunLoop(void) {
         x2_grCopyFrame(frame->vram.work_buffer_base, frame->draw_buffer_base);
     }
     /* PORT: capture the clean field frame before the menu draws so the Save card can open the save screen
-     * directly from black without flashing the field back on screen. */
-    x2_savePreCaptureFieldThumbnail();
+     * directly from black without flashing the field back on screen. Skip when Save Anywhere is off. */
+    if (x2_save_anywhere_on()) {
+        x2_savePreCaptureFieldThumbnail();
+    }
     x2_pxySkipOverlayDraw();
     x2_gameWork.control |= 0x04000000;
     padPort0 = x2_PadData;

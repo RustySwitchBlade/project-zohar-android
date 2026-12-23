@@ -76,6 +76,18 @@ void x3_ui2d_scissor(int x0, int y0, int x1, int y1) {
     }
 }
 
+int x3_ui2d_get_scissor(int *x0, int *y0, int *x1, int *y1) {
+    ui_init();
+    if (!ui.state.scissor_enable) {
+        return 0;
+    }
+    *x0 = ui.state.scissor[0];
+    *y0 = ui.state.scissor[1];
+    *x1 = ui.state.scissor[0] + ui.state.scissor[2];
+    *y1 = ui.state.scissor[1] + ui.state.scissor[3];
+    return 1;
+}
+
 void x3_ui2d_texture(unsigned int base_block, unsigned int buffer_width, unsigned int pixel_format,
                      unsigned int palette_block, int texture_alpha, int texture_function) {
     ui_init();
@@ -279,7 +291,12 @@ static int ui_begin(ZrState *state, int *out_page) {
         *out_page = page;
     }
     *state = ui.state;
-    state->anchor = (uint8_t)x3_frame_anchor();
+    /* PORT: offscreen pages (e.g. X3_PAGE_WORK used by the skill board cell atlas and menu shard field)
+     * span the wide frame width and are sampled in original 512x448 texel coordinates (x3_pageTexelWidth),
+     * so draws into them use ZR_ANCHOR_FILL just like x3_page.c. Main-frame draws take the applied anchor
+     * (x3_frame_anchor_applied) so per-record x3_frame_anchor_apply overrides during x3_xglFontFlush are not
+     * overwritten by the caller's outer x3_frame_anchor(). */
+    state->anchor = (uint8_t)(page != X3_PAGE_FRAME ? ZR_ANCHOR_FILL : x3_frame_anchor_applied());
     state->texture.kind = ZR_TEXTURE_NONE;
     state->texture.image = 0;
     /* PORT: the render services clamp a texture at the edges of the whole picture. The original's region clamp (an

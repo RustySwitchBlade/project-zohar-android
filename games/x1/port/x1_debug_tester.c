@@ -14,6 +14,7 @@
 #include "main/menu_1.h"
 #include "main/party.h"
 #include "main/script.h"
+#include "main/xgl_sound.h"
 
 #include "zohar/zdbg_content.h"
 #include "zohar/zstr.h"
@@ -23,10 +24,11 @@
 
 #undef printf
 
-/* main/menu_1.c, main/map_1.c, main/party.c */
+/* main/menu_1.c, main/map_1.c, main/party.c, main/script.c */
 int x1_MenuScenarioNoGet(void);
 char *x1_MapGetName(int map_no);
 int x1_PartyAttackerCheck(int id);
+int x1_SCRIPT_getEventActiveFlag(void);
 
 /* ov01 */
 void *x1_dataUnitOrgGet(int unitOrgId);
@@ -159,9 +161,13 @@ bool x1_debug_in_battle(void) {
 }
 
 bool x1_debug_in_cutscene(void) {
+    if (x1_debug_in_battle())
+        return false;
+    if (x1_SoundWork.stream.playback.type != SOUND_STREAM_NONE)
+        return true;
     if (!in_game_loop())
         return false;
-    if (x1_GameLoopState.kind == GAME_MODE_CF_EVENT)
+    if (x1_GameLoopState.kind == GAME_MODE_CF_EVENT || x1_SCRIPT_getEventActiveFlag() != 0)
         return true;
     return x1_GameLoopState.kind == GAME_MODE_CF_MAIN && (x1_GameLoopState.current_event_id & 0x10000000) != 0;
 }

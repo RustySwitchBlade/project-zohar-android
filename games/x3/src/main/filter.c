@@ -935,14 +935,32 @@ void x3_filterMosaicDraw(MosaicParams *params, XglPacket *packet) {
     if (x0 < 0 || y0 < 0 || x1 > 1024 || y1 > 1024) {
         return;
     }
-    for (y = y0; y < y1; y = yEnd) {
-        yEnd = mosaicRunEnd(y, y1, mask);
-        for (x = x0; x < x1; x = xEnd) {
-            s32 u = ((x & mask) << 4) + 8;
-            s32 v = ((y & mask) << 4) + 8;
+    if (x0 < x1 && y0 < y1) {
+        enum { MOSAIC_BATCH_VERTS = 1024 };
+        X3DrawVertex tiles[MOSAIC_BATCH_VERTS];
+        ZrState state;
+        int count = 0;
 
-            xEnd = mosaicRunEnd(x, x1, mask);
-            x3_pageDrawSprite(&draw, DRAW_X(x), DRAW_Y(y), DRAW_X(xEnd), DRAW_Y(yEnd), u, v, u, v, (u32)depth, rgba);
+        if (x3_pageDrawBegin(&draw, &state)) {
+            for (y = y0; y < y1; y = yEnd) {
+                yEnd = mosaicRunEnd(y, y1, mask);
+                for (x = x0; x < x1; x = xEnd) {
+                    s32 u = ((x & mask) << 4) + 8;
+                    s32 v = ((y & mask) << 4) + 8;
+
+                    xEnd = mosaicRunEnd(x, x1, mask);
+                    filterVertex(&tiles[count], DRAW_X(x), DRAW_Y(y), (u32)depth, rgba, u, v);
+                    filterVertex(&tiles[count + 1], DRAW_X(xEnd), DRAW_Y(yEnd), (u32)depth, rgba, u, v);
+                    count += 2;
+                    if (count == MOSAIC_BATCH_VERTS) {
+                        x3_pageDrawPrimitivesState(&draw, &state, X3_DRAW_SPRITES, tiles, count);
+                        count = 0;
+                    }
+                }
+            }
+            if (count > 0) {
+                x3_pageDrawPrimitivesState(&draw, &state, X3_DRAW_SPRITES, tiles, count);
+            }
         }
     }
     x3_pageDone();
@@ -4713,24 +4731,14 @@ static inline void xglFilterQueueColumnCopy(s32 workBase, s32 frameBase, s32 lef
     x3_drawEnvSendRecordPacket();
 }
 
-/* Untextured sprites over the screen width in strips 64 pixels wide, from row top to row bottom (vertex words). */
+/* Untextured sprite over the full screen width, from row top to row bottom (vertex words). */
 static void correctFillStrips(const X3PageDraw *draw, s32 top, s32 bottom, u32 rgba) {
-    s32 x;
-
-    for (x = 0; x < 0x200; x += 0x40) {
-        x3_pageDrawFill(draw, x * 16 + 0x6FF8, top, (x + 0x40) * 16 + 0x6FF8, bottom, 0, rgba);
-    }
+    x3_pageDrawFill(draw, 0x6FF8, top, 0x200 * 16 + 0x6FF8, bottom, 0, rgba);
 }
 
-/* Textured sprites over the screen width in strips 64 pixels wide, each reading the same columns of its texture and
- * rows 0 to textureBottom (sixteenths of a texel). */
+/* Textured sprite over the full screen width reading columns 0..512 and rows 0..textureBottom (sixteenths of a texel). */
 static void correctTextureStrips(const X3PageDraw *draw, s32 top, s32 textureBottom, s32 bottom, u32 rgba) {
-    s32 x;
-
-    for (x = 0; x < 0x200; x += 0x40) {
-        x3_pageDrawSprite(draw, x * 16 + 0x6FF8, top, (x + 0x40) * 16 + 0x6FF8, bottom, x * 16, 0, (x + 0x40) * 16,
-                          textureBottom, 0, rgba);
-    }
+    x3_pageDrawSprite(draw, 0x6FF8, top, 0x200 * 16 + 0x6FF8, bottom, 0, 0, 0x200 * 16, textureBottom, 0, rgba);
 }
 
 /* Inverts the page: white minus the frame, written to the colours only. */
@@ -4779,12 +4787,10 @@ static void correctContrastHalves(s32 sourcePage, s32 contrast) {
     s32 half;
     s32 top;
     s32 bottom;
-    s32 x;
 
     for (half = 0, top = 0; half < 2; half++) {
-        for (x = 0, bottom = top + 0xE0; x < 0x200; x += 0x40) {
-            xglFilterQueueColumnCopy(sourcePage, RENDER_PAGES.texture_base, x, top, x + 0x40, bottom);
-        }
+        bottom = top + 0xE0;
+        xglFilterQueueColumnCopy(sourcePage, RENDER_PAGES.texture_base, 0, top, 0x200, bottom);
         correctThreshold(RENDER_PAGES.texture_base, 0x71F7, 0x7FF7);
         correctAddScaled(RENDER_PAGES.work_buffer_base, RENDER_PAGES.texture_base, contrast, top * 16 + 0x71F7, 0xE00,
                          bottom * 16 + 0x71F7);
@@ -7718,7 +7724,7 @@ void x3_slotSendPoolRecord(s32 id, s32 subId, const SlotSendBlock *sendParams, s
         return;
     }
     if (slotControl == 0) {
-        slotControl = (SlotSendRecord *)x3_slotClaimRecord(id, 32, gSlotPoolDirectory, gSlotPoolActiveList);
+        slotControl = (SlotSendRecord *)x3_slotClaimRecord(id, 8, gSlotPoolDirectory, gSlotPoolActiveList);
         if (slotControl == 0) {
             return;
         }

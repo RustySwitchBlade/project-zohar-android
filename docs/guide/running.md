@@ -85,6 +85,8 @@ These options are short forms of `--set` for the display settings described [bel
 | --- | --- |
 | `--launcher-open LIST` | Opens a screen of the launcher at the start, or runs a conversion and quits. The words are listed [below](#opening-screens-from-the-command-line) |
 | `--launcher-frames N` | Shows the launcher for `N` frames and quits. With `--capture FILE.png` its window is written at the end |
+| `--no-update-check` | Does not look for a new release when the launcher opens, even with `launcher.check_updates` on ([Updates](updates.md)) |
+| `--update-source FILE` | For tests of the update check: takes the first line of `FILE` as the address GitHub's latest release redirects to ([Updates](updates.md#for-developers)) |
 | `--strings` | Prints every interface string with its English text, as a language file to start a translation from, and quits |
 | `--check-language FILE` | Lists the problems of a language file and quits, with status 1 when there is any |
 | `--help`, `-h` | Prints the help text and the arguments of each game |
@@ -108,6 +110,8 @@ The launcher opens on its main screen: the list of games, the menu (Play, Settin
 
 Tab, the left face button or a click on "Game data" in the bar opens the data of a game that has some: their size and the free space, Check data, which reads every file back and says whether one is damaged, Open folder, and Delete data, which asks first. Deleting removes the converted packs and what a stopped conversion left. The saves, the mods and the disc image stay. It is not offered while the game plays.
 
+The launcher can ask GitHub whether a newer release of the program is out and offer to open its page, at its start when the user turns that on, or by hand from the Settings screen: see [Updates](updates.md). It downloads and installs nothing.
+
 Settings and Mods open [the Settings screen](#the-settings-screen) and [the Mods screen](#the-mods-screen). Escape or the right face button goes back, one step at a time. The bar at the bottom names the keys or buttons that act on what is chosen.
 
 The launcher opens as a window of 900 x 600 pixels, and its screens grow with the window. F11 (the program control Window mode) or Alt+Enter makes it cover the display and back, and so does Launcher window on the Display tab. The choice is kept in `ui.launcher_window`. The launcher opens on the display that Display chooses and moves there when the setting changes. On Wayland, where the system places the windows, only the full screen follows it. Inside gamescope, as in the Steam Deck's Game Mode, it always covers the display. Its files are in the folder `ui/` beside the program. Without them it says so and quits.
@@ -128,9 +132,9 @@ A tab for each category is at the top. Q and E, the shoulder buttons or a click 
 | Controls | The control profile for all games and its keys and buttons, the tuning of the sticks, and More control settings, described in [Remapping](#remapping) |
 | Gameplay | The fast forward and the battle speed, the quick heal in the field, and a section for each game with its options |
 | Saves | The automatic save, save anywhere, and Import and export saves |
-| Advanced | The graphics backend, the tester tools, the folder for the dumped pictures, each game's debugging options, and the licenses of the program and its third-party components. Choosing a component opens the folder of its licenses |
+| Advanced | The graphics backend, the tester tools, the folder for the dumped pictures, the update check, each game's debugging options, and the licenses of the program and its third-party components. Choosing a component opens the folder of its licenses |
 
-**Import and export saves** lists the saves of each game whose data is there, the autosave and each used slot with the date it was saved, in the computer's time zone. Import saves asks for a file (a memory card image, a `.psu` or a `.max` file) or a card folder, and imports every save of that game into the slots of the same numbers. When some of those slots are in use, it asks before it replaces them. Choosing a save exports it: the kind of file chosen in the system's dialog, or the name's extension, decides between a `.psu` file and a card image (`.mcd`, `.mc2` or `.bin`), which gets the save added or is made as a new 8 MB card.
+**Import and export saves** lists the saves of each game whose data is there, the autosave and each used slot with the date it was saved, in the computer's time zone. Import saves asks for a file (a memory card image, a `.psu` or a `.max` file) or a card folder, and imports every save of that game into the slots of the same numbers. When some of those slots are in use, it asks before it replaces them. Export memory card puts every used slot of the game into one card image (`.ps2`, `.mcd`, `.mc2` or `.bin`), without the autosave. A card image that is already there gets the saves added, replacing those of the same slots, else a new 8 MB card is made. When the card has no room for all of them, the launcher says how many it took. Choosing a save exports it alone: the launcher asks whether to write a `.psu` file or into a card image, and then for the name. A name with the extension of the other kind decides the kind, except that a card image is never named `.psu`: it gets `.ps2` instead.
 
 ### The Mods screen
 
@@ -166,8 +170,9 @@ These words are for tests and pictures of a hidden run, which cannot be driven b
 | `down=N` | Moves N rows down on the screen that the other words open |
 | `mouse=XxY`, `click=XxY` | Holds the pointer at that point of the window, or clicks there once |
 | `add=PATH`, `remove=ID`, `yes` | With `mods`: adds that mod folder or pack as if the system's chooser had returned it, or asks to remove the mod with that id. `yes` answers the question that follows (Replace, Remove) at once |
-| `import=PATH`, `export=SLOT:PATH` | With `saves=ID`, the game: imports that source, or exports that slot to that file, as if the system's chooser had returned the path |
+| `import=PATH`, `export=SLOT:PATH`, `export=all:PATH` | With `saves=ID`, the game: imports that source, exports that slot to that file, or exports every save into that card image, as if the system's chooser had returned the path |
 | `disc=PATH`, `free=BYTES` | With `setup=ID`: acts as if the system's chooser had returned that disc. `free=BYTES` is the free space a conversion finds |
+| `update=page`, `update=later`, `update=skip` | Checks for a new release, also in a hidden run, and answers the question at once (`page` logs the release page instead of opening it, [Updates](updates.md#for-developers)) |
 
 ## Settings
 
@@ -193,7 +198,7 @@ In a game, Escape, a gamepad's guide button, or its right shoulder button held w
 
 - A setting whose change waits says so in its description: for the next start of the game, or for the next scene.
 - On a setting of the picture that applies at once, Enter or the bottom face button puts the window away and leaves a strip with that one setting, so that the whole picture is in view while it is changed. Enter, Escape or the same button goes back to the window.
-- Import and export saves and the licenses are in the launcher only.
+- Import and export saves lists the running game's saves alone; the licenses are in the launcher only.
 - Quit to launcher, at the bottom left, asks first, since progress that is not saved is lost. It ends the game and brings the launcher to the front, or starts it when it is not running.
 
 Escape, the right face button or Resume closes the page, and so do the buttons that opened it.
@@ -254,6 +259,7 @@ The input settings are described in [Input and remapping](#input-and-remapping).
 | `audio.latency` | `normal` | The output buffer: `normal`, `low` (512 frames) or `high` (4096 frames) |
 | `audio.mute_unfocused` | `false` | Silence the sound while the window does not have the focus and the game keeps running. It acts only while `video.pause_unfocused` is off |
 | `ui.language` | `auto` | The interface language by the code of its file, `en` for English, `auto` for the system's language |
+| `launcher.check_updates` | `true` | Whether the launcher asks GitHub for the newest release at its start ([Updates](updates.md)). When off, the program contacts nothing unless Check for updates now is pressed. `launcher.update_skipped`, not listed on the screen, holds the version the user chose to skip |
 | `ui.launcher_window` | `windowed` | The launcher's own window: `windowed` or `fullscreen` (the whole display, no mode change). The game's window has `video.window_mode` |
 | `ui.font` | empty | A TrueType or OpenType font file for the debug tools and the messages over a game. Empty for the built-in font |
 | `ui.font_size` | 0 | Pixels added to the size of those letters, 0 to 12. 0 for the built-in size of 13 |
@@ -261,6 +267,7 @@ The input settings are described in [Input and remapping](#input-and-remapping).
 | `speed.fast_forward.mode` | `hold` | `hold` (faster for as long as the control is held) or `toggle` (one press on, the next off) |
 | `speed.fast_forward.indicator` | `true` | Show a small mark at the top right of the picture while a speed-up is on |
 | `speed.battle` | `off` | A speed that applies by itself while a battle runs: `off`, `1.5`, `2`, `3` or `4` |
+| `speed.audio` | `cutscenes` | When audio speeds up (pitch-preserving) with game speed: `cutscenes` (cutscenes and movies only), `fast_forward` (also during fast forward, not Battle speed) or `always` |
 | `saves.autosave` | `true` | Saves the game by itself after every few minutes of play into the autosave slot, at the first moment the game could save |
 | `saves.autosave_minutes` | `10` | The minutes of play between two automatic saves: `5`, `10`, `15` or `30` |
 | `saves.autosave_notice` | `true` | A short note after each automatic save |
@@ -274,6 +281,7 @@ The input settings are described in [Input and remapping](#input-and-remapping).
 | `debug.tester_tools` | `false` | Shows the debug panels and actions that change the game, and the problem mark in the corner of the window |
 | `game.x1.limit.battle_file_areas` | `false` | Raises a limit of Episode I's battle file areas. Read at start |
 | `game.x1.fix.card_attack_palette` | `false` | Fixes a palette defect of Episode I's card game. Applies at the next card game |
+| `game.x1.fix.utic_card_question` | `false` | Lets the question of the U-TIC Card close on a return visit to the U-TIC battleship, where it stops the game. Applies the next time the question opens: one that already stands on the screen stays |
 | `game.x1.debug.menus` | `false` | Starts Episode I with the game's own debug menus reachable. Read at start |
 | `game.x1.debug.english` | `false` | Shows the labels of Episode I's debug tools in English |
 
@@ -459,7 +467,7 @@ Fast forward speeds the game up while a key or button is held, so that long stre
 
 `speed.battle` is a speed that applies by itself from the start of a battle to its end, the result screens included, so that battles go faster without holding anything. It is `off` by default. The fast forward still works in a battle, and the faster of the two counts. A small mark at the top right of the picture, "Fast forward ×2" or "Battle speed ×2", says that a speed-up is on, and `speed.fast_forward.indicator` turns it off.
 
-Menus and text boxes speed up like the rest of the game. The music keeps its tempo and pitch. A movie with sound keeps its own pace, which follows its sound, and the mark is hidden meanwhile. The small silent movies on monitors inside scenes speed up with the scene. Voice streams in cutscenes keep their own pace while the scene speeds up, so a held fast forward in a voiced scene can leave the voice behind the picture. At a high picture rate the display still gets its pictures: at 240 pictures a second, double speed shows 240. In a deterministic run (`--step`) and in a recording the player's fast forward and battle speed are off. [Game speed](../base/runtime.md#game-speed) describes how the layers combine, and [Debug tools](debug-tools.md#game-speed) the Speed panel, which wins while it is set.
+Menus and text boxes speed up like the rest of the game. By default (`speed.audio=cutscenes`), audio speeds up (with pitch-preserving time-stretching and closed-loop sync) only during in-game cutscenes and pre-rendered movies so dialogue stays in sync, while field exploration, menus and battles (including `speed.battle`) keep their normal audio speed. Setting `speed.audio=fast_forward` also scales audio when fast forward is active while keeping `speed.battle` at normal audio speed, and `speed.audio=always` scales audio across all states. At a high picture rate the display still gets its pictures: at 240 pictures a second, double speed shows 240. In a deterministic run (`--step`) and in a recording the player's fast forward and battle speed are off. [Game speed](../base/runtime.md#game-speed) describes how the layers combine, and [Debug tools](debug-tools.md#game-speed) the Speed panel, which wins while it is set.
 
 ## Saves
 

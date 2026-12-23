@@ -308,6 +308,7 @@ static void replacement_pictures(MoviePlayerRecord *player) {
         movie->pictures++;
         movie->image = x2_picture_image(movie, picture.width, picture.height);
         if (movie->image != 0) {
+            zr_image_set_movie(movie->image, true);
             zr_image_update(movie->image, picture.rgba);
         }
         /* The captions count in pictures of the game's own movies: the one that would start where this one does. */
@@ -364,6 +365,7 @@ int x2_moviePlayerUpdate(MoviePlayerRecord *player) {
             if (movie->pictures > due) {
                 movie->image = x2_picture_image(movie, picture.width, picture.height);
                 if (movie->image != 0) {
+                    zr_image_set_movie(movie->image, true);
                     zr_image_update(movie->image, picture.rgba);
                 }
                 player->frame_stamp = (int)picture.index;

@@ -977,7 +977,13 @@ void x1_EtherTreeBlackDraw(void) {
             points[0].color[0] = points[1].color[0] = points[2].color[0] = points[3].color[0] = 0;
             points[0].color[3] = points[1].color[3] = points[2].color[3] = points[3].color[3] = record->counter;
             points[4].depth = 0;
-            x1_endPrintExtFunc(0, END_PRINT_CMD_RIBBON, points);
+            {
+                /* PORT: cover the whole widescreen picture rather than only the 4:3 centre. */
+                int anchor = x1_frame_anchor();
+                x1_frame_anchor_set(ZR_ANCHOR_FILL);
+                x1_endPrintExtFunc(0, END_PRINT_CMD_RIBBON, points);
+                x1_frame_anchor_set(anchor);
+            }
         }
     }
 }

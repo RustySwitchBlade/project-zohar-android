@@ -23,8 +23,10 @@
 #include "main/find_native_method.h"
 #include "main/game.h"
 #include "main/game_loop_state.h"
+#include "main/init_vm.h"
 #include "main/jni.h"
 #include "main/runtime.h"
+#include "main/xgl_render.h"
 
 #include "zohar/zdbg_content.h"
 #include "zohar/zdbg_problems.h"
@@ -299,6 +301,8 @@ static void test_stalls(void) {
     {
         XglTaskScheduler sched;
         Actor player;
+        JThread waiter;
+        void *threads;
         char error[128];
 
         memset(&sched, 0, sizeof(sched));
@@ -366,6 +370,46 @@ static void test_stalls(void) {
         for (frame = 1; frame <= 2000; frame++)
             turn(frame);
         CHECK(count_of("x1.scene.stall") == 1);
+
+        /* START in an event opens its pause screen, which waits for START or Triangle in a loop of
+         * its own (PauseSkipCheck): no script runs and the play time stops, as in the field's pause,
+         * but neither GAME_FLAG_PAUSE nor the mode says so. A pause of minutes is not reported. The
+         * minute starts again when the event goes on, and an event that then does nothing is
+         * reported a minute later. */
+        fresh();
+        x1_sRender.scene_disabled = 1;
+        for (frame = 1; frame <= 4000; frame++)
+            turn(frame);
+        CHECK(count_of("x1.scene.stall") == 0);
+        x1_sRender.scene_disabled = 0;
+        for (start = frame; frame < start + 1799; frame++)
+            turn(frame);
+        CHECK(count_of("x1.scene.stall") == 0);
+        turn(frame);
+        CHECK(count_of("x1.scene.stall") == 1);
+
+        /* The script waits share that game time: a thread that waits for the game's state while
+         * the pause screen is up has waited no game time, and its minute goes on with the event. */
+        CHECK(zdbg_action_submit("x1.detectors name=x1.script.wait on=1", ZDBG_FROM_COMMAND_LINE, error,
+                                 sizeof(error)) == Z_OK);
+        zdbg_actions_run_pending(ZDBG_AT_ANY_FRAME);
+        fresh();
+        memset(&waiter, 0, sizeof(waiter));
+        waiter.flags = JTHREAD_FLAG_RUNNABLE | JTHREAD_FLAG_WAITING;
+        waiter.wait_kind = JTHREAD_WAIT_GAME;
+        threads = x1_jthreadTop;
+        x1_jthreadTop = &waiter;
+        x1_sRender.scene_disabled = 1;
+        for (frame = 1; frame <= 4000; frame++)
+            turn(frame);
+        CHECK(count_of("x1.script.wait") == 0);
+        x1_sRender.scene_disabled = 0;
+        for (start = frame; frame < start + 1798; frame++)
+            turn(frame);
+        CHECK(count_of("x1.script.wait") == 0);
+        turn(frame);
+        CHECK(count_of("x1.script.wait") == 1);
+        x1_jthreadTop = threads;
 
         x1_GameLoopState.scheduler = 0;
         x1_GameLoopState.controlled_actor = 0;

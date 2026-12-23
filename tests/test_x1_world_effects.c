@@ -91,8 +91,8 @@ static void corner_vertex(Zr2dVertex *vertex, const int32_t screen[3], unsigned 
     int32_t z = screen[2];
 
     memset(vertex, 0, sizeof(*vertex));
-    vertex->x = (screen[0] & 0xFFFF) - ORIGIN_X;
-    vertex->y = (screen[1] & 0xFFFF) - ORIGIN_Y;
+    vertex->x = (int)((uint32_t)screen[0] - (uint32_t)ORIGIN_X);
+    vertex->y = (int)((uint32_t)screen[1] - (uint32_t)ORIGIN_Y);
     vertex->z = z < 0 ? 0u : (z > 0xFFFFFF ? 0xFFFFFFu : (unsigned int)z);
     vertex->rgba = rgba;
     vertex->s = s;
@@ -240,10 +240,10 @@ static void test_strips(void) {
             memcpy(&p, points[i].position, sizeof(p));
             clipped = x1_MMathRotTransPersClip(&screen, &camera, (const Matrix4 *)clip, &p);
             memcpy(fixed, &screen, sizeof(fixed));
-            /* The packet's position register: 16 bits less the origin, the depth's low 24 bits. */
+            /* Signed sixteenths less the origin, without 16-bit GS wraparound, depth cut to 24 bits. */
             memset(&expected, 0, sizeof(expected));
-            expected.x = (int)((unsigned int)fixed[0] & 0xFFFFu) - ORIGIN_X;
-            expected.y = (int)((unsigned int)fixed[1] & 0xFFFFu) - ORIGIN_Y;
+            expected.x = (int)((uint32_t)fixed[0] - (uint32_t)ORIGIN_X);
+            expected.y = (int)((uint32_t)fixed[1] - (uint32_t)ORIGIN_Y);
             expected.z = (unsigned int)fixed[2] & 0xFFFFFFu;
             expected.rgba = points[i].rgba;
             expected.s = points[i].s;
@@ -320,11 +320,68 @@ static void test_previous(void) {
         CHECK(motion[i].q == 0.0f);
 }
 
+/* Widescreen cameras scale screen_scale.x past 2048 so valid in-view coordinates (|x/w| <= 1) can
+ * land below 0 or above 4096 in GS space; they must keep their true signed coordinates instead of
+ * wrapping modulo 4096 across the screen. */
+static void test_widescreen_no_wrap(void) {
+    ZrViewParams view;
+    float identity[16];
+    ZrEffectVertex corners[4];
+    Zr2dVertex out[4];
+    uint8_t outside[4];
+    int i;
+
+    memset(&view, 0, sizeof(view));
+    memset(identity, 0, sizeof(identity));
+    identity[0] = identity[5] = identity[10] = identity[15] = 1.0f;
+    memcpy(view.clip_matrix, identity, sizeof(identity));
+    view.screen_scale[0] = 2728.0f; /* 16:9 widescreen (682 / 512 * 2048) */
+    view.screen_scale[1] = -1792.0f;
+    view.screen_scale[2] = -8388607.5f;
+    view.screen_offset[0] = 2048.0f;
+    view.screen_offset[1] = 2048.0f;
+    view.screen_offset[2] = 8388607.5f;
+    view.draw_origin[0] = 2048 - 341;
+    view.draw_origin[1] = 2048 - 224;
+
+    /* Left side of the guard band: x = -0.90 -> 2048 - 2455.2 = -407.2 px (< 0 in GS space). */
+    for (i = 0; i < 4; i++) {
+        memset(&corners[i], 0, sizeof(corners[i]));
+        corners[i].position[0] = (i & 1) ? -0.80f : -0.90f;
+        corners[i].position[1] = (i & 2) ? 0.10f : -0.10f;
+        corners[i].position[2] = 0.0f;
+        corners[i].position[3] = 1.0f;
+    }
+    CHECK(zr_effect_project_quad(&view, identity, corners, 0, out) == 1);
+    for (i = 0; i < 4; i++)
+        CHECK(out[i].x < 0);
+    CHECK(out[0].x < out[1].x);
+    CHECK(zr_effect_project_strip(&view, corners, 4, out, outside) == 0);
+    for (i = 0; i < 4; i++) {
+        CHECK(outside[i] == 0);
+        CHECK(out[i].x < 0);
+    }
+
+    /* Right side of the guard band: x = +0.90 -> 2048 + 2455.2 = 4503.2 px (> 4096 in GS space). */
+    for (i = 0; i < 4; i++)
+        corners[i].position[0] = (i & 1) ? 0.90f : 0.80f;
+    CHECK(zr_effect_project_quad(&view, identity, corners, 0, out) == 1);
+    for (i = 0; i < 4; i++)
+        CHECK(out[i].x > 682 * 16);
+    CHECK(out[0].x < out[1].x);
+    CHECK(zr_effect_project_strip(&view, corners, 4, out, outside) == 0);
+    for (i = 0; i < 4; i++) {
+        CHECK(outside[i] == 0);
+        CHECK(out[i].x > 682 * 16);
+    }
+}
+
 int main(void) {
     zrt_float_mode_enter();
     test_quads();
     test_strips();
     test_previous();
+    test_widescreen_no_wrap();
     printf("%d quads drawn, %d dropped, %d strip points outside\n", quads_drawn, quads_dropped, points_outside);
     CHECK(quads_drawn > 1000 && quads_dropped > 1000 && points_outside > 1000);
     printf("%d checks, %d failures\n", checks, failures);

@@ -12,54 +12,88 @@ namespace {
 const uint32_t kMagic = 0x00585241; /* the letters A R X and a zero byte */
 const size_t kTableWord = 4, kTableCount = 30, kDataWord = 34;
 
-uint32_t word_at(const uint8_t *data, size_t index) {
+inline uint32_t word_at(const uint8_t *data, size_t index) {
     const uint8_t *p = data + index * 4;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
+#else
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+#endif
 }
 
-void put_word(uint8_t *p, uint32_t v) {
+inline void put_word(uint8_t *p, uint32_t v) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     for (int i = 0; i < 4; i++)
         p[i] = static_cast<uint8_t>(v >> (8 * i));
+#else
+    std::memcpy(p, &v, 4);
+#endif
 }
 
+/* 9-bit prefix lookup table for all 30 ARX codes:
+ *   0xxxxxxxx -> literal (length 1)
+ *   10x...... -> index 0..1   (length 3)
+ *   110xx.... -> index 2..5   (length 5)
+ *   1110xxx.. -> index 6..13  (length 7)
+ *   11110xxxx -> index 14..29 (length 9)
+ *   11111xxxx -> invalid      (length 0) */
+struct ArxLutEntry {
+    uint8_t len;
+    uint8_t index;
+};
+
+struct ArxLut {
+    ArxLutEntry entries[512];
+    constexpr ArxLut() : entries() {
+        for (uint32_t code = 0; code < 512; code++) {
+            if ((code & 0x100u) == 0) {
+                entries[code] = {1, 0};
+            } else if ((code & 0x180u) == 0x100u) {
+                entries[code] = {3, static_cast<uint8_t>((code >> 6) & 1u)};
+            } else if ((code & 0x1C0u) == 0x180u) {
+                entries[code] = {5, static_cast<uint8_t>(2u + ((code >> 4) & 3u))};
+            } else if ((code & 0x1E0u) == 0x1C0u) {
+                entries[code] = {7, static_cast<uint8_t>(6u + ((code >> 2) & 7u))};
+            } else if ((code & 0x1F0u) == 0x1E0u) {
+                entries[code] = {9, static_cast<uint8_t>(14u + (code & 15u))};
+            } else {
+                entries[code] = {0, 0};
+            }
+        }
+    }
+};
+
+constexpr ArxLut kArxLut;
+
 /* The stream serves two readers at once: bits are taken from it a word at a time, most
- * significant bit first, and a literal takes the next whole word. */
+ * significant bit first, and a literal takes the next whole word. Because literal words are
+ * interleaved with bit words, a new bit word is pulled into the 64-bit buffer only when the
+ * current prefix code actually needs more bits than remain. */
 struct Reader {
     const uint8_t *data;
     size_t word_count;
     size_t zero_words_allowed = 0; /* words past the end read as zero */
     size_t next = kDataWord;
-    uint32_t value = 0;
+    uint64_t buf = 0; /* left-aligned: next bit is bit 63, low (64 - bits) bits are zero */
     uint32_t bits = 0;
     bool overrun = false;
 
-    uint32_t take_word() {
-        if (next >= word_count) {
-            if (next - word_count < zero_words_allowed) {
-                next++;
-                return 0;
-            }
-            overrun = true;
+    inline uint32_t take_word() {
+        if (next < word_count)
+            return word_at(data, next++);
+        if (next - word_count < zero_words_allowed) {
+            next++;
             return 0;
         }
-        return word_at(data, next++);
+        overrun = true;
+        return 0;
     }
-    uint32_t bit() {
-        if (bits == 0) {
-            value = take_word();
-            bits = 32;
-        }
-        uint32_t b = value >> 31;
-        value <<= 1;
-        bits--;
-        return b;
-    }
-    uint32_t take_bits(uint32_t count) {
-        uint32_t result = 0;
-        for (uint32_t i = 0; i < count; i++)
-            result = (result << 1) | bit();
-        return result;
+    inline void refill_word() {
+        buf |= static_cast<uint64_t>(take_word()) << (32u - bits);
+        bits += 32u;
     }
 };
 
@@ -89,27 +123,32 @@ bool arx_expand(const uint8_t *data, size_t size, std::vector<uint8_t> &out, siz
     Reader reader{data, size / 4};
     if (past_end)
         reader.zero_words_allowed = 512;
-    for (uint32_t at = 0; at < padded; at += 4) {
+    const size_t total_words = padded / 4;
+    uint8_t *dst = out.data();
+    for (size_t w = 0; w < total_words; w++) {
+        if (reader.bits == 0)
+            reader.refill_word();
+        uint32_t peek = static_cast<uint32_t>(reader.buf >> 55);
         uint32_t value;
-        if (reader.bit() == 0) {
+        if ((peek & 0x100u) == 0) {
+            reader.buf <<= 1;
+            reader.bits -= 1;
             value = reader.take_word();
         } else {
-            /* A run of one bits selects a group of table entries: 2, 4, 8 and 16 entries. */
-            uint32_t length = 1, index = 0;
-            while (reader.bit() != 0) {
-                index += 1u << length;
-                length++;
-                if (length > 4)
-                    return false;
+            ArxLutEntry entry = kArxLut.entries[peek];
+            if (entry.len > reader.bits) {
+                reader.refill_word();
+                entry = kArxLut.entries[static_cast<uint32_t>(reader.buf >> 55)];
             }
-            index += reader.take_bits(length);
-            if (index >= kTableCount)
+            if (entry.len == 0)
                 return false;
-            value = table[index];
+            reader.buf <<= entry.len;
+            reader.bits -= entry.len;
+            value = table[entry.index];
         }
         if (reader.overrun)
             return false;
-        put_word(&out[at], value);
+        put_word(dst + w * 4, value);
     }
     out.resize(expanded);
     if (past_end)

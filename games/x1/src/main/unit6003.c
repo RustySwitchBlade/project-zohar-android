@@ -394,6 +394,7 @@ static void unit6003_draw(MapUnitRecord *unit) {
     quad = x1_nml_frame_alloc(sizeof(*quad));
     if (quad == 0)
         return;
+    __builtin_memset(quad, 0, sizeof(*quad));
     quad->image = image;
     /* The corners are those of the original picture, which lies in the middle of a wider one.
      * The state of the flush counts from the wide picture's left edge. */

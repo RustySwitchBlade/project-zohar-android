@@ -59,16 +59,19 @@ Two rules make the mapping one to one:
 
 ### The manifest
 
-`mod.toml` is TOML with string values:
+`mod.toml` is TOML with the following fields:
 
 | Key | Required | Meaning |
 | --- | --- | --- |
 | `id` | yes | Lowercase letters, digits and `- _ .` only, at most 63 bytes. The active list names the mod by it |
 | `name` | yes | The name shown to the player |
 | `version` | yes | Any text. It is part of the generated layer's identity |
-| `game` | yes | The id of the game the mod is for, `x1` or `x2`. A mod of another game is refused |
+| `game` | yes | The id of the game the mod is for, `x1`, `x2` or `x3`. A mod of another game is refused |
 | `author` | no | |
 | `description` | no | |
+| `font_shadow` | no | Optional boolean (`true` / `false`). Setting `font_shadow = false` disables the game's built-in font shadow and outline passes so high-resolution font texture mods can bake a clean outline directly into the PNG. Across multiple active mods, the highest-priority mod that sets `font_shadow` wins; mods that omit it leave the setting unchanged |
+| `font_margin` | no | Optional integer (`0` to `4`). Extra horizontal margin in console pixels added on each side of proportional glyph quads (clamped to each glyph's 20-pixel cell) without changing cursor advance, so baked outlines or wider high-resolution glyphs are not clipped by the proportional bounds table. Across multiple active mods, the highest-priority mod that sets `font_margin` wins; defaults to `0` when omitted |
+| `caption_background` | no | Optional boolean (`true` / `false`) or integer (`0` to `100`). Draws a centered, soft-edged dark band behind Episode I cutscene `.cap` captions over the NTSC-U burnt-in subtitle area and centers the caption lines inside it (shown only while a caption is active). `true` uses `85` (85% opacity); `false` or `0` disables it; an integer `1..100` sets the exact opacity percentage. Across multiple active mods, the highest-priority mod that sets `caption_background` wins; defaults to `0` (off) when omitted |
 
 `zmod_parse_manifest` parses the text and `zmod_read` looks at a folder or a pack: a mod is valid when its manifest is there, is sound and names the game. A mod that is not valid carries the reason in plain words (`ZmodInfo.error`) and is never mounted.
 

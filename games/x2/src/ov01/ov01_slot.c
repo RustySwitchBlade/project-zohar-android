@@ -51,10 +51,12 @@ int x2_ov01SlotClaim(int *flags) {
 }
 
 /* Releases one slot: clears the claim bit and both callbacks. Same body as ov01SlotClear. */
-void x2_ov01SlotRelease(CallbackSlot *slot) {
-    slot->flags = 0;
-    slot->update = 0;
-    slot->draw = 0;
+void x2_ov01SlotRelease(void *slot) {
+    CallbackSlot *callback = (CallbackSlot *)slot;
+
+    callback->flags = 0;
+    callback->update = 0;
+    callback->draw = 0;
 }
 
 /* Returns nonzero while the claim bit 0x1 of *flags is set. */

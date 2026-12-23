@@ -93,6 +93,11 @@ typedef struct NarrEvEpisode {
 } NarrEvEpisode;
 
 static NarrEvEpisode sNarrEvEpisode;
+static int sNarrEvRunning;
+
+int x3_narrEvIsRunning(void) {
+    return sNarrEvRunning;
+}
 
 extern s8 x3_gNarrEvPictureAlpha;
 extern s32 x3_gNarrEvOriginX;
@@ -1121,6 +1126,7 @@ void x3_narrEvPlayEpisode(s32 episodeNumber) {
     x3_narrEvStartNamedEntry(episode);
     x3_narrEvAdvanceEntry(episode);
     x3_gRenderStateBlock.finalPacketCallbacks[NARR_EV_FRAME_CALLBACK_SLOT] = x3_narrEvDrawHud;
+    sNarrEvRunning = 1;
     if ((x3_PadData[0].pressed & 0x40) == 0) {
         for (;;) {
             /* PORT: a frame without the start of a logic frame draws the narration cut again (main/step_loop.h). */
@@ -1159,6 +1165,7 @@ void x3_narrEvPlayEpisode(s32 episodeNumber) {
         }
         x3_StepLoopLeave();
     }
+    sNarrEvRunning = 0;
     x3_gRenderStateBlock.finalPacketCallbacks[NARR_EV_FRAME_CALLBACK_SLOT] = 0;
     x3_soundSlotStop(0);
     entryNumber = 0;

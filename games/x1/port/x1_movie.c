@@ -301,6 +301,8 @@ static int fit_image(Movie *movie, int width, int height) {
     if (width <= 0 || height <= 0 || session == 0 || session->render == 0)
         return -1;
     movie->image = zr_image_create(session->render, width, height);
+    if (movie->image != 0)
+        zr_image_set_movie(movie->image, true);
     return movie->image != 0 ? 0 : -1;
 }
 
@@ -881,4 +883,108 @@ void x1_movie_draw(const void *work, const X1MovieSprite *sprite) {
     }
     zr_2d_set_state(frame, &state);
     zr_2d_sprite(frame, corners);
+}
+
+int x1_movie_caption_background(void) {
+    const ZGameRunArgs *session = x1_frame_session();
+    int v;
+    if (session == 0 || session->caption_background <= 0)
+        return 0;
+    v = session->caption_background;
+    return v > 100 ? 100 : v;
+}
+
+static void emit_band_quad(Zr2dVertex *v, int x0, int x1, int y0, int y1, uint32_t c00, uint32_t c10, uint32_t c01,
+                           uint32_t c11, int flip_diag) {
+    int i;
+    memset(v, 0, 6 * sizeof(Zr2dVertex));
+    if (!flip_diag) {
+        /* Diagonal (x0,y0)-(x1,y1) */
+        v[0].x = x0; v[0].y = y0; v[0].rgba = c00;
+        v[1].x = x1; v[1].y = y0; v[1].rgba = c10;
+        v[2].x = x1; v[2].y = y1; v[2].rgba = c11;
+        v[3].x = x0; v[3].y = y0; v[3].rgba = c00;
+        v[4].x = x1; v[4].y = y1; v[4].rgba = c11;
+        v[5].x = x0; v[5].y = y1; v[5].rgba = c01;
+    } else {
+        /* Diagonal (x1,y0)-(x0,y1) */
+        v[0].x = x0; v[0].y = y0; v[0].rgba = c00;
+        v[1].x = x1; v[1].y = y0; v[1].rgba = c10;
+        v[2].x = x0; v[2].y = y1; v[2].rgba = c01;
+        v[3].x = x1; v[3].y = y0; v[3].rgba = c10;
+        v[4].x = x1; v[4].y = y1; v[4].rgba = c11;
+        v[5].x = x0; v[5].y = y1; v[5].rgba = c01;
+    }
+    for (i = 0; i < 6; i++) {
+        v[i].z = 0xF80000u;
+        v[i].q = 1.0f;
+        v[i].fog = 255;
+    }
+}
+
+void x1_movie_draw_caption_band(int left_x, int right_x, int top_y, int bottom_y, int fade_x, int fade_y,
+                                int opacity_pct) {
+    ZrFrame *frame = x1_frame_current();
+    ZrState state;
+    Zr2dVertex verts[54];
+    int xs[4], ys[4];
+    uint32_t alpha;
+    uint32_t grid[4][4];
+    int count = 0;
+    int ix, iy;
+
+    if (frame == 0 || right_x <= left_x || bottom_y <= top_y || opacity_pct <= 0)
+        return;
+    if (opacity_pct > 100)
+        opacity_pct = 100;
+    if (fade_x < 0)
+        fade_x = 0;
+    if (fade_y < 0)
+        fade_y = 0;
+
+    alpha = (uint32_t)((opacity_pct * 128 + 50) / 100);
+    if (alpha > 0x80u)
+        alpha = 0x80u;
+
+    xs[0] = (left_x - fade_x < 0 ? 0 : left_x - fade_x) * 16;
+    xs[1] = (left_x < 0 ? 0 : left_x) * 16;
+    xs[2] = (right_x > ZR_GAME_WIDTH ? ZR_GAME_WIDTH : right_x) * 16;
+    xs[3] = (right_x + fade_x > ZR_GAME_WIDTH ? ZR_GAME_WIDTH : right_x + fade_x) * 16;
+
+    ys[0] = (top_y - fade_y < 0 ? 0 : top_y - fade_y) * 16;
+    ys[1] = (top_y < 0 ? 0 : top_y) * 16;
+    ys[2] = (bottom_y > ZR_GAME_HEIGHT ? ZR_GAME_HEIGHT : bottom_y) * 16;
+    ys[3] = (bottom_y + fade_y > ZR_GAME_HEIGHT ? ZR_GAME_HEIGHT : bottom_y + fade_y) * 16;
+
+    for (iy = 0; iy < 4; iy++) {
+        for (ix = 0; ix < 4; ix++) {
+            int inside = (ix == 1 || ix == 2) && (iy == 1 || iy == 2);
+            grid[iy][ix] = inside ? (alpha << 24) : 0u;
+        }
+    }
+
+    for (iy = 0; iy < 3; iy++) {
+        if (ys[iy + 1] <= ys[iy])
+            continue;
+        for (ix = 0; ix < 3; ix++) {
+            int flip;
+            if (xs[ix + 1] <= xs[ix])
+                continue;
+            /* Match corner diagonals symmetrically from the inner corner outward. */
+            flip = (ix == 0 && iy == 2) || (ix == 2 && iy == 0);
+            emit_band_quad(verts + count, xs[ix], xs[ix + 1], ys[iy], ys[iy + 1], grid[iy][ix], grid[iy][ix + 1],
+                           grid[iy + 1][ix], grid[iy + 1][ix + 1], flip);
+            count += 6;
+        }
+    }
+    if (count == 0)
+        return;
+
+    zr_state_default(&state);
+    state.blend = ZR_BLEND_NORMAL;
+    state.depth_test = ZR_DEPTH_ALWAYS;
+    state.depth_write = 0;
+    state.texture.kind = ZR_TEXTURE_NONE;
+    zr_2d_set_state(frame, &state);
+    zr_2d_triangles(frame, verts, count);
 }

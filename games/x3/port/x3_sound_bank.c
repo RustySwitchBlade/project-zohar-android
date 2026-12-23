@@ -37,29 +37,45 @@ static int has_mark(const uint8_t *p, const char *letters) {
 }
 #define VAGD_HEADER_BYTES 0x10
 
+#define T0 0
 #define T1 1
+#define T2 2
 #define T3 3
 #define T4 4
+#define T6 6
 #define T8 8
 
 #define TONE_BYTES 0x50
-#define TONE_VOLUME 0x30
-#define TONE_PAN 0x31
+#define TONE_VEL_CURVE 0x16
+#define TONE_BEND_UP 0x29
+#define TONE_BEND_DOWN 0x2A
 #define TONE_SAMPLE 0x32
 #define TONE_IN_USE 0x33
+#define TONE_PAN 0x37
+#define TONE_MIX 0x38
+#define TONE_VOLUME 0x39
 #define TONE_TUNE 0x3A
+#define TONE_DETUNE 0x3C
 #define TONE_ENVELOPE1 0x3E
 #define TONE_ENVELOPE2 0x40
+#define TONE_PRIORITY 0x46
 
 #define KEYS_LAST 0x10
+#define KEYS_VEL_CURVE 0x16
 #define KEYS_FIRST 0x30
 #define KEY_BYTES 0x20
 #define KEY_SAMPLE 0x02
+#define KEY_PAN 0x07
+#define KEY_MIX 0x08
+#define KEY_VOLUME 0x09
 #define KEY_TUNE 0x0A
-#define KEY_VOLUME 0x0C
-#define KEY_PAN 0x0D
+#define KEY_DETUNE 0x0C
 #define KEY_ENVELOPE1 0x0E
 #define KEY_ENVELOPE2 0x10
+#define KEY_POLY_FLAGS 0x14
+#define KEY_VOICE_GROUP 0x15
+#define KEY_PRIORITY 0x16
+#define KEY_MAX_VOICES 0x17
 
 #define SAMPLE_RECORD_BYTES 16
 #define SAMPLE_LOOP_WORD 4
@@ -232,24 +248,47 @@ int x3_sndf_pair_table(const int32_t *keys, const int32_t *values) {
 }
 
 static bool tone_read(const uint8_t *p, X3SndTone *t) {
+    uint8_t pan_byte = p[TONE_PAN];
+
     t->used = p[TONE_IN_USE] != 0;
     t->sample = p[TONE_SAMPLE];
     t->tune = (int16_t)x3_snd_le16(p + TONE_TUNE);
-    t->volume = p[TONE_VOLUME] & 0x7F;
-    t->pan = (int8_t)p[TONE_PAN];
+    t->detune = (int16_t)x3_snd_le16(p + TONE_DETUNE);
+    t->volume = p[TONE_VOLUME];
+    t->pan_from_midi = (pan_byte & 0x80) != 0;
+    t->pan = pan_byte & 0x7F;
+    t->mix = p[TONE_MIX];
+    t->vel_curve = p[TONE_VEL_CURVE];
+    t->bend_up = (uint8_t)((int8_t)p[TONE_BEND_UP] > 0 ? (int8_t)p[TONE_BEND_UP] : 0);
+    t->bend_down = (uint8_t)((int8_t)p[TONE_BEND_DOWN] > 0 ? (int8_t)p[TONE_BEND_DOWN] : 0);
+    t->priority_byte = p[TONE_PRIORITY];
     t->envelope1 = x3_snd_le16(p + TONE_ENVELOPE1);
     t->envelope2 = x3_snd_le16(p + TONE_ENVELOPE2);
     return true;
 }
 
-static void key_read(const uint8_t *p, X3SndTone *t) {
+static void key_read(const uint8_t *p, uint8_t vel_curve, X3SndTone *t) {
+    uint8_t poly_flags = p[KEY_POLY_FLAGS] & 0x8Fu;
+    uint8_t pan_byte = p[KEY_PAN];
+
     t->used = true;
     t->sample = p[KEY_SAMPLE];
     t->tune = (int16_t)x3_snd_le16(p + KEY_TUNE);
-    t->volume = p[KEY_VOLUME] & 0x7F;
-    t->pan = (int8_t)p[KEY_PAN];
+    t->detune = (int16_t)x3_snd_le16(p + KEY_DETUNE);
+    t->volume = p[KEY_VOLUME];
+    t->pan_from_midi = (pan_byte & 0x80) != 0;
+    t->pan = pan_byte & 0x7F;
+    t->mix = p[KEY_MIX];
+    t->vel_curve = vel_curve;
+    t->bend_up = 0;
+    t->bend_down = 0;
+    t->priority_byte = p[KEY_PRIORITY];
     t->envelope1 = x3_snd_le16(p + KEY_ENVELOPE1);
     t->envelope2 = x3_snd_le16(p + KEY_ENVELOPE2);
+    t->poly_flags = poly_flags;
+    t->has_group = poly_flags != 0 && p[KEY_MAX_VOICES] > 0;
+    t->voice_group = p[KEY_VOICE_GROUP];
+    t->max_voices = p[KEY_MAX_VOICES];
 }
 
 static void *alloc_zero(size_t bytes, const char *what) {
@@ -294,6 +333,76 @@ static const char *bank_read(int slot, const uint8_t *b) {
     s->linked = (link & LINK_FLAG) != 0;
     s->link_id = link & ~LINK_FLAG;
     s->t3 = tables[T3];
+    memset(s->midi_mix, 0x0F, sizeof(s->midi_mix));
+    memset(s->midi_program, 0xFF, sizeof(s->midi_program));
+
+    /* T0: per-MIDI-channel defaults (program at +0x03, dry/wet routing at +0x09). */
+    if (tables[T0] != 0 && (uint64_t)tables[T0] + 2 <= table_size) {
+        int group_count = (int)x3_snd_le16(b + tables[T0]) + 1;
+        int g;
+
+        for (g = 0; g < group_count; g++) {
+            uint32_t goff_at = tables[T0] + 2u + 2u * (uint32_t)g;
+            uint16_t goff;
+            uint32_t group_at;
+            int rec_count;
+            int r;
+
+            if ((uint64_t)goff_at + 2 > table_size)
+                break;
+            goff = x3_snd_le16(b + goff_at);
+            if (goff == 0)
+                continue;
+            group_at = tables[T0] + goff;
+            if ((uint64_t)group_at + 8 > table_size)
+                continue;
+            rec_count = (int)b[group_at] + 1;
+            for (r = 0; r < rec_count; r++) {
+                uint32_t rec_at = group_at + 8u + 16u * (uint32_t)r;
+                uint8_t midi_ch;
+
+                if ((uint64_t)rec_at + 16 > table_size)
+                    break;
+                if ((b[rec_at] & 0x80) == 0)
+                    continue;
+                midi_ch = b[rec_at + 1];
+                if (midi_ch < X3_SND_MIDI_CHANNELS) {
+                    s->midi_program[midi_ch] = b[rec_at + 3];
+                    s->midi_mix[midi_ch] = b[rec_at + 9] & 0x0Fu;
+                }
+            }
+        }
+    }
+
+    /* T6: reverb preset table (4-byte last-index + preset offsets; preset 0 carries core 0 and
+     * core 1 mode, delay and feedback matching SNDFI.IRX 0xa1dc). */
+    if (tables[T6] != 0 && (uint64_t)tables[T6] + 8 <= table_size) {
+        uint32_t preset_rel = x3_snd_le32(b + tables[T6] + 4);
+        uint64_t preset_at = (uint64_t)tables[T6] + (uint64_t)preset_rel;
+
+        if (preset_at + 0x2C <= table_size) {
+            int core;
+
+            for (core = 0; core < ZA_CORES; core++) {
+                uint64_t c_at = preset_at + 4u + 0x14u * (uint64_t)core;
+                int mode = (int)(x3_snd_le32(b + c_at + 4) & 0xFFu);
+
+                s->reverb_mode[core] = (mode >= 0 && mode < ZA_REVERB_TYPE_COUNT) ? mode : ZA_REVERB_STUDIO_C;
+                s->reverb_delay[core] = (int)x3_snd_le32(b + c_at + 0x0C);
+                s->reverb_feedback[core] = (int)x3_snd_le32(b + c_at + 0x10);
+            }
+            s->has_reverb = true;
+        }
+    }
+
+    /* T2: 128-byte velocity curve tables (4-byte last-index header + N * 128 bytes). */
+    if (tables[T2] != 0 && (uint64_t)tables[T2] + 4 + 128 <= table_size) {
+        uint32_t avail = (table_size - (tables[T2] + 4u)) / 128u;
+        uint32_t declared = x3_snd_le32(b + tables[T2]) + 1u;
+
+        s->t2 = tables[T2];
+        s->t2_curves = declared < avail ? declared : avail;
+    }
 
     /* T1: one list of tones. */
     if (tables[T1] != 0) {
@@ -323,18 +432,20 @@ static const char *bank_read(int slot, const uint8_t *b) {
     }
     /* T4: the key records of tone cues. */
     if (tables[T4] != 0) {
+        uint8_t vel_curve;
         int count;
 
-        if ((uint64_t)tables[T4] + KEYS_LAST >= table_size)
+        if ((uint64_t)tables[T4] + KEYS_VEL_CURVE >= table_size)
             return "its key records lie outside the tables";
-        count = b[tables[T4] + KEYS_LAST] + 1;
+        count = (int)x3_snd_le16(b + tables[T4] + KEYS_LAST) + 1;
+        vel_curve = b[tables[T4] + KEYS_VEL_CURVE];
         if ((uint64_t)tables[T4] + KEYS_FIRST + (uint64_t)count * KEY_BYTES > table_size)
             return "its key records lie outside the tables";
         s->keys = alloc_zero(sizeof(X3SndTone) * (size_t)count, "sound keys");
         if (s->keys == NULL)
             return "no memory for its key records";
         for (i = 0; i < count; i++)
-            key_read(b + tables[T4] + KEYS_FIRST + KEY_BYTES * i, &s->keys[i]);
+            key_read(b + tables[T4] + KEYS_FIRST + KEY_BYTES * i, vel_curve, &s->keys[i]);
         s->key_count = count;
     }
     /* T8 and the sample area. */
@@ -386,6 +497,17 @@ int x3_sndf_bank_register(int slot, const void *bank) {
     x3_snd_queue_flush();
     x3_snd_slot_silence(slot);
     slot_forget(&x3_snd.slots[slot]);
+    if (x3_snd.pair_keys[slot] == 0 && x3_snd.pair_values[slot] == 0) {
+        /* A slot with a {0, 0} share is unallocated in this layout mode (for example slot 9 in
+         * battle layout mode 4 for HAK_B11 / formation 218, where Omega Res Novae carries a
+         * 0-sample dummy bank). Leave its status idle (0) rather than X3_SNDF_BANK_ERROR (3) so
+         * battle sound-slot polling (x3_seBankBusy == 0) does not wait forever. */
+        zlog_write(x3_snd_log_channel(), ZLOG_INFO,
+                   "bank slot %d has no share in this layout mode, bank skipped", slot);
+        x3_snd.slots[slot].generation = ++x3_snd.generation;
+        x3_snd_unlock();
+        return X3_SNDF_ERROR_ARGUMENT;
+    }
     reason = bank_read(slot, bank);
     if (reason != NULL) {
         zlog_write(x3_snd_log_channel(), ZLOG_ERROR, "bank slot %d refuses a bank: %s", slot, reason);
@@ -398,6 +520,17 @@ int x3_sndf_bank_register(int slot, const void *bank) {
     x3_snd.slots[slot].loaded = true;
     x3_snd.slots[slot].status = X3_SNDF_BANK_DONE;
     x3_snd.slots[slot].generation = ++x3_snd.generation;
+    if (x3_snd.slots[slot].has_reverb) {
+        int core;
+
+        for (core = 0; core < ZA_CORES; core++) {
+            x3_snd.reverb_mode[core] = x3_snd.slots[slot].reverb_mode[core];
+            x3_snd.reverb_delay[core] = x3_snd.slots[slot].reverb_delay[core];
+            x3_snd.reverb_feedback[core] = x3_snd.slots[slot].reverb_feedback[core];
+        }
+        x3_snd.reverb_loaded = true;
+        x3_snd_reverb_apply_all();
+    }
     if (x3_snd.slots[slot].sample_count > 0) {
         duplicate = x3_snd_bank_find_id(x3_snd.slots[slot].id);
         if (duplicate >= 0 && duplicate != slot)

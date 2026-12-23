@@ -2,7 +2,9 @@
 
 #include "za_reverb.h"
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -86,6 +88,28 @@ void decode_block(const uint8_t *block, int16_t *out, int32_t *previous1, int32_
     *previous2 = p2;
 }
 
+/* Evaluates the squared-error score of encoding 28 samples with one filter and one shift without
+ * packing nibbles, stopping early once error reaches limit. */
+int64_t score_block_with(const int16_t *in, int filter, int shift, int32_t p1, int32_t p2, int64_t limit) {
+    const int k1 = kPredictor[filter][0], k2 = kPredictor[filter][1];
+    int64_t error = 0;
+    for (int i = 0; i < ZA_BLOCK_SAMPLES; i++) {
+        const int32_t prediction = (p1 * k1 + p2 * k2 + 32) >> 6;
+        const int64_t scaled = (static_cast<int64_t>(in[i]) - prediction) * (int64_t{1} << shift);
+        int nibble = static_cast<int>((scaled + (scaled >= 0 ? 2048 : -2048)) / 4096);
+        nibble = nibble < -8 ? -8 : nibble > 7 ? 7 : nibble;
+        const int32_t delta = static_cast<int16_t>((nibble & 15) << 12) >> shift;
+        const int32_t sample = clamp16(delta + prediction);
+        const int64_t difference = static_cast<int64_t>(sample) - in[i];
+        error += difference * difference;
+        if (limit >= 0 && error >= limit)
+            return error;
+        p2 = p1;
+        p1 = sample;
+    }
+    return error;
+}
+
 /* Encodes 28 samples with one filter and one shift into block, from the history in previous1 and
  * previous2, which are advanced, and returns the sum of the squared differences of the decoded
  * samples from the samples. */
@@ -147,12 +171,15 @@ struct Volume {
     uint32_t wait = 0;
 
     void set(uint16_t w) {
+        const uint16_t prev = word;
         word = w;
-        wait = 0;
         if (!(w & 0x8000)) {
+            wait = 0;
             level = static_cast<int16_t>(static_cast<uint16_t>(w << 1));
             magnitude = level < 0 ? (level == -0x8000 ? 0x7FFF : -level) : level;
         } else {
+            if ((prev & 0xE07Fu) != (w & 0xE07Fu))
+                wait = 0;
             level = (w & 0x1000) ? -magnitude : magnitude;
         }
     }
@@ -301,10 +328,16 @@ bool valid_stream(const ZaBank *b, int stream) {
 /* Reads the block at the voice's address, notes address callbacks and decodes it. */
 void load_block(ZaBank *b, Voice &v) {
     const uint32_t size = static_cast<uint32_t>(b->memory.size());
-    uint8_t bytes[ZA_BLOCK_BYTES];
     v.address %= size;
-    for (uint32_t i = 0; i < ZA_BLOCK_BYTES; i++)
-        bytes[i] = b->memory[(v.address + i) % size];
+    uint8_t wrapped[ZA_BLOCK_BYTES];
+    const uint8_t *bytes;
+    if (v.address + ZA_BLOCK_BYTES <= size) {
+        bytes = b->memory.data() + v.address;
+    } else {
+        for (uint32_t i = 0; i < ZA_BLOCK_BYTES; i++)
+            wrapped[i] = b->memory[(v.address + i) % size];
+        bytes = wrapped;
+    }
     for (int s = 0; s < ZA_ADDRESS_SLOTS; s++) {
         const AddressSlot &slot = b->slots[s];
         if (slot.callback && (slot.address + size - v.address) % size < ZA_BLOCK_BYTES)
@@ -369,6 +402,12 @@ void advance_sample(ZaBank *b, int index) {
 
 /* One output frame of the envelope generator. */
 void envelope_frame(Voice &v) {
+    /* Whenever envelope_wait > 1, the active phase has a non-zero wait (every phase change or
+     * rate register edit resets envelope_wait to 0) and level does not change until wait hits 0. */
+    if (v.envelope_wait > 1) {
+        v.envelope_wait--;
+        return;
+    }
     int shift = 0, step_bits = 0;
     bool decrease = false, exponential = false;
     switch (v.phase) {
@@ -476,8 +515,8 @@ void load_level_goals(ZaBank *b) {
 /* The samples of one frame of every PCM stream input: a left and a right one for each. */
 constexpr int kStreamLanes = ZA_PCM_STREAMS * 2;
 
-/* Mixes one output frame. stream_in holds one stereo frame per stream. */
-void mix_frame(ZaBank *b, const int16_t *stream_in, int16_t *out) {
+/* Mixes one output frame. stream_in holds one stereo frame per active stream in active_streams. */
+void mix_frame(ZaBank *b, const int16_t *stream_in, uint32_t active_streams, int16_t *out) {
     if (b->levels_active)
         step_levels(b);
     /* The output of the core mixed last: core 0's is core 1's external input, core 1's is the
@@ -491,8 +530,9 @@ void mix_frame(ZaBank *b, const int16_t *stream_in, int16_t *out) {
             for (int side = 0; side < 2; side++)
                 dry[side] += (core_out[side] * c.input_volume[side]) >> 15;
         }
-        if (ci == ZA_CORES - 1) {
-            for (int st = 0; st < ZA_PCM_STREAMS; st++) {
+        if (ci == ZA_CORES - 1 && active_streams != 0) {
+            for (uint32_t mask = active_streams; mask != 0; mask &= mask - 1) {
+                const int st = std::countr_zero(mask);
                 const Stream &stream = b->streams[st];
                 for (int side = 0; side < 2; side++)
                     dry[side] += scaled(static_cast<int32_t>((static_cast<int64_t>(stream_in[st * 2 + side]) *
@@ -570,9 +610,10 @@ void mix_frame(ZaBank *b, const int16_t *stream_in, int16_t *out) {
     }
 }
 
-/* Fills one stereo frame per stream for each of n frames: in[frame * kStreamLanes + stream * 2 + side]. */
-void gather_streams(ZaBank *b, int16_t *in, int n) {
-    std::memset(in, 0, sizeof(int16_t) * kStreamLanes * static_cast<size_t>(n));
+/* Fills one stereo frame per active stream for each of n frames:
+ * in[frame * kStreamLanes + stream * 2 + side]. Returns bitmask of active streams. */
+uint32_t gather_streams(ZaBank *b, int16_t *in, int n) {
+    uint32_t active_mask = 0;
     int16_t pulled[kChunkFrames * 2];
     for (int s = 0; s < ZA_PCM_STREAMS; s++) {
         Stream &st = b->streams[s];
@@ -584,21 +625,31 @@ void gather_streams(ZaBank *b, int16_t *in, int n) {
                 got = 0;
             if (got > n)
                 got = n;
-        } else {
+        } else if (st.count > 0) {
             got = st.count < static_cast<uint32_t>(n) ? static_cast<int>(st.count) : n;
-            for (int i = 0; i < got; i++) {
-                const uint32_t at = (st.read + static_cast<uint32_t>(i)) % ZA_PCM_STREAM_CAPACITY;
-                pulled[i * 2] = st.ring[at * 2];
-                pulled[i * 2 + 1] = st.ring[at * 2 + 1];
+            const uint32_t ugot = static_cast<uint32_t>(got);
+            const uint32_t first = std::min<uint32_t>(ugot, ZA_PCM_STREAM_CAPACITY - st.read);
+            std::memcpy(pulled, &st.ring[st.read * 2], static_cast<size_t>(first) * 2 * sizeof(int16_t));
+            if (first < ugot) {
+                const uint32_t second = ugot - first;
+                std::memcpy(pulled + first * 2, st.ring.data(), static_cast<size_t>(second) * 2 * sizeof(int16_t));
             }
-            st.read = (st.read + static_cast<uint32_t>(got)) % ZA_PCM_STREAM_CAPACITY;
-            st.count -= static_cast<uint32_t>(got);
+            st.read = (st.read + ugot) % ZA_PCM_STREAM_CAPACITY;
+            st.count -= ugot;
         }
+        if (got == 0)
+            continue;
+        active_mask |= 1u << s;
         for (int i = 0; i < got; i++) {
             in[i * kStreamLanes + s * 2] = pulled[i * 2];
             in[i * kStreamLanes + s * 2 + 1] = pulled[i * 2 + 1];
         }
+        for (int i = got; i < n; i++) {
+            in[i * kStreamLanes + s * 2] = 0;
+            in[i * kStreamLanes + s * 2 + 1] = 0;
+        }
     }
+    return active_mask;
 }
 
 } // namespace
@@ -621,6 +672,15 @@ ZaBank *za_bank_create(uint32_t sound_memory_size, int voice_count) {
         c.master[1].set(0x3FFF);
     }
     b->cores[1].input_volume[0] = b->cores[1].input_volume[1] = 0x7FFF;
+    b->level_now[0] = b->level_goal[0] = kLevelUnity;
+    bool levels_active = false;
+    for (int g = 1; g <= kMaster; g++) {
+        const int32_t target = g_level_target[g].load(std::memory_order_relaxed);
+        b->level_now[g] = target;
+        b->level_goal[g] = target;
+        levels_active = levels_active || target != kLevelUnity;
+    }
+    b->levels_active = levels_active;
     const char *shortcut = std::getenv("ZOHAR_AUDIO_REVERB_SHORTCUT");
     if (shortcut && shortcut[0] == '0') {
         for (Core &c : b->cores)
@@ -685,12 +745,17 @@ void za_voice_set(ZaBank *b, int voice, const ZaVoiceParams *params, uint32_t di
     if (dirty_mask & ZA_VOICE_VOLUME_RIGHT)
         v.volume[1].set(static_cast<uint16_t>(params->volume_right));
     if (dirty_mask & ZA_VOICE_ENVELOPE1) {
+        const uint16_t changed = v.envelope1 ^ params->envelope1;
         v.envelope1 = params->envelope1;
-        v.envelope_wait = 0;
+        if ((v.phase == ZA_PHASE_ATTACK && (changed & 0xFF00u)) || (v.phase == ZA_PHASE_DECAY && (changed & 0x00F0u)))
+            v.envelope_wait = 0;
     }
     if (dirty_mask & ZA_VOICE_ENVELOPE2) {
+        const uint16_t changed = v.envelope2 ^ params->envelope2;
         v.envelope2 = params->envelope2;
-        v.envelope_wait = 0;
+        if ((v.phase == ZA_PHASE_SUSTAIN && (changed & 0xDFC0u)) ||
+            (v.phase == ZA_PHASE_RELEASE && (changed & 0x003Fu)))
+            v.envelope_wait = 0;
     }
 }
 
@@ -855,12 +920,16 @@ int za_pcm_stream_write(ZaBank *b, int stream, const int16_t *stereo, int frames
         st.ring.assign(static_cast<size_t>(ZA_PCM_STREAM_CAPACITY) * 2, 0);
     const uint32_t space = ZA_PCM_STREAM_CAPACITY - st.count;
     const uint32_t n = static_cast<uint32_t>(frames) < space ? static_cast<uint32_t>(frames) : space;
-    for (uint32_t i = 0; i < n; i++) {
-        const uint32_t at = (st.read + st.count + i) % ZA_PCM_STREAM_CAPACITY;
-        st.ring[at * 2] = stereo[i * 2];
-        st.ring[at * 2 + 1] = stereo[i * 2 + 1];
+    if (n > 0) {
+        const uint32_t write_pos = (st.read + st.count) % ZA_PCM_STREAM_CAPACITY;
+        const uint32_t first = std::min<uint32_t>(n, ZA_PCM_STREAM_CAPACITY - write_pos);
+        std::memcpy(&st.ring[write_pos * 2], stereo, static_cast<size_t>(first) * 2 * sizeof(int16_t));
+        if (first < n) {
+            const uint32_t second = n - first;
+            std::memcpy(st.ring.data(), stereo + first * 2, static_cast<size_t>(second) * 2 * sizeof(int16_t));
+        }
+        st.count += n;
     }
-    st.count += n;
     return static_cast<int>(n);
 }
 
@@ -974,10 +1043,10 @@ void za_bank_render(ZaBank *b, int16_t *stereo_out, int frames) {
         int n = frames < kChunkFrames ? frames : kChunkFrames;
         if (b->tick && b->tick_countdown < n)
             n = b->tick_countdown;
-        gather_streams(b, stream_in, n);
+        const uint32_t active_streams = gather_streams(b, stream_in, n);
         load_level_goals(b);
         for (int i = 0; i < n; i++) {
-            mix_frame(b, stream_in + i * kStreamLanes, stereo_out + i * 2);
+            mix_frame(b, stream_in + i * kStreamLanes, active_streams, stereo_out + i * 2);
             for (int side = 0; side < 2; side++) {
                 int level = stereo_out[i * 2 + side];
                 level = level < 0 ? -level : level;
@@ -1034,21 +1103,40 @@ void za_adpcm_decode_block(const uint8_t block[ZA_BLOCK_BYTES], int16_t out[ZA_B
 void za_adpcm_encode_block(const int16_t in[ZA_BLOCK_SAMPLES], uint8_t flags, uint8_t out[ZA_BLOCK_BYTES],
                            int32_t *previous1, int32_t *previous2) {
     int64_t best = -1;
-    int32_t best1 = *previous1, best2 = *previous2;
-    uint8_t trial[ZA_BLOCK_BYTES];
+    int best_filter = 0;
+    int best_shift = 0;
+    const int32_t init_p1 = *previous1, init_p2 = *previous2;
     for (int filter = 0; filter < 5; filter++) {
-        for (int shift = 0; shift <= 12; shift++) {
-            int32_t p1 = *previous1, p2 = *previous2;
-            const int64_t error = encode_block_with(in, filter, shift, trial, &p1, &p2);
+        const int k1 = kPredictor[filter][0], k2 = kPredictor[filter][1];
+        int32_t p1 = init_p1, p2 = init_p2;
+        int32_t max_abs = 0;
+        for (int i = 0; i < ZA_BLOCK_SAMPLES; i++) {
+            const int32_t pred = (p1 * k1 + p2 * k2 + 32) >> 6;
+            const int32_t diff = static_cast<int32_t>(in[i]) - pred;
+            const int32_t ad = diff < 0 ? -diff : diff;
+            if (ad > max_abs)
+                max_abs = ad;
+            p2 = p1;
+            p1 = in[i];
+        }
+        int base_shift = 12;
+        while (base_shift > 0 && max_abs > (7 << (12 - base_shift)))
+            base_shift--;
+        const int s_lo = base_shift > 0 ? base_shift - 1 : 0;
+        const int s_hi = base_shift < 12 ? base_shift + 1 : 12;
+        for (int shift = s_lo; shift <= s_hi; shift++) {
+            const int64_t error = score_block_with(in, filter, shift, init_p1, init_p2, best);
             if (best < 0 || error < best) {
                 best = error;
-                best1 = p1;
-                best2 = p2;
-                std::memcpy(out, trial, ZA_BLOCK_BYTES);
+                best_filter = filter;
+                best_shift = shift;
+                if (best == 0)
+                    break;
             }
         }
+        if (best == 0)
+            break;
     }
+    encode_block_with(in, best_filter, best_shift, out, previous1, previous2);
     out[1] = flags;
-    *previous1 = best1;
-    *previous2 = best2;
 }

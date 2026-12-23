@@ -3653,19 +3653,48 @@ extern const Matrix4 x2_svUnitQuadCornerMatrix;
  *   instead of the next position (the original's program read the wrong register there); after one it leaves out, from
  *   the position.
  * Particles straddling the near plane are clipped in homogeneous clip space before dividing by w so depth stays exact. */
+#define SEF_PARTICLE_BATCH_VERTS (64 * 6)
+/* Minimum horizontal span (in 12.4 fixed point) for a single particle to possibly trigger
+ * fullscreen cover widening in effect_cover (ZR_GAME_WIDTH - 48 pixels). */
+#define SEF_PARTICLE_COVER_SPAN ((ZR_GAME_WIDTH - 48) * 16)
+
+static int sef_particle_may_cover(const Zr2dVertex *vertices, int count) {
+    int64_t x0 = vertices[0].x;
+    int64_t x1 = x0;
+    int i;
+
+    for (i = 1; i < count; i++) {
+        if (vertices[i].x < x0) {
+            x0 = vertices[i].x;
+        }
+        if (vertices[i].x > x1) {
+            x1 = vertices[i].x;
+        }
+    }
+    return (x1 - x0) >= SEF_PARTICLE_COVER_SPAN;
+}
+
 static void sef_emit_particle_block(const SefUnpackBlock *block, int count, unsigned int entryCount) {
     const SefParticleWords *particles = (const SefParticleWords *)((const unsigned char *)block + 2 * 16);
     const float (*unit)[4] = (const float (*)[4])x2_svUnitQuadCornerMatrix;
     float center[4];
+    float axes[4][4];
     int drawnBefore = 0;
     float secondTexture[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     ZrState state;
     float stScale[2];
+    Zr2dVertex batch[SEF_PARTICLE_BATCH_VERTS];
+    int batchCount = 0;
     unsigned int i;
 
     if (!x2_effect_state(&state, sefParticleProgram.tex0, sefParticleProgram.test, sefParticleProgram.alpha,
                          x2_effect_view_clamp(), stScale)) {
         return;
+    }
+    if (!sefParticleProgram.alternate) {
+        const float (*camera)[4] = (const float (*)[4])sefParticleProgram.camera;
+
+        memcpy(axes[0], camera[0], sizeof(axes[0]) * 3);
     }
     for (i = 0; i < entryCount && (int)(2 + i * 5 + 5) <= count; i++) {
         const SefParticleWords *particle = &particles[i];
@@ -3683,17 +3712,13 @@ static void sef_emit_particle_block(const SefUnpackBlock *block, int count, unsi
         } else {
             sefParticleApply(center, particle->rows[3], sefParticleProgram.modelView);
         }
-        for (row = 0; row < 3; row++) {
-            if (sefParticleProgram.alternate) {
+        if (sefParticleProgram.alternate) {
+            for (row = 0; row < 3; row++) {
                 sefParticleApply(rows[row], particle->rows[row], sefParticleProgram.modelView);
-            } else {
-                const float (*camera)[4] = (const float (*)[4])sefParticleProgram.camera;
-                float axes[4][4];
-
-                memcpy(axes[0], camera[0], sizeof(axes[0]));
-                memcpy(axes[1], camera[1], sizeof(axes[1]));
-                memcpy(axes[2], camera[2], sizeof(axes[2]));
-                memcpy(axes[3], center, sizeof(axes[3]));
+            }
+        } else {
+            memcpy(axes[3], center, sizeof(axes[3]));
+            for (row = 0; row < 3; row++) {
                 sefParticleApply(rows[row], particle->rows[row], axes);
             }
         }
@@ -3777,7 +3802,24 @@ static void sef_emit_particle_block(const SefUnpackBlock *block, int count, unsi
                 secondTexture[2] = unit[1][2] * q;
                 secondTexture[3] = unit[1][3];
             }
-            x2_effect_draw(&state, X2_EFFECT_FAN, fan, clipCount);
+            if (sef_particle_may_cover(fan, clipCount)) {
+                if (batchCount > 0) {
+                    x2_effect_draw_triangles_raw(&state, batch, batchCount);
+                    batchCount = 0;
+                }
+                x2_effect_draw(&state, X2_EFFECT_FAN, fan, clipCount);
+            } else {
+                int needed = (clipCount - 2) * 3;
+                if (batchCount + needed > SEF_PARTICLE_BATCH_VERTS) {
+                    x2_effect_draw_triangles_raw(&state, batch, batchCount);
+                    batchCount = 0;
+                }
+                for (k = 1; k + 1 < clipCount; k++) {
+                    batch[batchCount++] = fan[0];
+                    batch[batchCount++] = fan[k];
+                    batch[batchCount++] = fan[k + 1];
+                }
+            }
             continue;
         }
         {
@@ -3814,7 +3856,27 @@ static void sef_emit_particle_block(const SefUnpackBlock *block, int count, unsi
             secondTexture[2] = unit[1][2] * q;
             secondTexture[3] = unit[1][3];
         }
-        x2_effect_draw(&state, X2_EFFECT_STRIP, vertices, 4);
+        if (sef_particle_may_cover(vertices, 4)) {
+            if (batchCount > 0) {
+                x2_effect_draw_triangles_raw(&state, batch, batchCount);
+                batchCount = 0;
+            }
+            x2_effect_draw(&state, X2_EFFECT_STRIP, vertices, 4);
+        } else {
+            if (batchCount + 6 > SEF_PARTICLE_BATCH_VERTS) {
+                x2_effect_draw_triangles_raw(&state, batch, batchCount);
+                batchCount = 0;
+            }
+            batch[batchCount++] = vertices[0];
+            batch[batchCount++] = vertices[1];
+            batch[batchCount++] = vertices[2];
+            batch[batchCount++] = vertices[1];
+            batch[batchCount++] = vertices[2];
+            batch[batchCount++] = vertices[3];
+        }
+    }
+    if (batchCount > 0) {
+        x2_effect_draw_triangles_raw(&state, batch, batchCount);
     }
 }
 

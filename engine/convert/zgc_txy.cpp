@@ -84,41 +84,54 @@ bool TxyFile::parse(const uint8_t *data, size_t size) {
     return true;
 }
 
-void txy_set_key(const uint8_t *data, size_t size, uint32_t set, uint8_t key[16]) {
+void txy_set_key_from_file_key(const uint8_t file_key[16], uint32_t set, uint8_t key[16]) {
     uint8_t seed[20];
-    zgc::content_key(data, size, seed);
+    std::memcpy(seed, file_key, 16);
     for (int i = 0; i < 4; i++)
         seed[16 + i] = static_cast<uint8_t>(set >> (8 * i));
     zgc::content_key(seed, sizeof(seed), key);
 }
 
-bool TxySetSource::load(const TxyFile &file, const uint8_t *data, size_t size, uint32_t set, std::string &error) {
+void txy_set_key(const uint8_t *data, size_t size, uint32_t set, uint8_t key[16]) {
+    uint8_t file_key[16];
+    zgc::content_key(data, size, file_key);
+    txy_set_key_from_file_key(file_key, set, key);
+}
+
+bool TxySetSource::load(const TxyFile &file, const uint8_t *data, size_t size, uint32_t set, std::string &error,
+                        const uint8_t *file_key) {
     if (set >= file.sets().size()) {
         error = "the file has no set " + std::to_string(set);
         return false;
     }
     reset();
     bool inside = true;
-    std::vector<uint32_t> pixels;
     for (const TxyUpload &u : file.sets()[set].uploads) {
         const uint8_t *source = data + u.data_offset + kTransferHeader;
-        pixels.resize(static_cast<size_t>(u.width) * u.height);
-        for (size_t p = 0; p < pixels.size(); p++)
-            pixels[p] = u32_at(source + p * 4);
+        const size_t pixel_count = static_cast<size_t>(u.width) * u.height;
+        scratch_pixels_.resize(pixel_count);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        for (size_t p = 0; p < pixel_count; p++)
+            scratch_pixels_[p] = u32_at(source + p * 4);
+#else
+        std::memcpy(scratch_pixels_.data(), source, pixel_count * 4);
+#endif
         /* Every upload has the buffer width of the area, 512 pixels. */
         const uint32_t buffer_width = 8;
         uint32_t word = u.block * zgc::TextureMemory::kWordsPerBlock;
-        inside = memory_.write_rect_ct32(word, buffer_width, u.width, u.height, pixels.data()) && inside;
-        for (uint32_t y = 0; y < u.height; y++)
-            for (uint32_t x = 0; x < u.width; x++)
-                mark(word + zgc::place_ct32(buffer_width, x, y).word);
+        inside = memory_.write_rect_ct32(word, buffer_width, u.width, u.height, scratch_pixels_.data(), written_.data(),
+                                         &dirty_blocks_) &&
+                 inside;
         uploads_.push_back({u.block, buffer_width, u.width, u.height, zgc::kPixelFormatCt32});
     }
     if (!inside) {
         error = "an upload of set " + std::to_string(set) + " reaches outside the texture memory";
         return false;
     }
-    txy_set_key(data, size, set, key_);
+    if (file_key)
+        txy_set_key_from_file_key(file_key, set, key_);
+    else
+        txy_set_key(data, size, set, key_);
     return true;
 }
 

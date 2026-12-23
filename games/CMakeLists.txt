@@ -1,6 +1,6 @@
 # Game modules. Each game has a converter part (used by the program and zconv) and its game code.
 add_library(zohar_x1_convert STATIC x1/convert/x1_convert.cpp x1/convert/x1_modding.cpp x1/convert/x1_model_forms.cpp
-    x1/convert/x1_movie_form.cpp
+    x1/convert/x1_motion.cpp x1/convert/x1_movie_form.cpp
     x1/convert/x1_texture_twin.cpp
     x1/convert/x1_lex.cpp x1/convert/x1_model_twin.cpp x1/convert/x1_script_volume.cpp
     x1/convert/x1_text_forms.cpp x1/convert/x1_sound_forms.cpp
@@ -88,7 +88,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang")
     endfunction()
 
     # Code written for the port: replacements for the console's runtime library.
-    add_library(zohar_x1_port STATIC x1/port/x1_overlay.c x1/port/x1_text.c x1/port/x1_bxx_pictures.c x1/port/x1_xrg_models.c x1/port/x1_card_files.c x1/port/x1_card_models.c x1/port/x1_module.c x1/port/x1_options.c x1/port/x1_data.c x1/port/x1_files.c x1/port/x1_frame.c x1/port/x1_step_audit.c x1/port/x1_pending.c x1/port/x1_autosave.c x1/port/x1_quick_heal.c x1/port/x1_save_picture.c x1/port/x1_sound_hw.c x1/port/x1_movie.c x1/port/x1_picture.c x1/port/x1_font.c x1/port/x1_random.c x1/port/x1_boot.c x1/port/x1_script_mem.c x1/port/x1_resource.c x1/port/x1_window.c x1/port/x1_script_peers.c x1/port/x1_effect.c x1/port/x1_nml.c x1/port/x1_effect_image.c x1/port/x1_field_screens.c x1/port/x1_think_map.c x1/port/x1_battle_ui.c x1/port/x1_buttons.c x1/port/x1_script_debug.c x1/port/x1_debug_panels.c x1/port/x1_debug_content.c x1/port/x1_debug_actions.c x1/port/x1_debug_tester.c x1/port/x1_debug_actions2.c x1/port/x1_debug_tester2.c x1/port/x1_debug_flag_scripts.c x1/port/x1_run_report.c x1/port/x1_debug_tools.c x1/port/x1_sound_probe.c x1/port/x1_debug_text.c)
+    add_library(zohar_x1_port STATIC x1/port/x1_achievements.c x1/port/x1_overlay.c x1/port/x1_text.c x1/port/x1_bxx_pictures.c x1/port/x1_xrg_models.c x1/port/x1_card_files.c x1/port/x1_card_models.c x1/port/x1_module.c x1/port/x1_options.c x1/port/x1_utic_question.c x1/port/x1_data.c x1/port/x1_files.c x1/port/x1_frame.c x1/port/x1_step_audit.c x1/port/x1_pending.c x1/port/x1_autosave.c x1/port/x1_quick_heal.c x1/port/x1_save_picture.c x1/port/x1_sound_hw.c x1/port/x1_movie.c x1/port/x1_picture.c x1/port/x1_font.c x1/port/x1_random.c x1/port/x1_boot.c x1/port/x1_script_mem.c x1/port/x1_resource.c x1/port/x1_window.c x1/port/x1_script_peers.c x1/port/x1_effect.c x1/port/x1_nml.c x1/port/x1_effect_image.c x1/port/x1_field_screens.c x1/port/x1_minimap.c x1/port/x1_think_map.c x1/port/x1_battle_ui.c x1/port/x1_buttons.c x1/port/x1_script_debug.c x1/port/x1_debug_panels.c x1/port/x1_debug_content.c x1/port/x1_debug_actions.c x1/port/x1_debug_tester.c x1/port/x1_debug_actions2.c x1/port/x1_debug_tester2.c x1/port/x1_debug_flag_scripts.c x1/port/x1_run_report.c x1/port/x1_debug_tools.c x1/port/x1_sound_probe.c x1/port/x1_debug_text.c)
     target_sources(zohar_x1_port PRIVATE x1/port/x1_battle_report.c x1/port/x1_battle_pilot.c)
     target_sources(zohar_x1_port PRIVATE x1/port/x1_scene_report.c x1/port/x1_release.c)
     target_sources(zohar_x1_port PRIVATE x1/port/x1_effect_probe.c)
@@ -96,6 +96,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang")
     target_sources(zohar_x1_port PRIVATE x1/port/x1_freecam.c x1/port/x1_freecam_game.c x1/port/x1_freecam_state.c)
     target_sources(zohar_x1_port PRIVATE x1/port/x1_debug_world.c x1/port/x1_debug_light.c x1/port/x1_debug_pick.c x1/port/x1_pick.c)
     target_sources(zohar_x1_port PRIVATE x1/port/x1_item_key.c x1/port/x1_item_key_owner.c)
+    target_sources(zohar_x1_port PRIVATE x1/port/x1_cheats_state.c x1/port/x1_cheats.c)
     # The port's glue calls into the game's main unit and the other way round.
     target_link_libraries(zohar_x1_port PUBLIC zohar_x1_main)
     target_include_directories(zohar_x1_port PUBLIC x1/include)
@@ -172,7 +173,8 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang")
     x2/port/x2_debug_content.c x2/port/x2_debug_data.c x2/port/x2_debug_actions.c x2/port/x2_debug_panels.c x2/port/x2_debug_world.c x2/port/x2_debug_world_map.c x2/port/x2_debug_world_stage.c x2/port/x2_debug_places.c x2/port/x2_debug_tester2.c x2/port/x2_freecam.c x2/port/x2_pick.c
     x2/port/x2_script_debug.c x2/port/x2_script_flags.c x2/port/x2_detectors.c x2/port/x2_detector_hooks.c
     x2/port/x2_battle_report.c x2/port/x2_battle_tools.c x2/port/x2_battle_pilot.c x2/port/x2_effect_probe.c x2/port/x2_sound_probe.c x2/port/x2_debug_tester.c
-    x2/port/x2_step_audit.c)
+    x2/port/x2_step_audit.c x2/port/x2_achievements.c)
+    target_sources(zohar_x2_port PRIVATE x2/port/x2_minimap.c x2/port/x2_cheats_state.c x2/port/x2_cheats.c)
     target_include_directories(zohar_x2_port PUBLIC x2/include)
     target_link_libraries(zohar_x2_port PRIVATE zohar_x2_flags zohar_warnings)
     # The module's descriptor names the game's converter.
@@ -227,7 +229,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang")
     endfunction()
 
     # Code written for the port.
-    add_library(zohar_x3_port STATIC x3/port/x3_autosave.c x3/port/x3_quick_heal.c x3/port/x3_balloon.c x3/port/x3_boot.c
+    add_library(zohar_x3_port STATIC x3/port/x3_achievements.c x3/port/x3_autosave.c x3/port/x3_quick_heal.c x3/port/x3_balloon.c x3/port/x3_boot.c
         x3/port/x3_debug_content.c x3/port/x3_detector_hooks.c x3/port/x3_detectors.c x3/port/x3_script_debug.c x3/port/x3_script_flags.c x3/port/x3_draw.c x3/port/x3_effect.c
         x3/port/x3_files.c x3/port/x3_flare.c x3/port/x3_font.c x3/port/x3_frame.c x3/port/x3_gs_page.c x3/port/x3_last_save.c
         x3/port/x3_memory.c x3/port/x3_models.c x3/port/x3_module.c x3/port/x3_movie.c x3/port/x3_nj_draw.c
@@ -240,6 +242,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang")
         x3/port/x3_debug_tools.c x3/port/x3_debug_data.c x3/port/x3_debug_places.c x3/port/x3_debug_actions.c
         x3/port/x3_debug_panels.c x3/port/x3_debug_tester.c x3/port/x3_debug_world.c x3/port/x3_freecam.c x3/port/x3_pick.c
         x3/port/x3_battle_report.c x3/port/x3_battle_pilot.c x3/port/x3_battle_tools.c x3/port/x3_effect_probe.c)
+    target_sources(zohar_x3_port PRIVATE x3/port/x3_minimap.c x3/port/x3_cheats_state.c x3/port/x3_cheats.c)
     target_include_directories(zohar_x3_port PUBLIC x3/include)
     target_link_libraries(zohar_x3_port PRIVATE zohar_x3_flags zohar_warnings)
     # The module's descriptor names the game's converter.

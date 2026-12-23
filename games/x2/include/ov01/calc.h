@@ -163,10 +163,8 @@ int x2_slotPairSet(int index);
 int x2_unitIsInFacingArc(BattleUnit *origin, BattleUnit *target);
 
 /* Turn, target search and combat helpers other battle files call. */
-/* Sums calcSkillSub over the unit's equipment and effect codes (unit, flag mask, code mask). Unprototyped:
- * calcStatInflictRate calls it with a fourth argument that the body never reads, and the argument load is part of the
- * object. */
-int x2_calcSkill();
+/* Sums calcSkillSub over the unit's equipment and effect codes (unit, flag mask, code mask). */
+int x2_calcSkill(BattleUnit *unit, int flagMask, int codeMask);
 int x2_calcSkillEquChk(BattleUnit *unit, int effectCode);
 void x2_calcTurnStart(BattleUnit *obj);
 void x2_calcComboReset(BattleUnit *owner);

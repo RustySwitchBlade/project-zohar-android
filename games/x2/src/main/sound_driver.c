@@ -54,7 +54,7 @@ int x2_soundDriverResetKeepSkipSe(void) {
 void x2_soundSlotStartFile(int index, const char *path) {
     SoundSlot *slot;
 
-    if (index < 2) {
+    if (index >= 0 && index < 2) {
         slot = &x2_soundCtrl.slots[index];
         x2_snd_stream_set_loop(slot->stream, 1);
         x2_snd_stream_start_file(slot->stream, path);
@@ -100,7 +100,7 @@ void x2_adxSetSlotFile(int index, const char *name) {
 void x2_soundSlotSetPause(int index, int value) {
     SoundSlot *slot;
 
-    if (index < 2) {
+    if (index >= 0 && index < 2) {
         slot = &x2_soundCtrl.slots[index];
         x2_snd_stream_pause(slot->stream, value);
         slot->ramp.pause_value = (unsigned char)value;
@@ -111,7 +111,7 @@ void x2_soundSlotSetPause(int index, int value) {
 void x2_soundSlotSetPauseIfNotHeld(int index, int value) {
     SoundSlot *slot;
 
-    if (index < 2) {
+    if (index >= 0 && index < 2) {
         slot = &x2_soundCtrl.slots[index];
         if (slot->ramp.pause_value != 0) {
             return;
@@ -124,7 +124,7 @@ void x2_soundSlotSetPauseIfNotHeld(int index, int value) {
 void x2_soundSlotStop(int index) {
     SoundSlot *slot;
 
-    if (index < 2) {
+    if (index >= 0 && index < 2) {
         slot = &x2_soundCtrl.slots[index];
         x2_snd_stream_stop(slot->stream);
         x2_snd_stream_pause(slot->stream, 0);
@@ -162,7 +162,7 @@ int x2_soundSlotSetVolume(int index, int level, int extra) {
     SoundSlot *slot;
     int status;
 
-    status = index < 2;
+    status = index >= 0 && index < 2;
     if (status != 0) {
         slot = &x2_soundCtrl.slots[index];
         if (level < 0) {
@@ -181,7 +181,7 @@ int x2_soundSlotSetVolume(int index, int level, int extra) {
 
 /* Returns the state of slot index's stream player, or -1 for an invalid index. */
 int x2_soundSlotStatus(int index) {
-    if (index >= 2) {
+    if (index < 0 || index >= 2) {
         return -1;
     }
     return x2_snd_stream_status(x2_soundCtrl.slots[index].stream);
@@ -189,7 +189,7 @@ int x2_soundSlotStatus(int index) {
 
 /* Returns how often slot index's stream has looped, or -1 for an invalid index. */
 int x2_soundSlotLoopCountGet(int index) {
-    if (index >= 2) {
+    if (index < 0 || index >= 2) {
         return -1;
     }
     return x2_snd_stream_loop_count(x2_soundCtrl.slots[index].stream);
@@ -254,7 +254,12 @@ void x2_soundSetDefaults(void) {
  * service rate (30) and a reload threshold (50 sectors for slot 0, 70 for slot 1); the stream
  * player here reads its file by itself and needs none of them. Returns 0. */
 int x2_soundSlotReopen(int index) {
-    SoundSlot *slot = &x2_soundCtrl.slots[index];
+    SoundSlot *slot;
+
+    if (index < 0 || index >= 2) {
+        return -1;
+    }
+    slot = &x2_soundCtrl.slots[index];
 
     if (slot->stream != 0) {
         x2_snd_stream_destroy(slot->stream);
@@ -287,7 +292,8 @@ void x2_soundSlotsReopen(void) {
 #define SOUND_CHANNELS 16
 
 /* Driver setup called from InitializeSystem: starts the sound system (x2_snd_init: the voice bank,
- * the output and the driver's tick), gives units 1 and 4 the highest priority on every channel,
+ * the output and the driver's tick), gives units 1 and 4 the lowest priority (127) on every channel
+ * so BGM (priority 0) takes precedence over SFX during voice stealing,
  * carves the work buffers from WorkEnd, sets the defaults and reopens the slots. The original also
  * installed a vertical blank handler that serviced its stream library; the stream player here runs
  * on the bank's output and on soundApplySettings, so nothing needs that handler. */

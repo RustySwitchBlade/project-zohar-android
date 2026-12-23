@@ -12,8 +12,17 @@
 #include <string>
 
 struct GameMenu;
+struct ZGameModule;
 
-GameMenu *game_menu_create(ZpWindow *window, ZrContext *render, const SettingsRows &rows, int log);
+/* The running game's save context, for importing and exporting saves from the in-game settings. */
+struct GameMenuSaves {
+    const ZGameModule *game = nullptr;
+    std::string program;
+    std::string main_pack;
+};
+
+GameMenu *game_menu_create(ZpWindow *window, ZrContext *render, const SettingsRows &rows, const GameMenuSaves &saves,
+                           int log);
 /* With the render thread idle (zr_context_finish). */
 void game_menu_destroy(GameMenu *m);
 
@@ -32,5 +41,6 @@ bool game_menu_event(GameMenu *m, const ZpEvent *event);
 void game_menu_turn(GameMenu *m);
 /* Whether the player chose to quit to the launcher. */
 bool game_menu_quits(const GameMenu *m);
+bool game_menu_quits_to_desktop(const GameMenu *m);
 
 #endif

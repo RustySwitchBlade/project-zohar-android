@@ -3,6 +3,7 @@
 #include "sdv.h"
 #include "main/xgl_cd.h"
 #include "main/menu_1.h"
+#include "main/map_1.h"
 #include "menu_1.h"
 #include "main/party.h"
 #include "main/data.h"
@@ -504,11 +505,61 @@ unsigned char *x1_MenuMapExTextLoad(unsigned char *work, int mode) {
     return next;
 }
 
-/* Returns the name of the save-map entry for mapId, or the first entry's name when none matches. */
+/* PORT: the length of the area part of a map's file name, the letters before its number ("MC_KUK" of "MC_KUK10"). */
+static int SaveMapAreaLength(const char *mapName) {
+    int length = 0;
+
+    while (mapName[length] != '\0' && (mapName[length] < '0' || mapName[length] > '9'))
+        length++;
+    return length;
+}
+
+/*
+ * PORT: the two lines a save shows for a map without a save-map entry: the area line of the first entry whose map
+ * lies in the same area, and an empty second line, since the game's tables name no room there. The maps of an area
+ * share their file name before the number: MC_KUK10 and MC_KUK05B are the Kukai Foundation's, and map 46, MC_ELS01,
+ * is the Elsa's although maptbl lists it among the Woglinde's. The entries of the intermission and end prompts lend no
+ * area: their numbers, 1 to 4 and 10 (game_over.c), are test maps in maptbl (MC_TST01). A map of an area without an
+ * entry, such as the other test maps, or of no name, gets two empty lines. Each entry has its own copy, because the
+ * slot list keeps the lines of three panels and draws them again later.
+ */
+static const unsigned char *SaveMapAreaNameGet(int mapId) {
+    static unsigned char areas[SAVEMAP_ENTRY_COUNT][2][SAVEMAP_NAME_SIZE];
+    static const unsigned char none[2][SAVEMAP_NAME_SIZE];
+    SaveMapNameEntry *entry = x1_save_map_text;
+    const char *mapName = mapId >= 0 ? x1_MapGetName(mapId) : 0;
+    const char *entryName;
+    int length;
+    int count;
+
+    if (mapName == 0)
+        return none[0];
+    length = SaveMapAreaLength(mapName);
+    if (length == 0)
+        return none[0];
+    for (count = 0; count < SAVEMAP_ENTRY_COUNT; count++, entry++) {
+        if ((entry->map_id >= 1 && entry->map_id <= 4) || entry->map_id == 10)
+            continue;
+        entryName = entry->map_id >= 0 ? x1_MapGetName(entry->map_id) : 0;
+        if (entryName != 0 && SaveMapAreaLength(entryName) == length &&
+            __builtin_memcmp(entryName, mapName, length) == 0) {
+            __builtin_memcpy(areas[count][0], entry->names[0], SAVEMAP_NAME_SIZE - 1);
+            return areas[count][0];
+        }
+    }
+    return none[0];
+}
+
+/*
+ * Returns the two lines (SAVEMAP_NAME_SIZE bytes each) of the save-map entry for mapId.
+ * PORT: when no entry matches, the original returned the first entry's lines (Woglinde, Lab). It saved only at save
+ * and event symbols and at its intermission and end prompts, whose maps all have an entry, so that never showed. A
+ * save made anywhere else (the automatic save, the setting saves.save_anywhere) shows its map's area instead
+ * (SaveMapAreaNameGet). A map with an entry shows that entry's lines, as before.
+ */
 const unsigned char *x1_MenuSaveMapNameGet(int mapId) {
     SaveMapNameEntry *entry = x1_save_map_text;
     int count = 0;
-    SaveMapNameEntry *first = entry;
 
     do {
         if (entry->map_id == mapId) {
@@ -518,7 +569,7 @@ const unsigned char *x1_MenuSaveMapNameGet(int mapId) {
         count++;
     } while (count < SAVEMAP_ENTRY_COUNT);
 
-    return first->names[0];
+    return SaveMapAreaNameGet(mapId);
 }
 
 /*

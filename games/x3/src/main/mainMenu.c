@@ -1,4 +1,5 @@
 #include "common.h"
+#include "x3_cheats.h"
 #include "x3_frame.h"
 #include "main/menuStatusWindows.h"
 #include "main/partyRoster.h"
@@ -3500,7 +3501,8 @@ void x3_etherPageListBuild(void) {
     if (etherCount != 0) {
         for (i = 0; i < etherCount; i++) {
             key = 2;
-            if (characterStats->ep < x3_battleEtherEntryGet(gMainMenu->collectedIds[i])->baseCost) {
+            if (!x3_cheat_infinite_ep() &&
+                characterStats->ep < x3_battleEtherEntryGet(gMainMenu->collectedIds[i])->baseCost) {
                 key |= PAGED_TABLE_KEY_DISABLED;
             }
             x3_pagedTableSetEntry(&page->lists[0].table, i, PAGED_TABLE_VALUE(gMainMenu->collectedIds[i]), key);
@@ -3595,10 +3597,11 @@ void x3_etherPageUpdate(s32 menuAction, s32 statusBits) {
                         casterTable = &gMainMenu->rosterPickTable[page->roster];
                     }
                     etherId = PAGED_TABLE_INT(x3_pagedTableGetCurrentEntry(&page->lists[0].table));
-                    if (casterStats->ep <
-                        x3_unitEtherCostGet(
-                            x3_battleRosterEntryIdGet(PAGED_TABLE_INT(x3_pagedTableGetCurrentEntry(casterTable)), 0),
-                            etherId)) {
+                    if (!x3_cheat_infinite_ep() &&
+                        casterStats->ep <
+                            x3_unitEtherCostGet(
+                                x3_battleRosterEntryIdGet(PAGED_TABLE_INT(x3_pagedTableGetCurrentEntry(casterTable)), 0),
+                                etherId)) {
                         x3_etherPageSetStep(4);
                         x3_pagedTableSetSlotByte(&page->lists[0].table, page->lists[0].table.cursor, 0x80);
                     }

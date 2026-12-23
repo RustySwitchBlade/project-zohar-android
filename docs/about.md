@@ -44,4 +44,4 @@ The project shares nothing of the original games' assets, in the repository or i
 
 The project's code is under the MIT license (`LICENSE`). The third-party components and their licenses are listed in `licenses/README.md`.
 
-`CONTRIBUTING.md` holds the rules for contributions. The ones that define the project are these: no file of a disc, no code of the console's development kit, no assembly from the original programs, no emulator code, no network code, and no third-party code under the GPL. [Automated checks](guide/checks.md) describes the scans that enforce them.
+`CONTRIBUTING.md` holds the rules for contributions. The ones that define the project are these: no file of a disc, no code of the console's development kit, no assembly from the original programs, no emulator code, no telemetry and no network code beyond RetroAchievements and the opt-in update check, and no third-party code under the GPL. [Automated checks](guide/checks.md) describes the scans that enforce them.

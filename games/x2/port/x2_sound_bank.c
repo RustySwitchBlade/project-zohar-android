@@ -19,6 +19,7 @@
 #define VSF_RECORD_BYTES 40
 #define VSF_RECORD_RATE 0x08
 #define VSF_RECORD_ROOT_KEY 0x0A
+#define VSF_RECORD_FINE_TUNE 0x0B
 #define VSF_RECORD_PITCH 0x0C
 #define VSF_RECORD_SIZE 0x14
 #define VSF_RECORD_NAME 0x18
@@ -30,6 +31,7 @@
 #define PRJ_LAYER_BYTES 0x10
 #define PRJ_PROGRAM_BYTES 0x180
 #define PRJ_PROGRAM_VOLUME 0x13
+#define PRJ_PROGRAM_LFO_WAVE 0x18
 #define PRJ_PROGRAM_NOTE_MAP 0x40
 
 /* Where the driver puts a bank that the caller gives no address: the first free place, at a
@@ -168,6 +170,7 @@ static void slot_silence(int slot) {
         }
         v->used = false;
         v->held = false;
+        v->released = false;
         x2_snd.reverb_send[voice / ZA_VOICES_PER_CORE] &= ~(1u << (voice % ZA_VOICES_PER_CORE));
     }
     for (core = 0; core < ZA_CORES; core++) {
@@ -269,7 +272,8 @@ int x2_snd_bank_load_vsf(int slot, const void *vsf, size_t size, uint32_t addres
         sample->address = offset;
         sample->size = x2_snd_le32(record + VSF_RECORD_SIZE);
         sample->rate = x2_snd_le16(record + VSF_RECORD_RATE);
-        sample->root_key = (uint8_t)x2_snd_le16(record + VSF_RECORD_ROOT_KEY);
+        sample->root_key = record[VSF_RECORD_ROOT_KEY];
+        sample->fine_tune = (int8_t)record[VSF_RECORD_FINE_TUNE];
         sample->pitch = (uint16_t)x2_snd_le32(record + VSF_RECORD_PITCH);
         /* Sample 0 of every bank and the gaps of a bank are placeholders whose data is not
          * ADPCM. */
@@ -296,7 +300,7 @@ static void layer_read(const uint8_t *p, X2SndLayer *layer) {
     layer->coarse_tune = (int8_t)p[0x08];
     layer->fine_tune = (int8_t)p[0x09];
     layer->key_follow = p[0x0A];
-    layer->unknown_0b = p[0x0B];
+    layer->group = p[0x0B];
     layer->one_shot = p[0x0C];
     layer->mode = p[0x0D];
 }
@@ -387,6 +391,8 @@ int x2_snd_bank_load_prj(int slot, const void *prj, size_t size) {
         int note;
 
         s->programs[i].volume = program[PRJ_PROGRAM_VOLUME];
+        s->programs[i].lfo_wave = program[PRJ_PROGRAM_LFO_WAVE];
+        /* PRGp +0x20..0x33 (Pitch EG) is left unapplied until its exact KORGIVAG.IRX layout is verified. */
         for (note = 0; note < 128; note++)
             s->programs[i].note_map[note] = x2_snd_le16(program + PRJ_PROGRAM_NOTE_MAP + note * 2);
     }

@@ -7,6 +7,7 @@
 #include "ov01/battle_init.h"
 #include "engine/zgs_console_float.h"
 #include "x1_run_report.h"
+#include "x1_cheats.h"
 #include "x1_original_defect.h"
 #include "zohar/zlog.h"
 #include "main/xgl_thread.h"
@@ -678,6 +679,10 @@ void x1_unitParaInit(BattleUnit *unit, int charaId, int flag) {
     up->bpGauge = 0;
     up->bcLimit = 3;
     if (flag == 0) {
+        if (x1_cheat_max_boost()) {
+            up->bcValue = up->bcLimit;
+            return;
+        }
         if (x1_calcStatGet(unit, 7, 0x1000) == 0) {
             up->bcValue = 0;
             return;
@@ -1154,6 +1159,14 @@ void x1_unitCmdItemSub(BattleUnit *unit, TgtCmd *buf) {
             out.ichigekiHit = 0;
             neg = -damage;
             damage = (damage < 0) ? neg : damage;
+            if (t == 1 && x1_cheat_no_damage() && buf->target != 0 && buf->target->work != 0 &&
+                !(buf->target->work->flags & ACTOR_FLAG_ENEMY)) {
+                damage = 0;
+            }
+            if (t == 3 && x1_cheat_infinite_ep() && buf->target != 0 && buf->target->work != 0 &&
+                !(buf->target->work->flags & ACTOR_FLAG_ENEMY)) {
+                damage = 0;
+            }
             break;
         case 2:
         case 4:

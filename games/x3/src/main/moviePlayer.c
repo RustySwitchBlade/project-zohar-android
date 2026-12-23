@@ -301,6 +301,7 @@ static void replacement_pictures(MoviePlayerRecord *player) {
         movie->pictures++;
         movie->image = x3_picture_image(movie, picture.width, picture.height);
         if (movie->image != 0) {
+            zr_image_set_movie(movie->image, true);
             zr_image_update(movie->image, picture.rgba);
         }
         player->frame_held = 1;
@@ -364,6 +365,7 @@ int x3_moviePlayerUpdate(MoviePlayerRecord *player) {
             if (movie->pictures > due) {
                 movie->image = x3_picture_image(movie, picture.width, picture.height);
                 if (movie->image != 0) {
+                    zr_image_set_movie(movie->image, true);
                     zr_image_update(movie->image, picture.rgba);
                 }
                 player->frame_stamp = (int)picture.index;

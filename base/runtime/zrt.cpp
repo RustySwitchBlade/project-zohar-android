@@ -303,8 +303,15 @@ struct Clock {
     uint64_t field_ns = 1001000000000ull / 60000ull;
     bool started = false;
     uint64_t frame_start = 0; /* in the mode's own time base */
+    uint64_t last_end_ns = 0; /* wall time when the last wait returned */
     std::atomic<uint64_t> frames{0};
     std::atomic<uint64_t> step_ns{0};
+    std::atomic<uint64_t> logic_ns{0};
+    /* Fractional logic-frame accumulator (guarded by mutex) so zrt_clock_logic_ns stays smooth
+     * across sub-frames AND never loses time when high-FPS frames run late (actual > planned). */
+    bool logic_frac_open = false;
+    uint64_t logic_frac_total_ns = 0;
+    uint64_t logic_frac_added_ns = 0;
     std::atomic<int> frame_fields{0};
     /* Game speed: the percent of the normal pace, the pause, and the logic frame up to which a
      * paused game may still run. */
@@ -350,6 +357,7 @@ void zrt_clock_set_mode(ZrtClockMode mode) {
     if (g_clock.mode != mode) {
         g_clock.mode = mode;
         g_clock.started = false; /* the time base changes */
+        g_clock.last_end_ns = 0;
     }
 }
 
@@ -362,14 +370,20 @@ void zrt_clock_set_audio_source(uint64_t (*played_ns)(void *user), void *user) {
     std::lock_guard<std::mutex> lock(g_clock.mutex);
     g_clock.audio_ns = played_ns;
     g_clock.audio_user = user;
-    if (g_clock.mode == ZRT_CLOCK_AUDIO)
+    if (g_clock.mode == ZRT_CLOCK_AUDIO) {
         g_clock.started = false;
+        g_clock.last_end_ns = 0;
+    }
 }
 
 void zrt_clock_restart(void) {
     {
         std::lock_guard<std::mutex> lock(g_clock.mutex);
         g_clock.started = false;
+        g_clock.last_end_ns = 0;
+        g_clock.logic_frac_open = false;
+        g_clock.logic_frac_total_ns = 0;
+        g_clock.logic_frac_added_ns = 0;
     }
     g_counters.restarts.fetch_add(1, std::memory_order_relaxed);
     /* The pause is not the work of the frame that follows it. */
@@ -385,6 +399,10 @@ uint64_t zrt_clock_step_ns(void) {
     return g_clock.step_ns.load();
 }
 
+uint64_t zrt_clock_logic_ns(void) {
+    return g_clock.logic_ns.load();
+}
+
 int zrt_clock_frame_fields(void) {
     return g_clock.frame_fields.load();
 }
@@ -392,10 +410,39 @@ int zrt_clock_frame_fields(void) {
 void zrt_clock_set_speed(int percent) {
     percent = std::clamp(percent, 10, 1000);
     std::lock_guard<std::mutex> lock(g_clock.mutex);
-    if (g_clock.speed.exchange(percent) != percent) {
+    const int old_speed = g_clock.speed.exchange(percent);
+    if (old_speed == percent)
+        return;
+    g_counters.restarts.fetch_add(1, std::memory_order_relaxed);
+    if (!g_clock.started)
+        return;
+    /* In audio mode the time base is unscaled audio nanoseconds: changing speed does not alter
+     * the frame grid, so keep frame_start intact to avoid skipping a frame on every toggle. */
+    if (g_clock.mode == ZRT_CLOCK_AUDIO || g_clock.mode == ZRT_CLOCK_STEP)
+        return;
+    /* In timer/display mode, preserve the fractional progress already made in the current frame
+     * at old_speed so toggling speed never skips a frame wait or injects a ~33 ms A/V step.
+     * Any unrecovered catch-up debt from before last_end_ns is dropped on speed transitions. */
+    const uint64_t now = zp_time_ns();
+    const uint64_t origin = std::max(g_clock.frame_start, g_clock.last_end_ns);
+    if (now < origin || now - origin > 500000000ull) {
         g_clock.started = false;
-        g_counters.restarts.fetch_add(1, std::memory_order_relaxed);
+        g_clock.last_end_ns = 0;
+        return;
     }
+    const uint64_t dt = now - origin;
+    const uint64_t scaled_dt =
+        dt <= UINT64_MAX / static_cast<uint64_t>(old_speed)
+            ? dt * static_cast<uint64_t>(old_speed) / static_cast<uint64_t>(percent)
+            : static_cast<uint64_t>(static_cast<double>(dt) * static_cast<double>(old_speed) /
+                                    static_cast<double>(percent));
+    const int last_fields = std::max(g_clock.frame_fields.load(), 1);
+    const uint64_t new_frame_ns =
+        std::max<uint64_t>(1, static_cast<uint64_t>(last_fields) * g_clock.field_ns * ZRT_SPEED_NORMAL /
+                                  static_cast<uint64_t>(percent));
+    const uint64_t clamped_dt = std::min(scaled_dt, new_frame_ns);
+    g_clock.frame_start = now > clamped_dt ? now - clamped_dt : 0;
+    g_clock.last_end_ns = now;
 }
 
 int zrt_clock_speed(void) {
@@ -409,6 +456,7 @@ void zrt_clock_set_paused(bool paused) {
     /* A pause holds at once, and a frame allowed by an earlier step is forgotten. */
     g_clock.release_frame = g_clock.frames.load();
     g_clock.started = false;
+    g_clock.last_end_ns = 0;
     g_counters.restarts.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -425,6 +473,7 @@ void zrt_clock_step(int frames) {
         g_clock.release_frame = now;
     g_clock.release_frame = std::max(g_clock.release_frame.load(), now) + static_cast<uint64_t>(frames);
     g_clock.started = false;
+    g_clock.last_end_ns = 0;
     g_counters.restarts.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -459,6 +508,44 @@ void record_work_locked(uint64_t wall_now, uint64_t budget_ns) {
         g_counters.slow_frames.fetch_add(1, std::memory_order_relaxed);
 }
 
+void advance_logic_ns_locked(bool whole, bool count, bool span, uint64_t frame_ns_raw, uint64_t step_ns) {
+    uint64_t delta = 0;
+    if (whole) {
+        if (count || span) {
+            /* Both counted whole frames and whole-span uncounted waits (e.g. Episode II's 60 Hz
+             * X2_RENDER_PACE_FIELD screens) advance game time in lockstep with fields, whereas
+             * zrt_clock_wait_field() (count == false && span == false) is odd-field padding that
+             * lengthens an already-counted frame. */
+            if (g_clock.logic_frac_open) {
+                delta += g_clock.logic_frac_total_ns - g_clock.logic_frac_added_ns;
+                g_clock.logic_frac_open = false;
+                g_clock.logic_frac_total_ns = 0;
+                g_clock.logic_frac_added_ns = 0;
+            }
+            delta += frame_ns_raw;
+        }
+    } else {
+        const uint64_t clamped_step = std::min(step_ns, frame_ns_raw);
+        if (count) {
+            if (g_clock.logic_frac_open)
+                delta += g_clock.logic_frac_total_ns - g_clock.logic_frac_added_ns;
+            g_clock.logic_frac_open = true;
+            g_clock.logic_frac_total_ns = frame_ns_raw;
+            g_clock.logic_frac_added_ns = clamped_step;
+            delta += clamped_step;
+        } else if (g_clock.logic_frac_open) {
+            const uint64_t room = g_clock.logic_frac_total_ns - g_clock.logic_frac_added_ns;
+            const uint64_t add = std::min(clamped_step, room);
+            g_clock.logic_frac_added_ns += add;
+            delta += add;
+        } else {
+            delta += clamped_step;
+        }
+    }
+    if (delta > 0)
+        g_clock.logic_ns.fetch_add(delta);
+}
+
 /* Waits until the frame that began at the previous wait has lasted num / den of the given fields.
  * A new logic frame is counted only when count is set. A whole frame (num == den) that is late
  * ends on a field boundary, a part of one ends at once. */
@@ -490,14 +577,15 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
         audio_ns = g_clock.audio_ns;
         audio_user = g_clock.audio_user;
     }
+    const uint64_t raw_field_ns = field_ns;
     /* The display mode waits on the timer like the timer mode: no presenter reports to the clock. */
     const bool audio = mode == ZRT_CLOCK_AUDIO && audio_ns != nullptr;
     /* A changed game speed makes the timer's fields shorter or longer. The audio and step modes
      * keep their own pace. */
     const uint64_t paced_field_ns =
         mode != ZRT_CLOCK_STEP && !audio && speed != ZRT_SPEED_NORMAL
-            ? std::max<uint64_t>(1, field_ns * ZRT_SPEED_NORMAL / static_cast<uint64_t>(speed))
-            : field_ns;
+            ? std::max<uint64_t>(1, raw_field_ns * ZRT_SPEED_NORMAL / static_cast<uint64_t>(speed))
+            : raw_field_ns;
 
     if (count) {
         std::lock_guard<std::mutex> lock(g_work.mutex);
@@ -519,9 +607,15 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
         g_clock.frames.fetch_add(1);
         g_clock.frame_fields.store(fields_per_frame);
     }
+    const uint64_t frame_ns_raw = static_cast<uint64_t>(fields_per_frame) * raw_field_ns;
+    const uint64_t planned_span_ns = span_of(raw_field_ns);
 
     if (mode == ZRT_CLOCK_STEP) {
-        g_clock.step_ns.fetch_add(span_of(field_ns));
+        {
+            std::lock_guard<std::mutex> lock(g_clock.mutex);
+            advance_logic_ns_locked(whole, count, actual_millionths != nullptr, frame_ns_raw, planned_span_ns);
+        }
+        g_clock.step_ns.fetch_add(planned_span_ns);
         return;
     }
     field_ns = paced_field_ns;
@@ -535,13 +629,22 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
         uint64_t deadline = frame_start + span_of(field_ns);
         if (now <= deadline) {
             if (audio) {
-                /* The audio position advances in device blocks, so wait in short timer sleeps. */
+                /* The audio position advances in device blocks, so wait in short timer sleeps.
+                 * Convert remaining audio time to wall time when speed > normal, and cap each
+                 * step above zp_sleep_until_ns()'s 0.5 ms spin margin so the wait actually sleeps
+                 * in the kernel instead of busy-spinning 100% CPU (which starves unfocused
+                 * execution and competes with the audio/GPU threads). */
+                const uint64_t max_step = speed > ZRT_SPEED_NORMAL ? 1000000ull : 2000000ull;
                 for (;;) {
                     const uint64_t cur = audio_ns(audio_user);
                     if (cur >= deadline)
                         break;
                     const uint64_t left = deadline - cur;
-                    zp_sleep_until_ns(zp_time_ns() + (left < 1000000 ? left : 1000000));
+                    const uint64_t left_wall =
+                        speed > ZRT_SPEED_NORMAL
+                            ? std::max<uint64_t>(1, left * ZRT_SPEED_NORMAL / static_cast<uint64_t>(speed))
+                            : left;
+                    zp_sleep_until_ns(zp_time_ns() + (left_wall < max_step ? left_wall : max_step));
                 }
             } else {
                 zp_sleep_until_ns(deadline);
@@ -550,29 +653,72 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
         } else {
             /* Late: the frame ends at the next field boundary after now. */
             uint64_t over = now - deadline;
-            uint64_t extra = (over + field_ns - 1) / field_ns;
-            if (late)
-                *late = static_cast<int>(extra > 1000 ? 1000 : extra);
-            if (count) {
-                g_counters.late_frames.fetch_add(1, std::memory_order_relaxed);
-                g_counters.late_fields.fetch_add(extra, std::memory_order_relaxed);
-            }
-            next_start = deadline + extra * field_ns;
-            /* After a long stall, or for a span wait that returns at once, start the next frame now. */
-            if (extra > 30 || !whole || actual_millionths)
-                next_start = now;
-            if (actual_millionths) {
-                const uint64_t frame_ns = static_cast<uint64_t>(fields_per_frame) * field_ns;
-                const uint64_t elapsed = now > frame_start ? now - frame_start : 0;
-                *actual_millionths = elapsed_millionths(elapsed, frame_ns, 0);
-            } else if (!audio) {
-                zp_sleep_until_ns(next_start);
+            /* During fast-forward in timer/display mode, a presented frame may take longer on
+             * the GPU than a single sped-up frame budget while subsequent non-presented frames
+             * skip GPU drawing and finish in <1 ms. Keep frame_start at deadline for minor
+             * overruns (<= 150 ms) so those skipped frames catch right back up to the requested
+             * fast-forward rate instead of discarding the overrun and throttling to the GPU's
+             * single-frame draw rate. Leave *late = 0 and *actual_millionths at planned so
+             * callers neither pad an extra interlaced field nor double-count catch-up. */
+            const bool ff_catchup = !audio && speed > ZRT_SPEED_NORMAL && over <= 150000000ull;
+            if (ff_catchup) {
+                next_start = deadline;
+            } else {
+                uint64_t extra = (over + field_ns - 1) / field_ns;
+                if (late)
+                    *late = static_cast<int>(extra > 1000 ? 1000 : extra);
+                if (count) {
+                    g_counters.late_frames.fetch_add(1, std::memory_order_relaxed);
+                    g_counters.late_fields.fetch_add(extra, std::memory_order_relaxed);
+                }
+                next_start = deadline + extra * field_ns;
+                /* After a long stall, or for a span wait that returns at once, start the next frame now.
+                 * In span mode (actual_millionths != nullptr), catch-up is driven by the caller via
+                 * *actual_millionths (e.g. xglStepLate), so always report elapsed_millionths and in
+                 * audio mode cap next_start at frame_start + frame_ns on minor >1-frame spikes so the
+                 * remainder carries cleanly into the next frame without losing audio sync.
+                 * In whole-frame audio mode, keep next_start at deadline on minor late frames (including
+                 * fast-forward) so non-presented frames catch back up to the exact audio timeline. */
+                /* Allow up to ~2 s (120 NTSC fields) of audio catch-up so transient focus-loss or
+                 * DWM stalls do not permanently throw away FMV audio/video sync, while still
+                 * re-anchoring after huge pauses. */
+                constexpr uint64_t kAudioCatchupMaxFields = 120;
+                if (actual_millionths) {
+                    const uint64_t frame_ns = static_cast<uint64_t>(fields_per_frame) * field_ns;
+                    const uint64_t elapsed = now > frame_start ? now - frame_start : 0;
+                    *actual_millionths = elapsed_millionths(elapsed, frame_ns, 0);
+                    next_start =
+                        (audio && extra <= kAudioCatchupMaxFields && elapsed > frame_ns) ? (frame_start + frame_ns)
+                                                                                         : now;
+                } else {
+                    if (audio) {
+                        next_start = extra > kAudioCatchupMaxFields ? now : deadline;
+                    } else if (extra > 30 || !whole || speed > ZRT_SPEED_NORMAL) {
+                        next_start = now;
+                    }
+                    if (!audio)
+                        zp_sleep_until_ns(next_start);
+                }
             }
         }
     }
+    uint64_t logic_step_ns = planned_span_ns;
+    if (!whole && actual_millionths) {
+        const uint32_t planned_m = static_cast<uint32_t>(1000000ull * num / den);
+        if (*actual_millionths > planned_m) {
+            logic_step_ns = static_cast<uint64_t>(
+                (static_cast<double>(frame_ns_raw) * static_cast<double>(*actual_millionths)) / 1000000.0);
+            logic_step_ns = std::clamp(logic_step_ns, planned_span_ns, frame_ns_raw);
+        }
+    }
+    const uint64_t end_wall = zp_time_ns();
     std::lock_guard<std::mutex> lock(g_clock.mutex);
-    g_clock.frame_start = next_start;
-    g_clock.started = true;
+    advance_logic_ns_locked(whole, count, actual_millionths != nullptr, frame_ns_raw, logic_step_ns);
+    if (g_clock.mode == mode) {
+        g_clock.frame_start = next_start;
+        g_clock.last_end_ns = end_wall;
+        g_clock.started = true;
+    }
 }
 
 } // namespace
@@ -631,9 +777,10 @@ uint32_t zrt_clock_mark_span(int fields_per_frame, bool tick) {
         audio_ns = g_clock.audio_ns;
         audio_user = g_clock.audio_user;
     }
+    const uint64_t raw_field_ns = field_ns;
     const bool audio = mode == ZRT_CLOCK_AUDIO && audio_ns != nullptr;
     if (mode != ZRT_CLOCK_STEP && !audio && speed != ZRT_SPEED_NORMAL)
-        field_ns = std::max<uint64_t>(1, field_ns * ZRT_SPEED_NORMAL / static_cast<uint64_t>(speed));
+        field_ns = std::max<uint64_t>(1, raw_field_ns * ZRT_SPEED_NORMAL / static_cast<uint64_t>(speed));
     const uint64_t frame_ns = static_cast<uint64_t>(fields_per_frame) * field_ns;
 
     {
@@ -651,10 +798,28 @@ uint32_t zrt_clock_mark_span(int fields_per_frame, bool tick) {
     const uint64_t elapsed = started && mode != ZRT_CLOCK_STEP && now >= frame_start
                                  ? now - frame_start
                                  : 1000000000ull / 60;
+    /* During fast-forward in unlimited-FPS mode, a presented frame can overrun a single sped-up
+     * frame budget while subsequent skipped-draw frames finish quickly. Keep frame_start at
+     * frame_start + frame_ns for minor overruns (<= 150 ms) so those skipped frames catch back
+     * up to the requested fast-forward speed instead of discarding the overrun. In audio mode,
+     * preserve up to ~2 s (120 fields) of catch-up debt across transient stalls. */
+    uint64_t next_start = now;
+    if (audio && started && now > frame_start + frame_ns &&
+        (now - (frame_start + frame_ns)) <= 120ull * field_ns) {
+        next_start = frame_start + frame_ns;
+    } else if (!audio && mode != ZRT_CLOCK_STEP && speed > ZRT_SPEED_NORMAL && started &&
+               now > frame_start + frame_ns && (now - (frame_start + frame_ns)) <= 150000000ull) {
+        next_start = frame_start + frame_ns;
+    }
     {
         std::lock_guard<std::mutex> lock(g_clock.mutex);
+        if (tick) {
+            const uint64_t frame_ns_raw = static_cast<uint64_t>(fields_per_frame) * raw_field_ns;
+            advance_logic_ns_locked(true, true, false, frame_ns_raw, frame_ns_raw);
+        }
         if (g_clock.mode == mode) {
-            g_clock.frame_start = now;
+            g_clock.frame_start = next_start;
+            g_clock.last_end_ns = wall_now;
             g_clock.started = true;
         }
     }

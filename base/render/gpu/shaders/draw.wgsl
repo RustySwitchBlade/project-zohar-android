@@ -2,18 +2,50 @@
 // alpha test and fog. Alpha values are on the original scale: 128 is 1.0.
 
 struct Draw {
-    target_size: vec4f,   // width, height, pixel centre offset, point sampling bias in texels
-    fog_color: vec4f,     // rgb, and FIX / 128 in a
-    modes: vec4u,         // texture function, texture alpha flag, alpha test, alpha reference
-    flags: vec4u,         // textured (2: a target, alpha 1.0 is 128), fog, z: bit 0 invert alpha test, bits 1..2 cutout alpha AA, w: premultiply (bits 0..1), bit 2 whole levels, bit 3 HDR unclamped, bit 4 PBR, bit 5 normal map, bit 6 pbr_rmh map, bits 8..31 RGB luminance weights
-    space: vec4f,         // target pixels per unit of the drawing space in x and y (1 when they are the same), point sampling bias in texels in x and y for such a target
-    light: vec4u,         // the draw's lighting record in x (lighting.wgsl), read only by the programs that light each pixel; the blend's part in y (blend_part); the second layer's lighting record + 1 in z (0 for none); the share of the surface's reflection strip in w (reflect_of)
-    second_modes: vec4u,  // the second layer's texture function, texture alpha flag, alpha test and alpha reference
-    second_flags: vec4u,  // the second layer: textured in x, fog in y, z: premultiply in bits 0..1 (1 by alpha, 2 by FIX), bit 2 whole levels rounded down, bits 3..4 blend mode (0 add, 1 normal, 2 fixed); 1 in w when its alpha replaces the first layer's
-    second_fix: vec4f,    // the second layer's FIX / 128 in x, and the bias of its point sampling as target_size.w and space.zw give the first's
-    second_fog: vec4f,    // the second layer's fog color
+    target_space: vec4f,  // target width, target height, space_x, space_y
+    bias: vec4f,          // layer 1 point sampling bias (xy), layer 2 point sampling bias (zw), in texels
     levels: vec4f,        // a texture with smaller levels (ZrGpuTextureLevels): k, scale, the highest level (negative: the nearest level; 0: level 0 alone, or the card's level when w is negative), the factor on q; for the card's level (w -1): the bias in x and the card's level where the levels start in y
+    light: vec4u,         // the draw's lighting record in x (lighting.wgsl), read only by the programs that light each pixel; the blend's part in y (blend_part); the second layer's lighting record + 1 in z (0 for none); the share of the surface's reflection strip in w (reflect_of) and contact ID in high 16 bits
+    packed0: vec4u,       // x: layer 1 packed modes+flags_lo; y: layer 1 flags_w (premultiply, whole, hdr, pbr, normal/rmh, luma); z: layer 1 fog_rgb (bits 0..23) + fix (bits 24..31); w: layer 2 packed modes+flags
+    packed1: vec4u,       // x: layer 2 fog_rgb (bits 0..23) + fix (bits 24..31); yzw: reserved
 }
+
+fn draw_tfx() -> u32 { return draw.packed0.x & 3u; }
+fn draw_tcc() -> u32 { return (draw.packed0.x >> 2u) & 1u; }
+fn draw_alpha_test() -> u32 { return (draw.packed0.x >> 3u) & 7u; }
+fn draw_textured() -> u32 { return (draw.packed0.x >> 6u) & 3u; }
+fn draw_alpha_ref() -> u32 { return (draw.packed0.x >> 8u) & 255u; }
+fn draw_fog_on() -> bool { return (draw.packed0.x & (1u << 16u)) != 0u; }
+fn draw_atest_invert() -> bool { return (draw.packed0.x & (1u << 17u)) != 0u; }
+fn draw_alpha_aa() -> u32 { return (draw.packed0.x >> 18u) & 3u; }
+fn draw_rmh_flags() -> u32 { return (draw.packed0.x >> 20u) & 7u; }
+fn draw_sample_filter() -> u32 { return (draw.packed0.x >> 23u) & 3u; }
+fn draw_modes() -> vec4u { return vec4u(draw_tfx(), draw_tcc(), draw_alpha_test(), draw_alpha_ref()); }
+fn draw_flags_w() -> u32 { return draw.packed0.y; }
+fn draw_fog_rgb() -> vec3f {
+    let w = draw.packed0.z;
+    return vec3f(f32(w & 255u), f32((w >> 8u) & 255u), f32((w >> 16u) & 255u)) / 255.0;
+}
+fn draw_fix() -> f32 { return f32((draw.packed0.z >> 24u) & 255u) / 128.0; }
+
+fn draw_second_tfx() -> u32 { return draw.packed0.w & 3u; }
+fn draw_second_tcc() -> u32 { return (draw.packed0.w >> 2u) & 1u; }
+fn draw_second_alpha_test() -> u32 { return (draw.packed0.w >> 3u) & 7u; }
+fn draw_second_textured() -> u32 { return (draw.packed0.w >> 6u) & 3u; }
+fn draw_second_alpha_ref() -> u32 { return (draw.packed0.w >> 8u) & 255u; }
+fn draw_second_fog_on() -> bool { return (draw.packed0.w & (1u << 16u)) != 0u; }
+fn draw_second_premultiply() -> u32 { return (draw.packed0.w >> 17u) & 3u; }
+fn draw_second_whole() -> bool { return (draw.packed0.w & (1u << 19u)) != 0u; }
+fn draw_second_blend() -> u32 { return (draw.packed0.w >> 20u) & 3u; }
+fn draw_second_write_alpha() -> bool { return (draw.packed0.w & (1u << 22u)) != 0u; }
+fn draw_second_modes() -> vec4u {
+    return vec4u(draw_second_tfx(), draw_second_tcc(), draw_second_alpha_test(), draw_second_alpha_ref());
+}
+fn draw_second_fog_rgb() -> vec3f {
+    let w = draw.packed1.x;
+    return vec3f(f32(w & 255u), f32((w >> 8u) & 255u), f32((w >> 16u) & 255u)) / 255.0;
+}
+fn draw_second_fix() -> f32 { return f32((draw.packed1.x >> 24u) & 255u) / 128.0; }
 
 // The draw has a second layer (ZrGpuPipelineDesc.second), set when the pipeline is made: the
 // fragment stage adds it over the first layer's color as the target stores it.
@@ -21,7 +53,9 @@ override SECOND_LAYER: bool = false;
 
 // How the card turns a color written to the target into whole levels of 255, which the second layer
 // takes over: 0 the nearest level, 1 the color cut to twelve bits of fraction and halves rounded
-// down. The device finds the rule of its card when it is made (zr_gpu_second_layers_supported).
+// down, 2 the color cut to a half float (eleven significant bits, toward zero) and then the nearest
+// level, for cards whose fragment stage hands its color on as half floats (AMD's with Mesa). The device
+// finds the rule of its card when it is made (zr_gpu_second_layers_supported).
 override LEVEL_RULE: u32 = 0u;
 
 // The draw may discard pixels: its alpha test or the part of its blend (blend_part) leaves some
@@ -46,6 +80,9 @@ fn stored_level(x: vec4f) -> vec4f {
     if (LEVEL_RULE == 1u) {
         return ceil(floor(c * 4096.0) / 4096.0 * 255.0 - 0.5);
     }
+    if (LEVEL_RULE == 2u) {
+        return round(bitcast<vec4f>(bitcast<vec4u>(c) & vec4u(0xFFFFE000u)) * 255.0);
+    }
     return round(c * 255.0);
 }
 
@@ -62,6 +99,7 @@ fn stored_level(x: vec4f) -> vec4f {
 const DRAW_FLAG_PBR: u32 = 16u;
 const DRAW_FLAG_HAS_NORMAL_MAP: u32 = 32u;
 const DRAW_FLAG_HAS_PBR_RMH: u32 = 64u;
+const DRAW_FLAG_NORMAL_MAP_RG: u32 = 128u;
 const PBR_RMH_HAS_ROUGHNESS: u32 = 1u;
 const PBR_RMH_HAS_METALLIC: u32 = 2u;
 const PBR_RMH_HAS_HEIGHT: u32 = 4u;
@@ -132,8 +170,8 @@ fn place_position(position: vec4f) -> vec4f {
     if (position.w == 0.0) {
         // Direct homogeneous clip-space coordinates for a vertex straddling w = 0 (zero dead-zone).
         return vec4f(
-            position.x * draw.space.x / draw.target_size.x * 2.0,
-            -(position.y * draw.space.y / draw.target_size.y * 2.0),
+            position.x * draw.target_space.z / draw.target_space.x * 2.0,
+            -(position.y * draw.target_space.w / draw.target_space.y * 2.0),
             position.z / 16777216.0,
             0.0,
         );
@@ -141,9 +179,9 @@ fn place_position(position: vec4f) -> vec4f {
     // The drawing space's point x lands on target pixel x * scale: a target pixel k samples the
     // drawing space at k / scale, so at one pixel per unit the samples lie on whole units as the
     // original's did, and a larger target samples between them.
-    let px = position.x * draw.space.x + draw.target_size.z;
-    let py = position.y * draw.space.y + draw.target_size.z;
-    let ndc = vec2f(px / draw.target_size.x * 2.0 - 1.0, 1.0 - py / draw.target_size.y * 2.0);
+    let px = position.x * draw.target_space.z + 0.5;
+    let py = position.y * draw.target_space.w + 0.5;
+    let ndc = vec2f(px / draw.target_space.x * 2.0 - 1.0, 1.0 - py / draw.target_space.y * 2.0);
     // Dividing by a power of two keeps every 24-bit depth value exact.
     let depth = position.z / 16777216.0;
     let w = 1.0 / position.w;
@@ -210,8 +248,8 @@ fn outputs_of(placed: VertexOut, surface: SurfaceIn) -> VertexOutputs {
     out.previous = vec4f(0.0);
     if (surface.previous.z > 0.0) {
         let w = 1.0 / surface.previous.z;
-        let px = surface.previous.x * draw.space.x + draw.target_size.z;
-        let py = surface.previous.y * draw.space.y + draw.target_size.z;
+        let px = surface.previous.x * draw.target_space.z + 0.5;
+        let py = surface.previous.y * draw.target_space.w + 0.5;
         out.previous = vec4f(px * w, py * w, w, 1.0);
     }
     out.world = surface.world;
@@ -364,9 +402,13 @@ fn perturb_world_normal(base_n: vec3f, tbn: mat3x3f, uv: vec2f, duv_dx: vec2f, d
     if (!(base_sq > 1e-12)) {
         return base_n;
     }
-    if ((draw.flags.w & DRAW_FLAG_HAS_NORMAL_MAP) != 0u && draw.flags.x != 0u) {
-        let sample_n = textureSampleGrad(normal_tex, samp, uv, duv_dx, duv_dy).xyz;
-        let tn_raw = sample_n * 2.0 - 1.0;
+    if ((draw_flags_w() & DRAW_FLAG_HAS_NORMAL_MAP) != 0u && draw_textured() != 0u) {
+        let sample_n = textureSampleGrad(normal_tex, samp, uv, duv_dx, duv_dy);
+        var tn_raw = sample_n.xyz * 2.0 - 1.0;
+        if ((draw_flags_w() & DRAW_FLAG_NORMAL_MAP_RG) != 0u) {
+            let xy = sample_n.xy * 2.0 - 1.0;
+            tn_raw = vec3f(xy, sqrt(max(1.0 - dot(xy, xy), 0.0)));
+        }
         let tn_sq = dot(tn_raw, tn_raw);
         if (tn_sq > 1e-4 && (dot(tbn[0], tbn[0]) > 1e-6 || dot(tbn[1], tbn[1]) > 1e-6)) {
             let tn = tn_raw * inverseSqrt(tn_sq);
@@ -458,25 +500,172 @@ fn sample_texel_grad(uv: vec2f, q: f32, dx: vec2f, dy: vec2f) -> vec4f {
     return textureSampleGrad(tex, samp, uv, dx, dy);
 }
 
+// Mitchell-Netravali cubic weight (B = 1/3, C = 1/3): balanced sharpness without ringing.
+fn mitchell_weight(x_in: f32) -> f32 {
+    let x = abs(x_in);
+    let x2 = x * x;
+    let x3 = x2 * x;
+    if (x < 1.0) {
+        return (7.0 * x3 - 12.0 * x2 + 16.0 / 3.0) / 6.0;
+    }
+    if (x < 2.0) {
+        return ((-7.0 / 3.0) * x3 + 12.0 * x2 - 20.0 * x + 32.0 / 3.0) / 6.0;
+    }
+    return 0.0;
+}
+
+// Lanczos-3 sinc weight.
+fn lanczos3_weight(x_in: f32) -> f32 {
+    let x = abs(x_in);
+    if (x < 1e-4) {
+        return 1.0;
+    }
+    if (x >= 3.0) {
+        return 0.0;
+    }
+    let px = 3.14159265 * x;
+    return (sin(px) * sin(px / 3.0)) / (px * px / 3.0);
+}
+
+// 4x4 Mitchell-Netravali bicubic filter on level 0 of tex (RGB clamped to [0, 1], bilinear alpha).
+fn sample_bicubic_texel(uv: vec2f) -> vec4f {
+    let dims = vec2f(textureDimensions(tex, 0));
+    let last = vec2i(dims) - vec2i(1);
+    let p = uv * dims - vec2f(0.5);
+    let base = vec2i(floor(p));
+    let f = p - vec2f(base);
+    let wx = array<f32, 4>(
+        mitchell_weight(f.x + 1.0),
+        mitchell_weight(f.x),
+        mitchell_weight(f.x - 1.0),
+        mitchell_weight(f.x - 2.0),
+    );
+    let wy = array<f32, 4>(
+        mitchell_weight(f.y + 1.0),
+        mitchell_weight(f.y),
+        mitchell_weight(f.y - 1.0),
+        mitchell_weight(f.y - 2.0),
+    );
+    var rgb_sum = vec3f(0.0);
+    var w_sum = 0.0;
+    var a00 = 0.0;
+    var a10 = 0.0;
+    var a01 = 0.0;
+    var a11 = 0.0;
+    for (var j = 0; j < 4; j = j + 1) {
+        let py = clamp(base.y + j - 1, 0, last.y);
+        let wyj = wy[j];
+        var row_rgb = vec3f(0.0);
+        var row_w = 0.0;
+        for (var i = 0; i < 4; i = i + 1) {
+            let px = clamp(base.x + i - 1, 0, last.x);
+            let t = textureLoad(tex, vec2i(px, py), 0);
+            let wxi = wx[i];
+            row_rgb = row_rgb + t.rgb * wxi;
+            row_w = row_w + wxi;
+            if (j == 1 && i == 1) { a00 = t.a; }
+            if (j == 1 && i == 2) { a10 = t.a; }
+            if (j == 2 && i == 1) { a01 = t.a; }
+            if (j == 2 && i == 2) { a11 = t.a; }
+        }
+        rgb_sum = rgb_sum + row_rgb * wyj;
+        w_sum = w_sum + row_w * wyj;
+    }
+    let alpha = mix(mix(a00, a10, f.x), mix(a01, a11, f.x), f.y);
+    return vec4f(clamp(rgb_sum / max(w_sum, 1e-6), vec3f(0.0), vec3f(1.0)), alpha);
+}
+
+// 6x6 Lanczos-3 filter on level 0 of tex with anti-ringing clamp to the central 2x2 neighbourhood.
+fn sample_lanczos3_texel(uv: vec2f) -> vec4f {
+    let dims = vec2f(textureDimensions(tex, 0));
+    let last = vec2i(dims) - vec2i(1);
+    let p = uv * dims - vec2f(0.5);
+    let base = vec2i(floor(p));
+    let f = p - vec2f(base);
+    let wx = array<f32, 6>(
+        lanczos3_weight(f.x + 2.0),
+        lanczos3_weight(f.x + 1.0),
+        lanczos3_weight(f.x),
+        lanczos3_weight(f.x - 1.0),
+        lanczos3_weight(f.x - 2.0),
+        lanczos3_weight(f.x - 3.0),
+    );
+    let wy = array<f32, 6>(
+        lanczos3_weight(f.y + 2.0),
+        lanczos3_weight(f.y + 1.0),
+        lanczos3_weight(f.y),
+        lanczos3_weight(f.y - 1.0),
+        lanczos3_weight(f.y - 2.0),
+        lanczos3_weight(f.y - 3.0),
+    );
+    var rgb_sum = vec3f(0.0);
+    var w_sum = 0.0;
+    var lo = vec3f(1e9);
+    var hi = vec3f(-1e9);
+    var a00 = 0.0;
+    var a10 = 0.0;
+    var a01 = 0.0;
+    var a11 = 0.0;
+    for (var j = 0; j < 6; j = j + 1) {
+        let py = clamp(base.y + j - 2, 0, last.y);
+        let wyj = wy[j];
+        var row_rgb = vec3f(0.0);
+        var row_w = 0.0;
+        for (var i = 0; i < 6; i = i + 1) {
+            let px = clamp(base.x + i - 2, 0, last.x);
+            let t = textureLoad(tex, vec2i(px, py), 0);
+            let wxi = wx[i];
+            row_rgb = row_rgb + t.rgb * wxi;
+            row_w = row_w + wxi;
+            if ((j == 2 || j == 3) && (i == 2 || i == 3)) {
+                lo = min(lo, t.rgb);
+                hi = max(hi, t.rgb);
+                if (j == 2 && i == 2) { a00 = t.a; }
+                if (j == 2 && i == 3) { a10 = t.a; }
+                if (j == 3 && i == 2) { a01 = t.a; }
+                if (j == 3 && i == 3) { a11 = t.a; }
+            }
+        }
+        rgb_sum = rgb_sum + row_rgb * wyj;
+        w_sum = w_sum + row_w * wyj;
+    }
+    let alpha = mix(mix(a00, a10, f.x), mix(a01, a11, f.x), f.y);
+    return vec4f(clamp(rgb_sum / max(w_sum, 1e-6), lo, hi), alpha);
+}
+
 // The texel draw_color samples (skipped when the draw is untextured).
 fn texel_of(uv: vec2f, q: f32) -> vec4f {
-    if (draw.flags.x == 0u) {
+    if (draw_textured() == 0u) {
         return vec4f(1.0);
     }
     var uvc = uv;
-    if (draw.target_size.w != 0.0 || draw.space.z != 0.0 || draw.space.w != 0.0) {
-        uvc = uv + (vec2f(draw.target_size.w) + draw.space.zw) / vec2f(textureDimensions(tex));
+    if (draw.bias.x != 0.0 || draw.bias.y != 0.0) {
+        uvc = uv + draw.bias.xy / vec2f(textureDimensions(tex));
+    }
+    let sf = draw_sample_filter();
+    if (sf == 1u) {
+        return sample_bicubic_texel(uvc);
+    }
+    if (sf == 2u) {
+        return sample_lanczos3_texel(uvc);
     }
     return sample_texel(uvc, q);
 }
 
 fn texel_of_grad(uv: vec2f, q: f32, dx: vec2f, dy: vec2f) -> vec4f {
-    if (draw.flags.x == 0u) {
+    if (draw_textured() == 0u) {
         return vec4f(1.0);
     }
     var uvc = uv;
-    if (draw.target_size.w != 0.0 || draw.space.z != 0.0 || draw.space.w != 0.0) {
-        uvc = uv + (vec2f(draw.target_size.w) + draw.space.zw) / vec2f(textureDimensions(tex));
+    if (draw.bias.x != 0.0 || draw.bias.y != 0.0) {
+        uvc = uv + draw.bias.xy / vec2f(textureDimensions(tex));
+    }
+    let sf = draw_sample_filter();
+    if (sf == 1u) {
+        return sample_bicubic_texel(uvc);
+    }
+    if (sf == 2u) {
+        return sample_lanczos3_texel(uvc);
     }
     return sample_texel_grad(uvc, q, dx, dy);
 }
@@ -494,16 +683,16 @@ fn base_color_of(in: VertexOutputs, texel: vec4f) -> vec4f {
 // vertices' color before light (ZrGpuSurface.base_color); the top of each range without fog, the
 // bottom under fog alone.
 fn surface_class(base: vec4f, in: VertexOutputs) -> vec4f {
-    let kept = select(1.0, clamp(in.fog, 0.0, 1.0), draw.flags.y != 0u);
+    let kept = select(1.0, clamp(in.fog, 0.0, 1.0), draw_fog_on());
     return vec4f(base.rgb, select(0.3, 0.8, in.base.a > 0.5) + 0.2 * kept);
 }
 
 // base_color_of with the color before light given, cf on the scale 0 to 255.
 fn base_color_from(cf: vec3f, texel: vec4f) -> vec4f {
     var rgb = cf;
-    if (draw.flags.x != 0u) {
+    if (draw_textured() != 0u) {
         let ct = texel.rgb * 255.0;
-        if (draw.modes.x == 1u) {
+        if (draw_tfx() == 1u) {
             rgb = ct;
         } else {
             rgb = min(ct * cf / 128.0, vec3f(255.0));
@@ -538,9 +727,11 @@ struct DrawSurface {
 
 fn draw_prepare_surface(in: VertexOutputs, dpdx_w: vec3f, dpdy_w: vec3f, duv_dx: vec2f, duv_dy: vec2f,
                         dz_dx: f32, dz_dy: f32, facing: vec3f) -> DrawSurface {
-    let has_rmh = (draw.flags.w & DRAW_FLAG_HAS_PBR_RMH) != 0u && draw.flags.x != 0u;
-    let has_norm = (draw.flags.w & DRAW_FLAG_HAS_NORMAL_MAP) != 0u && draw.flags.x != 0u;
-    let pbr = (draw.flags.w & DRAW_FLAG_PBR) != 0u;
+    let fw = draw_flags_w();
+    let tex_flag = draw_textured();
+    let has_rmh = (fw & DRAW_FLAG_HAS_PBR_RMH) != 0u && tex_flag != 0u;
+    let has_norm = (fw & DRAW_FLAG_HAS_NORMAL_MAP) != 0u && tex_flag != 0u;
+    let pbr = (fw & DRAW_FLAG_PBR) != 0u;
     let base_n = surface_world_normal(in, facing);
     if (!has_rmh && !has_norm) {
         var roughness = 0.0;
@@ -561,7 +752,8 @@ fn draw_prepare_surface(in: VertexOutputs, dpdx_w: vec3f, dpdy_w: vec3f, duv_dx:
     var texel: vec4f;
     if (has_rmh) {
         rmh = textureSampleGrad(pbr_rmh_tex, samp, uv, duv_dx, duv_dy);
-        rmh_flags = u32(round(rmh.a * 255.0));
+        let u_rmh_flags = draw_rmh_flags();
+        rmh_flags = select(u32(round(rmh.a * 255.0)), u_rmh_flags, u_rmh_flags != 0u);
         if ((rmh_flags & PBR_RMH_HAS_HEIGHT) != 0u && dot(base_n, base_n) > 1e-12) {
             let view_dir = approx_view_dir(dpdx_w, dpdy_w, dz_dx, dz_dy, base_n);
             uv = pom_uv(uv, view_dir, tbn, duv_dx, duv_dy);
@@ -617,7 +809,7 @@ fn blend_part_keep(rgb: vec3f, alpha: f32, alpha_whole: f32, shade: vec3f) -> ve
     if ((part & 8u) == 0u) {
         return vec4f(rgb * shade / 255.0, min(alpha / 128.0, 1.0));
     }
-    let factor = select(alpha_whole / 128.0, draw.fog_color.a, (part & 4u) != 0u);
+    let factor = select(alpha_whole / 128.0, draw_fix(), (part & 4u) != 0u);
     let p = part_half(part, 8u) * factor + part_half(part, 12u);
     let q = part_half(part, 16u) * factor + part_half(part, 20u);
     let s = clamp(p * (rgb * shade / 255.0) + vec3f(q), vec3f(0.0), vec3f(1.0));
@@ -626,7 +818,7 @@ fn blend_part_keep(rgb: vec3f, alpha: f32, alpha_whole: f32, shade: vec3f) -> ve
 
 fn blend_part(rgb: vec3f, alpha: f32, alpha_whole: f32, shade: vec3f) -> vec4f {
     let part = draw.light.y;
-    let factor = select(alpha_whole / 128.0, draw.fog_color.a, (part & 4u) != 0u);
+    let factor = select(alpha_whole / 128.0, draw_fix(), (part & 4u) != 0u);
     if (DISCARDS && (part & 3u) != 0u && (factor > 1.0) != ((part & 3u) == 2u)) {
         discard;
     }
@@ -742,16 +934,17 @@ fn discard_check_early(in_alpha: f32, texel: vec4f) {
     if (!DISCARDS) {
         return;
     }
-    let whole = (draw.flags.w & 4u) != 0u;
+    let whole = (draw_flags_w() & 4u) != 0u;
+    let tex_flag = draw_textured();
     var af = in_alpha * 255.0;
-    var at = select(texel.a * 255.0, texel.a * 128.0, draw.flags.x == 2u);
+    var at = select(texel.a * 255.0, texel.a * 128.0, tex_flag == 2u);
     if (whole) {
         af = floor(af + 0.5);
         at = floor(at + 0.5);
     }
     var alpha = af;
-    if (draw.flags.x != 0u && draw.modes.y != 0u) {
-        switch draw.modes.x {
+    if (tex_flag != 0u && draw_tcc() != 0u) {
+        switch draw_tfx() {
             case 0u: {
                 alpha = min(at * af / 128.0, 255.0);
                 if (whole) {
@@ -764,12 +957,12 @@ fn discard_check_early(in_alpha: f32, texel: vec4f) {
         }
     }
     let alpha_whole = floor(alpha + 0.5);
-    let passes = alpha_passes(draw.modes.z, alpha_whole, f32(draw.modes.w));
-    if (passes == ((draw.flags.z & 1u) != 0u)) {
+    let passes = alpha_passes(draw_alpha_test(), alpha_whole, f32(draw_alpha_ref()));
+    if (passes == draw_atest_invert()) {
         discard;
     }
     let part = draw.light.y;
-    let factor = select(alpha_whole / 128.0, draw.fog_color.a, (part & 4u) != 0u);
+    let factor = select(alpha_whole / 128.0, draw_fix(), (part & 4u) != 0u);
     if ((part & 3u) != 0u && (factor > 1.0) != ((part & 3u) == 2u)) {
         discard;
     }
@@ -780,22 +973,24 @@ fn discard_check_early(in_alpha: f32, texel: vec4f) {
 // occlusion_sample) runs only for pixels that survive this stage.
 fn prepare_layered_texel(in: VertexOut, texel: vec4f) -> LayeredStage {
     var texel2 = vec4f(0.0);
-    if (SECOND_LAYER && draw.second_flags.x != 0u) {
+    if (SECOND_LAYER && draw_second_textured() != 0u) {
         var uv2 = in.uv2;
-        if (draw.second_fix.y != 0.0 || draw.second_fix.z != 0.0 || draw.second_fix.w != 0.0) {
-            uv2 = uv2 + (vec2f(draw.second_fix.y) + draw.second_fix.zw) / vec2f(textureDimensions(tex2));
+        if (draw.bias.z != 0.0 || draw.bias.w != 0.0) {
+            uv2 = uv2 + draw.bias.zw / vec2f(textureDimensions(tex2));
         }
         texel2 = textureSample(tex2, samp2, uv2);
     }
     // Vertex color and texel alpha as 0..255 values.
     let cf = in.color.rgb * 255.0;
     // A target stores the original's alpha 128 as 1.0, an image stores the byte itself.
-    let at = select(texel.a * 255.0, texel.a * 128.0, draw.flags.x == 2u);
-    let whole = (draw.flags.w & 4u) != 0u;
-    let hdr = (draw.flags.w & 8u) != 0u;
+    let tex_flag = draw_textured();
+    let flags_w = draw_flags_w();
+    let at = select(texel.a * 255.0, texel.a * 128.0, tex_flag == 2u);
+    let whole = (flags_w & 4u) != 0u;
+    let hdr = (flags_w & 8u) != 0u;
     var ct = texel.rgb * 255.0;
-    let luma_packed = draw.flags.w >> 8u;
-    if (luma_packed != 0u && draw.flags.x != 0u) {
+    let luma_packed = flags_w >> 8u;
+    if (luma_packed != 0u && tex_flag != 0u) {
         let w = vec3f(f32(luma_packed & 255u), f32((luma_packed >> 8u) & 255u), f32((luma_packed >> 16u) & 255u));
         if (whole) {
             let terms = floor(floor(ct + 0.5) * w / 128.0);
@@ -804,12 +999,13 @@ fn prepare_layered_texel(in: VertexOut, texel: vec4f) -> LayeredStage {
             ct = vec3f(min(dot(ct, w) / 128.0, 255.0));
         }
     }
-    var layer = layer_color(cf, in.color.a * 255.0, ct, at, draw.flags.x != 0u, draw.modes,
-                            draw.flags.y != 0u, in.fog, draw.fog_color.rgb, whole, hdr);
-    let alpha_aa = (draw.flags.z >> 1u) & 3u;
+    let modes = draw_modes();
+    var layer = layer_color(cf, in.color.a * 255.0, ct, at, tex_flag != 0u, modes,
+                            draw_fog_on(), in.fog, draw_fog_rgb(), whole, hdr);
+    let alpha_aa = draw_alpha_aa();
     if (alpha_aa != 0u) {
         let fw = fwidth(layer.alpha);
-        let threshold = select(max(f32(draw.modes.w) - 0.5, 0.0), f32(draw.modes.w) + 0.5, draw.modes.z == 6u);
+        let threshold = select(max(f32(modes.w) - 0.5, 0.0), f32(modes.w) + 0.5, modes.z == 6u);
         if (fw > 1e-4) {
             if (alpha_aa == 2u) {
                 if (threshold < 120.0) {
@@ -832,17 +1028,18 @@ fn prepare_layered_texel(in: VertexOut, texel: vec4f) -> LayeredStage {
             }
         }
     }
-    if (DISCARDS && layer.passes == ((draw.flags.z & 1u) != 0u)) {
+    if (DISCARDS && layer.passes == draw_atest_invert()) {
         discard;
     }
     let part = draw.light.y;
-    let factor = select(layer.alpha_whole / 128.0, draw.fog_color.a, (part & 4u) != 0u);
+    let fix = draw_fix();
+    let factor = select(layer.alpha_whole / 128.0, fix, (part & 4u) != 0u);
     if (DISCARDS && (part & 3u) != 0u && (factor > 1.0) != ((part & 3u) == 2u)) {
         discard;
     }
     var rgb = layer.rgb;
     if ((part & 8u) == 0u) {
-        rgb = premultiplied(layer.rgb, layer.alpha, draw.flags.w & 3u, draw.fog_color.a, whole, hdr);
+        rgb = premultiplied(layer.rgb, layer.alpha, flags_w & 3u, fix, whole, hdr);
     }
     return LayeredStage(rgb, layer.alpha, layer.alpha_whole, texel2);
 }
@@ -893,27 +1090,31 @@ fn layered_color(in: VertexOut, shade: vec3f, shade2: vec3f) -> vec4f {
 // draw wrote gives. Both are taken in whole levels by the card's rule, and the result is a whole
 // level, which the target stores as it is.
 fn with_second(first: vec4f, in: VertexOut, texel: vec4f, shade: vec3f) -> vec4f {
-    let hdr = (draw.flags.w & 8u) != 0u;
-    let whole = (draw.second_flags.z & 4u) != 0u;
-    let layer = layer_color(in.color2.rgb * 255.0, in.color2.a * 255.0, texel.rgb * 255.0, texel.a * 255.0,
-                            draw.second_flags.x != 0u, draw.second_modes, draw.second_flags.y != 0u, in.fog2,
-                            draw.second_fog.rgb, whole, hdr);
+    let hdr = (draw_flags_w() & 8u) != 0u;
+    let whole = draw_second_whole();
+    let tex2_flag = draw_second_textured();
+    let at2 = select(texel.a * 255.0, texel.a * 128.0, tex2_flag == 2u);
+    let layer = layer_color(in.color2.rgb * 255.0, in.color2.a * 255.0, texel.rgb * 255.0, at2,
+                            tex2_flag != 0u, draw_second_modes(), draw_second_fog_on(), in.fog2,
+                            draw_second_fog_rgb(), whole, hdr);
+    let blend_mode = draw_second_blend();
+    let write_alpha = draw_second_write_alpha();
+    let fix2 = draw_second_fix();
     if (hdr) {
         let base_rgb = max(first.rgb, vec3f(0.0));
         let base_a = clamp(first.a, 0.0, 1.0);
         if (!layer.passes) {
             return vec4f(base_rgb, base_a);
         }
-        let blend_mode = (draw.second_flags.z >> 3u) & 3u;
         let src_a = min(layer.alpha / 128.0, 1.0);
-        let alpha = select(base_a, src_a, draw.second_flags.w != 0u);
+        let alpha = select(base_a, src_a, write_alpha);
         if (blend_mode == 0u) {
-            let rgb = premultiplied(layer.rgb, layer.alpha, draw.second_flags.z & 3u, draw.second_fix.x, whole, true);
+            let rgb = premultiplied(layer.rgb, layer.alpha, draw_second_premultiply(), fix2, whole, true);
             let added = base_rgb + max(rgb * shade / 255.0, vec3f(0.0));
             return vec4f(added, alpha);
         }
         let src = max(layer.rgb * shade / 255.0, vec3f(0.0));
-        var factor = draw.second_fix.x;
+        var factor = fix2;
         if (blend_mode == 1u) {
             factor = select(src_a, layer.alpha_whole / 128.0, layer.alpha_whole > 128.0);
         }
@@ -923,23 +1124,22 @@ fn with_second(first: vec4f, in: VertexOut, texel: vec4f, shade: vec3f) -> vec4f
     if (!layer.passes) {
         return stored / 255.0;
     }
-    let blend_mode = (draw.second_flags.z >> 3u) & 3u;
     let src_a = min(layer.alpha / 128.0, 1.0);
     if (blend_mode == 0u) {
-        let rgb = premultiplied(layer.rgb, layer.alpha, draw.second_flags.z & 3u, draw.second_fix.x, whole, false);
+        let rgb = premultiplied(layer.rgb, layer.alpha, draw_second_premultiply(), fix2, whole, false);
         let source = stored_level(vec4f(rgb * shade / 255.0, src_a));
         let added = min(stored.rgb + source.rgb, vec3f(255.0));
-        let alpha = select(stored.a, source.a, draw.second_flags.w != 0u);
+        let alpha = select(stored.a, source.a, write_alpha);
         return vec4f(added, alpha) / 255.0;
     }
     let dst = stored.rgb / 255.0;
     let src = clamp(layer.rgb * shade / 255.0, vec3f(0.0), vec3f(1.0));
-    var factor = draw.second_fix.x;
+    var factor = fix2;
     if (blend_mode == 1u) {
         factor = select(src_a, layer.alpha_whole / 128.0, layer.alpha_whole > 128.0);
     }
     let blended = stored_level(vec4f(mix(dst, src, factor), src_a));
-    let alpha = select(stored.a, blended.a, draw.second_flags.w != 0u);
+    let alpha = select(stored.a, blended.a, write_alpha);
     return vec4f(blended.rgb, alpha) / 255.0;
 }
 

@@ -1,10 +1,13 @@
 /* Renders small scenes without a window and checks pixels against values computed here.
- * The backend comes from the first extra argument: default or vulkan. */
+ * The backend comes from the first extra argument: default, vulkan or dx12. */
 #include "zohar/zlog.h"
+#include "zohar/zr.h"
 #include "zohar/zr_gpu.h"
 #include "zohar/zr_scene.h"
 #include "ztest.h"
 
+#include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -78,10 +81,408 @@ static ZrGpuDrawParams default_params() {
     return p;
 }
 
+/* A frame of a session drawn on device d: surfaces that write the extra outputs of set from their
+ * vertices, dithered as a scene's with the dither on, then draws in a pass without outputs, each
+ * lit and not, with a second layer and without (where the device draws those), with every pixel
+ * passing and with an alpha test that drops some, in fixed states other than those of
+ * zr_gpu_warm_draw_programs. Also takes the pipelines of the translucent draws that read the
+ * occlusion, of the soft particles and of a depth prepass. Returns the picture. */
+static std::vector<uint8_t> session_frame(ZrGpuDevice *d, int set, bool lit, bool second) {
+    ZrGpuTexture *target =
+        zr_gpu_texture_create(d, W, H, ZR_GPU_FORMAT_RGBA8, ZR_GPU_USAGE_TARGET | ZR_GPU_USAGE_COPY_SOURCE);
+    ZrGpuTexture *z = zr_gpu_texture_create(d, W, H, ZR_GPU_FORMAT_DEPTH24_STENCIL8, ZR_GPU_USAGE_TARGET);
+    ZrGpuTexture *outs[ZR_GPU_OUTPUT_KINDS] = {};
+    for (int k = 0; k < ZR_GPU_OUTPUT_KINDS; k++)
+        if (set & (1 << k))
+            outs[k] = zr_gpu_texture_create(d, W, H, zr_gpu_output_format(k), ZR_GPU_USAGE_TARGET);
+    ZrGpuLighting record = {};
+    record.program = ZR_GPU_LIGHT_PROGRAM_SHADE;
+    for (int c = 0; c < 3; c++)
+        record.material[c] = 1.0f;
+    const uint32_t lighting = lit ? zr_gpu_lighting(d, &record, 1) + 1 : 0;
+    ZrGpuDrawParams all_pass = default_params();
+    all_pass.second.alpha_test = ZR_ATEST_ALWAYS;
+    all_pass.second.fix = 64;
+    all_pass.second.blend = ZR_SECOND_BLEND_ADD;
+    /* The quads' alpha is 128 at two corners and 96 at the others: the test drops a part of each. */
+    ZrGpuDrawParams tested = all_pass;
+    tested.alpha_test = ZR_ATEST_GEQUAL;
+    tested.alpha_ref = 112;
+    int at = 0;
+    auto put = [&](const ZrGpuPipelineDesc &desc, const ZrGpuDrawParams &params) {
+        std::vector<ZrGpuVertex> v, v2;
+        const float x = static_cast<float>(at % 8) * 8.0f, y = static_cast<float>(at / 8) * 8.0f;
+        quad(v, x, y, x + 12.0f, y + 12.0f, 1000000u + 100000u * static_cast<uint32_t>(at),
+             static_cast<uint8_t>(40 + at * 7), 128, static_cast<uint8_t>(200 - at * 5), 128);
+        quad(v2, x, y, x + 12.0f, y + 12.0f, 0, 30, 60, 90, 128);
+        v[0].a = v[1].a = 96;
+        std::vector<ZrGpuSurface> surface(v.size());
+        for (ZrGpuSurface &s : surface) {
+            s.normal[2] = 32767;
+            s.base_color[0] = s.base_color[1] = s.base_color[2] = 128;
+        }
+        ZrGpuDrawParams p = params;
+        p.lighting = desc.lighting ? lighting : 0;
+        const uint32_t first = zr_gpu_vertices(d, v.data(), static_cast<uint32_t>(v.size()));
+        zr_gpu_vertex_surface(d, first, surface.data(), static_cast<uint32_t>(surface.size()));
+        if (desc.second)
+            zr_gpu_second_vertices(d, first, v2.data(), static_cast<uint32_t>(v2.size()));
+        zr_gpu_draw(d, zr_gpu_pipeline_get(d, &desc), nullptr, 0, first, static_cast<uint32_t>(v.size()), &p);
+        at++;
+    };
+    ZrGpuClear clear = {true, true, true, 0.1f, 0.2f, 0.3f, 1.0f, 0, 0, true};
+    zr_gpu_pass_begin_outputs(d, target, outs, z, &clear);
+    for (int s = 0; s <= (second ? 1 : 0); s++)
+        for (int l = 0; l <= (lit ? 1 : 0); l++) {
+            ZrGpuPipelineDesc surface = base_desc();
+            surface.depth_test = ZR_DEPTH_GREATER;
+            surface.depth_write = 1;
+            surface.mask_write = ZR_MASK_WRITE_SET;
+            surface.outputs = surface.output_write = static_cast<uint8_t>(set);
+            surface.output_source = ZR_GPU_OUTPUT_VERTEX;
+            surface.lighting = static_cast<uint8_t>(l);
+            surface.second = static_cast<uint8_t>(s);
+            surface.dither = 1;
+            put(surface, all_pass);
+            put(surface, tested);
+        }
+    if (set) {
+        /* Draws of the pass that write the depth and zero to the outputs: one of the scene,
+         * dithered, and a 2D one. */
+        ZrGpuPipelineDesc zero = base_desc();
+        zero.depth_test = ZR_DEPTH_GREATER;
+        zero.depth_write = 1;
+        zero.outputs = zero.output_write = static_cast<uint8_t>(set);
+        zero.output_source = ZR_GPU_OUTPUT_ZERO;
+        put(zero, all_pass);
+        zero.dither = 1;
+        put(zero, all_pass);
+    }
+    zr_gpu_pass_end(d);
+    ZrGpuClear keep = {};
+    zr_gpu_pass_begin(d, target, z, &keep);
+    for (int s = 0; s <= (second ? 1 : 0); s++)
+        for (int l = 0; l <= (lit ? 1 : 0); l++) {
+            ZrGpuPipelineDesc blended = base_desc();
+            blended.depth_test = ZR_DEPTH_GEQUAL;
+            blended.blend_enable = 1;
+            blended.blend_a = ZR_SEL_CS;
+            blended.blend_b = ZR_SEL_CD;
+            blended.blend_c = ZR_SEL_FIX;
+            blended.blend_d = ZR_SEL_CD;
+            blended.lighting = static_cast<uint8_t>(l);
+            blended.second = static_cast<uint8_t>(s);
+            put(blended, all_pass);
+            put(blended, tested);
+        }
+    zr_gpu_pass_end(d);
+    for (int l = 0; l <= (lit ? 1 : 0); l++) {
+        ZrGpuPipelineDesc occluded = base_desc();
+        occluded.depth_test = ZR_DEPTH_GREATER;
+        occluded.blend_enable = 1;
+        occluded.blend_c = ZR_SEL_FIX;
+        occluded.blend_b = ZR_SEL_CD;
+        occluded.blend_d = ZR_SEL_CD;
+        occluded.lighting = static_cast<uint8_t>(l);
+        occluded.occlude = 1;
+        zr_gpu_pipeline_get(d, &occluded);
+    }
+    ZrGpuPipelineDesc soft = base_desc();
+    soft.depth_test = ZR_DEPTH_GREATER;
+    soft.blend_enable = 1;
+    soft.blend_b = ZR_SEL_CD;
+    soft.blend_d = ZR_SEL_CD;
+    soft.soft_particle = 1;
+    zr_gpu_pipeline_get(d, &soft);
+    ZrGpuPipelineDesc prepass = {};
+    prepass.depth_only = 1;
+    prepass.depth_test = ZR_DEPTH_GREATER;
+    prepass.depth_write = 1;
+    prepass.topology = ZR_TOPOLOGY_LINES;
+    zr_gpu_pipeline_get(d, &prepass);
+    std::vector<uint8_t> picture(W * H * 4);
+    ZTEST_CHECK_EQ(zr_gpu_read(d, target, 0, 0, W, H, picture.data()), Z_OK);
+    for (ZrGpuTexture *t : outs)
+        if (t)
+            zr_gpu_texture_destroy(d, t);
+    zr_gpu_texture_destroy(d, z);
+    zr_gpu_texture_destroy(d, target);
+    return picture;
+}
+
+/* ---- The warm-up of the draw programs: after it, a session's frame in other fixed states builds
+ * no program (the compile that makes a frame wait where the library keeps programs, Direct3D 12),
+ * while the same frame on a device without it builds some, and both draw the same picture ---- */
+static void warm_up_check(int preference) {
+    ZrGpuDevice *cold = zr_gpu_create(nullptr, 0, 0, preference);
+    ZrGpuDevice *warm = zr_gpu_create(nullptr, 0, 0, preference);
+    ZTEST_CHECK(cold && warm);
+    if (!cold || !warm) {
+        zr_gpu_destroy(cold);
+        zr_gpu_destroy(warm);
+        return;
+    }
+    /* The sets of extra outputs of a session's scene passes: one for the frames none of whose
+     * surfaces reflects, a larger one for the others. */
+    const int set = (1 << ZR_GPU_OUTPUT_BASE_COLOR) | (1 << ZR_GPU_OUTPUT_MOTION);
+    const int larger = set | (1 << ZR_GPU_OUTPUT_NORMAL) | (1 << ZR_GPU_OUTPUT_REFLECT);
+    /* What a session's context finds out before its first frame. */
+    bool lit = true, second = true, outputs = true;
+    for (ZrGpuDevice *d : {cold, warm}) {
+        lit = zr_gpu_lighting_supported(d) && lit;
+        second = zr_gpu_second_layers_supported(d) && second;
+        outputs = zr_gpu_outputs_supported(d, set) && zr_gpu_outputs_supported(d, larger) && outputs;
+    }
+    const int frame_set = outputs ? set : 0, frame_larger = outputs ? larger : 0;
+    ZrGpuWarmDesc desc = {};
+    desc.lighting = lit ? 1 : 0;
+    desc.second = second ? 1 : 0;
+    desc.dither = 1;
+    desc.occlude = 1;
+    desc.soft_particle = 1;
+    desc.output_set_count = 2;
+    desc.output_sets[0] = static_cast<uint8_t>(frame_set);
+    desc.output_sets[1] = static_cast<uint8_t>(frame_larger);
+    /* The callback comes on entry and after each program built. Stopped by it at once, then after
+     * one program (between a state's pipeline and its copy without discards), then after two more,
+     * then taken up again to the end; what was built stays. */
+    struct Calls {
+        int made = 0, allowed = 0;
+    };
+    auto between = [](void *user) {
+        Calls *calls = static_cast<Calls *>(user);
+        return calls->made++ < calls->allowed;
+    };
+    const int before_warm = zr_gpu_program_count(warm);
+    Calls calls;
+    ZTEST_CHECK_EQ(zr_gpu_warm_draw_programs(warm, &desc, between, &calls), 0);
+    ZTEST_CHECK_EQ(calls.made, 1);
+    calls = {0, 1};
+    ZTEST_CHECK_EQ(zr_gpu_warm_draw_programs(warm, &desc, between, &calls), 1);
+    ZTEST_CHECK_EQ(calls.made, 2);
+    calls = {0, 2};
+    ZTEST_CHECK_EQ(zr_gpu_warm_draw_programs(warm, &desc, between, &calls), 2);
+    ZTEST_CHECK_EQ(calls.made, 3);
+    calls = {0, 1000};
+    const int built = 3 + zr_gpu_warm_draw_programs(warm, &desc, between, &calls);
+    ZTEST_CHECK(built > 3);
+    ZTEST_CHECK_EQ(calls.made, built - 3 + 1);
+    ZTEST_CHECK_EQ(zr_gpu_program_count(warm) - before_warm, built);
+    ZTEST_CHECK_EQ(zr_gpu_warm_draw_programs(warm, &desc, nullptr, nullptr), 0);
+
+    const int cold_before = zr_gpu_program_count(cold), warm_before = zr_gpu_program_count(warm);
+    const int warm_pipelines = zr_gpu_pipeline_count(warm);
+    const std::vector<uint8_t> cold_picture = session_frame(cold, frame_set, lit, second);
+    const std::vector<uint8_t> warm_picture = session_frame(warm, frame_set, lit, second);
+    /* A frame with a surface that reflects, after one without: its passes have the larger set, and
+     * so other programs. */
+    const int cold_first = zr_gpu_program_count(cold) - cold_before;
+    const std::vector<uint8_t> cold_larger = session_frame(cold, frame_larger, lit, second);
+    const std::vector<uint8_t> warm_larger = session_frame(warm, frame_larger, lit, second);
+    const int cold_built = zr_gpu_program_count(cold) - cold_before;
+    const int warm_built = zr_gpu_program_count(warm) - warm_before;
+    ZTEST_CHECK(cold_first > 0);
+    if (outputs)
+        ZTEST_CHECK(cold_built > cold_first);
+    ZTEST_CHECK(cold_larger == warm_larger);
+    std::printf("warm-up: %d programs built before the frames (lit %s, second layers %s, outputs %s); the two "
+                "frames built %d programs without it, %d with it, in %d new pipelines\n",
+                built, lit ? "yes" : "no", second ? "yes" : "no", outputs ? "yes" : "no", cold_built, warm_built,
+                zr_gpu_pipeline_count(warm) - warm_pipelines);
+    ZTEST_CHECK(cold_built > 0);
+    ZTEST_CHECK_EQ(warm_built, 0);
+    ZTEST_CHECK(zr_gpu_pipeline_count(warm) > warm_pipelines);
+    ZTEST_CHECK(cold_picture == warm_picture);
+    ZTEST_CHECK_EQ(zr_gpu_error_count(cold), 0);
+    ZTEST_CHECK_EQ(zr_gpu_error_count(warm), 0);
+    zr_gpu_destroy(cold);
+    zr_gpu_destroy(warm);
+}
+
+/* ---- The warm-up as a session asks for it, through the render services: only where it pays
+ * (Direct3D 12, or as ZOHAR_GPU_WARM says), once, with the lit programs once the lighting is per
+ * pixel or the shadows are dynamic, with those of the reflections' outputs only for a game whose
+ * frames ask for them, and with the output of the glow only for a game that gives glowing
+ * parts ---- */
+static void context_warm_up_check(int preference) {
+    const char *set_before = std::getenv("ZOHAR_GPU_WARM");
+    const std::string before_value = set_before ? set_before : "";
+    ZrContextDesc context_desc = {};
+    context_desc.backend = preference;
+    ZrContext *c = zr_context_create(&context_desc);
+    ZTEST_CHECK(c != nullptr);
+    if (!c)
+        return;
+    ZrGpuDevice *d = zr_context_gpu(c);
+    ZTEST_CHECK(!zr_gpu_warm_up_pays(nullptr));
+    ztest_setenv("ZOHAR_GPU_WARM", "0");
+    ZTEST_CHECK(!zr_gpu_warm_up_pays(d));
+    const int before = zr_gpu_program_count(d);
+    const int img_before = zr_gpu_image_program_count(d);
+    ZTEST_CHECK_EQ(zr_context_warm_draw_programs(c, true, true, nullptr, nullptr), 0);
+    ZTEST_CHECK_EQ(zr_gpu_program_count(d), before);
+    ZTEST_CHECK_EQ(zr_gpu_image_program_count(d), img_before);
+    /* Left to the device: every backend warms up by default. With the settings a session starts
+     * from, that is the programs of the soft particles, depth prepass and helper picture passes. */
+    ztest_unsetenv("ZOHAR_GPU_WARM");
+    ZTEST_CHECK(zr_gpu_warm_up_pays(d));
+    int plain = zr_context_warm_draw_programs(c, true, true, nullptr, nullptr);
+    ZTEST_CHECK(plain > 0);
+    ZTEST_CHECK_EQ(zr_gpu_program_count(d) - before, plain);
+    ZTEST_CHECK(zr_gpu_image_program_count(d) > img_before);
+    ztest_setenv("ZOHAR_GPU_WARM", "1");
+    ZTEST_CHECK(zr_gpu_warm_up_pays(d));
+    const int img_after_plain = zr_gpu_image_program_count(d);
+    ZTEST_CHECK_EQ(zr_context_warm_draw_programs(c, true, true, nullptr, nullptr), 0);
+    ZTEST_CHECK_EQ(zr_gpu_image_program_count(d), img_after_plain);
+    /* The context warms colour pipelines in the game target's RGBA16F format, so matching RGBA16F
+     * states reuse those pipelines directly without building new ones. */
+    const int pipelines_after_plain = zr_gpu_pipeline_count(d);
+    ZrGpuPipelineDesc match = {};
+    match.color_format = 1;
+    match.color_mask = ZR_COLOR_MASK_RGB | ZR_COLOR_MASK_ALPHA;
+    match.has_depth = 1;
+    match.depth_test = ZR_DEPTH_GEQUAL;
+    match.depth_write = 1;
+    ZTEST_CHECK(zr_gpu_pipeline_get(d, &match) != nullptr);
+    ZrGpuPipelineDesc soft = match;
+    soft.depth_write = 0;
+    soft.blend_enable = 1;
+    soft.blend_a = ZR_SEL_CS;
+    soft.blend_b = ZR_SEL_CD;
+    soft.blend_c = ZR_SEL_AS;
+    soft.blend_d = ZR_SEL_CD;
+    soft.soft_particle = 1;
+    ZTEST_CHECK(zr_gpu_pipeline_get(d, &soft) != nullptr);
+    ZTEST_CHECK_EQ(zr_gpu_pipeline_count(d), pipelines_after_plain);
+    /* The context builds the programs in the float mode of game code, which only the pictures of
+     * a stepped run show. Checked here: the callback runs, and the call ends, under the rounding
+     * mode of the caller. */
+    int lit = 0;
+    if (zr_scene_set_lighting(c, ZR_LIGHTING_PIXEL) == ZR_LIGHTING_PIXEL) {
+        struct Seen {
+            int calls = 0, other = 0;
+        } seen;
+        const int rounding = std::fegetround();
+        std::fesetround(FE_UPWARD);
+        lit = zr_context_warm_draw_programs(
+            c, true, true,
+            [](void *user) {
+                Seen *s = static_cast<Seen *>(user);
+                s->calls++;
+                s->other += std::fegetround() != FE_UPWARD;
+                return true;
+            },
+            &seen);
+        ZTEST_CHECK_EQ(std::fegetround(), FE_UPWARD);
+        std::fesetround(rounding);
+        ZTEST_CHECK(lit > 0);
+        ZTEST_CHECK_EQ(seen.calls, lit + 1);
+        ZTEST_CHECK_EQ(seen.other, 0);
+    }
+    int reflecting = 0;
+    if (zr_gpu_outputs_supported(d, (1 << ZR_GPU_OUTPUT_REFLECT) | (1 << ZR_GPU_OUTPUT_NORMAL))) {
+        ZrPictureOptions options = {};
+        zr_context_picture_options(c, &options);
+        options.reflections = 1;
+        zr_context_set_picture_options(c, &options);
+        ZTEST_CHECK_EQ(zr_context_warm_draw_programs(c, false, true, nullptr, nullptr), 0);
+        reflecting = zr_context_warm_draw_programs(c, true, true, nullptr, nullptr);
+        ZTEST_CHECK(reflecting > 0);
+        /* With another option that reads an output, both sets of the scene's passes are built: the
+         * one of the frames none of whose surfaces reflects is there when the reflections go. */
+        if (zr_gpu_outputs_supported(d, 1 << ZR_GPU_OUTPUT_BASE_COLOR)) {
+            options.glow = 1;
+            zr_context_set_picture_options(c, &options);
+            /* The glow reads the base color, which a pass draws for it only in a game that gives
+             * glowing parts: for another game the sets are those built already. */
+            ZTEST_CHECK_EQ(zr_context_warm_draw_programs(c, true, false, nullptr, nullptr), 0);
+            ZTEST_CHECK(zr_context_warm_draw_programs(c, true, true, nullptr, nullptr) > 0);
+            options.reflections = 0;
+            zr_context_set_picture_options(c, &options);
+            ZTEST_CHECK_EQ(zr_context_warm_draw_programs(c, true, true, nullptr, nullptr), 0);
+        }
+    }
+    ZTEST_CHECK_EQ(zr_gpu_error_count(d), 0);
+    zr_context_destroy(c);
+    /* The dynamic shadows alone, under the lighting per vertex, bring the lit programs too. */
+    int shadowed = 0;
+    c = zr_context_create(&context_desc);
+    ZTEST_CHECK(c != nullptr);
+    if (c && zr_scene_set_shadows(c, ZR_SHADOWS_DYNAMIC) == ZR_SHADOWS_DYNAMIC) {
+        shadowed = zr_context_warm_draw_programs(c, true, true, nullptr, nullptr);
+        ZTEST_CHECK(shadowed > plain);
+        ZTEST_CHECK_EQ(zr_gpu_error_count(zr_context_gpu(c)), 0);
+    }
+    zr_context_destroy(c);
+    /* Full graphics options: warm-up builds draw programs and all active picture/effect/cinema/
+     * bounce/contact/reflection passes up front, and repeating it builds nothing further. */
+    int full_draws = 0, full_images = 0;
+    c = zr_context_create(&context_desc);
+    ZTEST_CHECK(c != nullptr);
+    if (c) {
+        ZrGpuDevice *fd = zr_context_gpu(c);
+        zr_scene_set_lighting(c, ZR_LIGHTING_PIXEL);
+        zr_scene_set_shadows(c, ZR_SHADOWS_DYNAMIC);
+        ZrPictureOptions all = {};
+        zr_context_picture_options(c, &all);
+        all.dither = 1;
+        all.occlusion = 1;
+        all.glow = 1;
+        all.reflections = 1;
+        all.bounce = 1;
+        all.antialiasing = ZR_ANTIALIASING_SMAA;
+        all.tone_mapping = ZR_TONE_MAPPING_AGX;
+        all.dof = ZR_DOF_ON;
+        all.lens_flare = 1;
+        zr_context_set_picture_options(c, &all);
+        const int img0 = zr_gpu_image_program_count(fd);
+        struct ProgressSeen {
+            int calls = 0, last_done = -1, last_total = 0;
+            bool monotonic = true, started_zero = false;
+        } prog;
+        full_draws = zr_context_warm_programs(
+            c, true, true,
+            [](int done, int total, void *user) -> bool {
+                ProgressSeen *p = static_cast<ProgressSeen *>(user);
+                if (p->calls == 0)
+                    p->started_zero = (done == 0);
+                if (done < p->last_done || done > total || total <= 0)
+                    p->monotonic = false;
+                p->last_done = done;
+                p->last_total = total;
+                p->calls++;
+                return true;
+            },
+            &prog);
+        full_images = zr_gpu_image_program_count(fd) - img0;
+        ZTEST_CHECK(full_draws > plain);
+        ZTEST_CHECK(full_images > 10);
+        ZTEST_CHECK(prog.started_zero);
+        ZTEST_CHECK(prog.monotonic);
+        ZTEST_CHECK(prog.calls > 2);
+        ZTEST_CHECK_EQ(prog.last_done, prog.last_total);
+        const int img1 = zr_gpu_image_program_count(fd);
+        ZTEST_CHECK_EQ(zr_context_warm_draw_programs(c, true, true, nullptr, nullptr), 0);
+        ZTEST_CHECK_EQ(zr_gpu_image_program_count(fd), img1);
+        ZTEST_CHECK_EQ(zr_gpu_error_count(fd), 0);
+        zr_context_destroy(c);
+    }
+    std::printf("warm-up of a context: %d programs with the first settings, %d more lit per pixel, %d more with the "
+                "reflections; %d with the dynamic shadows alone; %d draw + %d picture programs with all options\n",
+                plain, lit, reflecting, shadowed, full_draws, full_images);
+    if (set_before)
+        ztest_setenv("ZOHAR_GPU_WARM", before_value.c_str());
+    else
+        ztest_unsetenv("ZOHAR_GPU_WARM");
+}
+
 int main(int argc, char **argv) {
     zlog_add_console_sink();
     std::string backend = argc > 2 ? argv[2] : "default";
-    int preference = backend == "vulkan" ? ZR_GPU_BACKEND_VULKAN : ZR_GPU_BACKEND_DEFAULT;
+    int preference = backend == "vulkan" ? ZR_GPU_BACKEND_VULKAN
+                     : backend == "dx12" ? ZR_GPU_BACKEND_DX12
+                                         : ZR_GPU_BACKEND_DEFAULT;
     dev = zr_gpu_create(nullptr, 0, 0, preference);
     if (!dev) {
         /* A machine without this backend skips the test instead of failing it. */
@@ -1037,7 +1438,8 @@ int main(int argc, char **argv) {
         };
         ZrGpuTexture *first_texture = make_texture(7), *second_texture = make_texture(99);
         const bool layers = zr_gpu_second_layers_supported(dev);
-        std::printf("second layers: %s\n", layers ? "yes" : "no");
+        const bool exact = zr_gpu_second_layers_exact(dev);
+        std::printf("second layers: %s\n", !layers ? "no" : exact ? "yes, exact" : "yes, by the nearest rule");
         /* A quad across the target with a color per corner, so that the pixels take many values. */
         auto corners = [](std::vector<ZrGpuVertex> &out, float x0, float y0, float x1, float y1, uint32_t z,
                           const uint8_t c[4][4]) {
@@ -1162,8 +1564,12 @@ int main(int argc, char **argv) {
                 if (d > max_diff)
                     max_diff = d;
             }
-            const int tolerance = (k.blend == kNormal || k.blend == kFixed) ? 1 : 0;
-            if (max_diff > tolerance || (tolerance == 0 && case_differing))
+            /* An additive second layer gives every byte where the card's rule is exact, else it is one
+             * level off in at most one byte of fifty. */
+            const bool mixed = k.blend == kNormal || k.blend == kFixed;
+            const int most = mixed || !exact ? 1 : 0;
+            const bool wrong = max_diff > most || (!mixed && case_differing > static_cast<int>(pixels.size() / 50));
+            if (wrong)
                 std::fprintf(stderr, "  second layer: %d of %zu bytes differ (max_diff %d, blend %d, FIX %d, whole %d, "
                              "texture %d, alpha test %d)\n",
                              case_differing, pixels.size(), max_diff, k.blend, k.fix, k.integer_color, k.textured,
@@ -1171,7 +1577,7 @@ int main(int argc, char **argv) {
             else if (case_differing)
                 std::printf("  second layer (blend %d, FIX %d, tex %d): %d/%zu bytes differ by max %d (<=1)\n",
                             k.blend, k.fix, k.textured, case_differing, pixels.size(), max_diff);
-            differing += (max_diff > tolerance) ? case_differing : 0;
+            differing += wrong ? case_differing : 0;
         }
         ZTEST_CHECK_EQ(differing, 0);
         if (layers) {
@@ -1215,10 +1621,17 @@ int main(int argc, char **argv) {
                         static_cast<uint32_t>(first.size()), &layered);
             zr_gpu_pass_end(dev);
             read();
-            int add_diff = 0;
-            for (size_t i = 0; i < pixels.size(); i++)
-                add_diff += pixels[i] != two[i];
-            ZTEST_CHECK_EQ(add_diff, 0);
+            /* Two blends over the target against one: every byte where the rule is exact, else two levels at
+             * most, in at most one byte of fifty. */
+            int add_diff = 0, add_most = 0;
+            for (size_t i = 0; i < pixels.size(); i++) {
+                const int by = std::abs(static_cast<int>(pixels[i]) - static_cast<int>(two[i]));
+                add_diff += by != 0;
+                add_most = std::max(add_most, by);
+            }
+            if (add_diff)
+                std::printf("  additive over additive: %d/%zu bytes differ by max %d\n", add_diff, pixels.size(), add_most);
+            ZTEST_CHECK(exact ? add_diff == 0 : add_most <= 2 && add_diff <= static_cast<int>(pixels.size() / 50));
 
             /* Alpha-tested first strip (cutout): discarded pixels must keep clear color, surviving
              * pixels must receive the second layer. */
@@ -1278,5 +1691,8 @@ int main(int argc, char **argv) {
     zr_gpu_texture_destroy(dev, color);
     zr_gpu_texture_destroy(dev, depth);
     zr_gpu_destroy(dev);
+
+    warm_up_check(preference);
+    context_warm_up_check(preference);
     ZTEST_END();
 }

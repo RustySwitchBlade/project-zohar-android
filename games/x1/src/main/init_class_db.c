@@ -112,6 +112,94 @@ static void fixCutRoomLoop(JavaClass *class_info) {
 }
 
 /*
+ * ST2020.init() (cf2020, Gaignun's Private Beach) creates two groups of NPCs behind a single
+ * combined guard:
+ *
+ *       if (Runtime.getFlags(315, 1) == 0 && Runtime.getFlags(7123, 2) == 0) {
+ *           // PC 1109..1454: npc6, npc1..npc4 (hidden, used by KickEvent(100, 2) on beach exit)
+ *           // PC 1455..1670: npc5, npc7, npc20 + npc20.start(1, "BAYBAY") (sets flag 7123 = 1)
+ *       }
+ *
+ * KickEvent(100, 2) checks only flag 7153 == 1 before referencing npc1..npc6 and calling
+ * npc4.setTranslate(...). On the console there is no save point on cf2020 so the player could
+ * never reload between BAYBAY() (flag 7123 = 1) and leaving the beach (flag 7153 = 1). With
+ * save-anywhere or autosave, reloading on the beach skips creating npc1..npc6 and exiting the
+ * beach faults on null npc4 in xeno/Chr.setTranslate.
+ *
+ * Split the guard so the exit-event NPCs (PC 1109..1454) are created whenever flag 315 == 0 and
+ * flag 7153 == 0, while BAYBAY() (PC 1455..1670) remains gated on flag 7123 == 0. No branches
+ * exist inside PC 1109..1670, so inserting the 10-byte flag-7123 check before PC 1455 only shifts
+ * the trailing return from 1671 to 1681.
+ */
+static void fixBeachExitNpcs(JavaClass *class_info) {
+    enum { kGuardAt = 1089, kBlockBAt = 1455, kReturnAt = 1671, kOrigLen = 1672, kInsertLen = 10 };
+    static const unsigned char kGuard[20] = {
+        0x11, 0x01, 0x3B, 0x04, 0xB8, 0x00, 0x00, 0x9A, 0x02, 0x3F,
+        0x11, 0x1B, 0xD3, 0x05, 0xB8, 0x00, 0x00, 0x9A, 0x02, 0x35,
+    };
+    int i, k;
+
+    if (class_info->name == 0 || class_info->name->bytes == 0 || strcmp(class_info->name->bytes, "ST2020") != 0) {
+        return;
+    }
+    for (i = 0; i < class_info->methodCount; i++) {
+        JavaMethod *method = &class_info->methods[i];
+        unsigned char *code = method->code;
+        unsigned char *patched;
+        int matches = 1;
+
+        if (method->name == 0 || strcmp(method->name->bytes, "init") != 0 || method->descriptor == 0 ||
+            strcmp(method->descriptor->bytes, "()V") != 0 || code == 0 || method->codeLength != kOrigLen) {
+            continue;
+        }
+        for (k = 0; k < (int)sizeof(kGuard); k++) {
+            /* Bytes 5..6 and 15..16 are the constant-pool index of Runtime.getFlags(II)I. */
+            if (k == 5 || k == 6 || k == 15 || k == 16) {
+                continue;
+            }
+            if (code[kGuardAt + k] != kGuard[k]) {
+                matches = 0;
+            }
+        }
+        if (!matches || code[kGuardAt + 5] != code[kGuardAt + 15] || code[kGuardAt + 6] != code[kGuardAt + 16] ||
+            code[kBlockBAt] != 0x2A || code[kBlockBAt + 1] != 0xBB || code[kBlockBAt + 4] != 0x59 ||
+            code[kBlockBAt + 5] != 0x2A || code[kBlockBAt + 6] != 0x11 || code[kBlockBAt + 7] != 0x01 ||
+            code[kBlockBAt + 8] != 0x07 || code[kReturnAt] != 0xB1) {
+            continue;
+        }
+        patched = x1_xmalloc((unsigned int)(kOrigLen + kInsertLen), VM_HEAP_METHODS);
+        if (patched == 0) {
+            return;
+        }
+        {
+            const unsigned char getFlagsHi = code[kGuardAt + 5];
+            const unsigned char getFlagsLo = code[kGuardAt + 6];
+            const unsigned char check7153[10] = {0x11,       0x1B,       0xF1, 0x04, 0xB8,
+                                                 getFlagsHi, getFlagsLo, 0x9A, 0x01, 0x5D};
+            const unsigned char check7123[10] = {0x11,       0x1B,       0xD3, 0x05, 0xB8,
+                                                 getFlagsHi, getFlagsLo, 0x9A, 0x00, 0xDB};
+
+            /* Copy prefix through `invokestatic getFlags(315, 1)`. */
+            memcpy(patched, code, kGuardAt + 7);
+            /* Update `ifne` at 1096 to jump to shifted return at 1681 (+585 = 0x0249). */
+            patched[kGuardAt + 7] = 0x9A;
+            patched[kGuardAt + 8] = 0x02;
+            patched[kGuardAt + 9] = 0x49;
+            /* Gate Block A (exit-event NPCs) on flag 7153 == 0; ifne jumps to 1455 (+349 = 0x015D). */
+            memcpy(patched + kGuardAt + 10, check7153, sizeof(check7153));
+            /* Copy Block A verbatim (1109..1454). */
+            memcpy(patched + kGuardAt + 20, code + kGuardAt + 20, kBlockBAt - (kGuardAt + 20));
+            /* Gate Block B (BAYBAY()) on flag 7123 == 0; ifne jumps to 1681 (+219 = 0x00DB). */
+            memcpy(patched + kBlockBAt, check7123, sizeof(check7123));
+            /* Copy Block B + trailing return (1455..1671 -> 1465..1681). */
+            memcpy(patched + kBlockBAt + kInsertLen, code + kBlockBAt, kOrigLen - kBlockBAt);
+            method->code = patched;
+            method->codeLength = (u16)(kOrigLen + kInsertLen);
+        }
+    }
+}
+
+/*
  * Finds the class file named by entry in the class-path volumes and reads it. Returns 0 when no volume has it.
  * A slot of classDB holds the reference of a volume's image, and the file's bytes are reached
  * through the volume's accessors.
@@ -148,6 +236,7 @@ JavaClass *x1_findClass(ClassCacheEntry *entry) {
                 class_info = x1_readClass(&buffer, class_info, 0);
                 if (class_info != 0) {
                     fixCutRoomLoop(class_info);
+                    fixBeachExitNpcs(class_info);
                 }
                 return class_info;
             }

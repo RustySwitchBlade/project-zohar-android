@@ -1,5 +1,7 @@
 /* The launcher: lists the games of the program, converts a disc into a game's data and
  * starts a session in a new process. */
+#include "achievement_account.h"
+#include "achievement_options.h"
 #include "app.h"
 #include "autosave.h"
 #include "conversion.h"
@@ -8,6 +10,7 @@
 #include "game_files.h"
 #include "problem_report.h"
 #include "audio_options.h"
+#include "data_folder.h"
 #include "display.h"
 #include "field_options.h"
 #include "input_options.h"
@@ -20,11 +23,14 @@
 #include "program_controls.h"
 #include "mods_rows.h"
 #include "perf_stats.h"
+#include "saves_pick.h"
 #include "settings_rows.h"
 #include "settings_autosave.h"
 #include "speed_control.h"
 #include "texture_dump.h"
 #include "ui_strings.h"
+#include "update.h"
+#include "update_options.h"
 
 #include "zohar/zcfg.h"
 #include "zohar/zd.h"
@@ -33,9 +39,6 @@
 #include "zohar/zp.h"
 #include "zohar/zstr.h"
 #include "zohar/zr.h"
-#include "zohar/zsv.h"
-#include "zohar/zsv_card.h"
-#include "zohar/zsv_transfer.h"
 
 #include <algorithm>
 #include <cctype>
@@ -83,32 +86,8 @@ struct Conversion {
 enum SetupView {
     SETUP_VIEW_STEP = 0, /* the step the game is at */
     SETUP_VIEW_DATA,     /* its data: their size, checking and deleting them */
-    SETUP_VIEW_DELETE    /* the question before they are deleted */
-};
-
-/* Moving saves in and out from the settings screen's page of the saves (save_files.h): what its dialog shows.
- * A file chosen in the system's dialog waits in pick, whose callback may run on another thread. */
-enum SavesStage {
-    SAVES_IDLE = 0,
-    SAVES_ASK_SOURCE,  /* a file or a folder */
-    SAVES_ASK_REPLACE, /* slots that are in use */
-    SAVES_RESULT
-};
-struct SavesPick {
-    std::mutex mutex;
-    bool open = false, ready = false;
-    std::string path; /* empty when cancelled */
-    int filter = 0;   /* export: the kind of file chosen */
-};
-struct SavesScreen {
-    SavesStage stage = SAVES_IDLE;
-    const ZGameModule *game = nullptr;
-    bool exporting = false;
-    int slot = 0;
-    std::string source; /* what is imported */
-    SaveFilesResult result;
-    /* Heap-allocated so an async OS dialog callback never use-after-frees on launcher exit. */
-    SavesPick *pick = new SavesPick;
+    SETUP_VIEW_DELETE,   /* the question before they are deleted */
+    SETUP_VIEW_DEST      /* choosing where converted data are stored */
 };
 
 /* The settings screen: every option of the settings file, read when the launcher opens and
@@ -119,6 +98,7 @@ struct SettingsScreen {
     AudioOptions audio;
     InputOptions input;
     UiOptions ui;
+    UpdateOptions update;
     InputRuntime *input_runtime = nullptr;
     SettingsAutosave *autosave = nullptr;
     std::string path;
@@ -168,11 +148,13 @@ struct ModsScreen {
     bool test_yes = false;
 };
 
-/* A disc chosen in the system's dialog, whose callback may run on another thread. */
+/* A disc or save folder chosen in the system's dialog, whose callback may run on another thread. */
+enum SetupPickKind { SETUP_PICK_DISC = 0, SETUP_PICK_DEST };
 struct SetupPick {
     std::mutex mutex;
     bool open = false;  /* the dialog is on the screen */
     bool ready = false; /* it ended: path is its choice, empty when cancelled */
+    SetupPickKind kind = SETUP_PICK_DISC;
     std::string path;
     size_t game = 0; /* the game it was opened for */
 };
@@ -200,6 +182,7 @@ struct SetupScreen {
     bool converting = false;                      /* a conversion started here has not been reported */
     size_t converting_game = 0;
     SetupView view = SETUP_VIEW_STEP;
+    SetupView dest_return = SETUP_VIEW_STEP; /* view to return to after SETUP_VIEW_DEST */
     std::vector<uint64_t> bytes; /* the size of each game's converted data (game_files.h) */
     uint64_t bytes_free = 0;     /* on the drive of the dialog's game, 0 when not known */
     int64_t test_free = -1;      /* tests only, --launcher-open free=BYTES: the room a conversion finds */
@@ -274,13 +257,20 @@ struct Launcher {
     bool pied_piper_prompt = false;      /* the question before the fan recreation's page is opened */
     std::string display;                 /* display_setting as the window followed it last */
     bool always_fullscreen = false;      /* there is no desktop to have a window on */
+    /* The look for a new release (update.h), null when it is off for this start. */
+    Updater *updater = nullptr;
+    bool update_shown = false;    /* its dialog was on the screen at the last frame */
+    bool update_answered = false; /* the last check's dialog was closed */
+    bool update_manual = false;   /* the last check was asked for on the Settings screen */
 };
 
 /* The game's data folder, where its packs are. */
-std::string game_folder(const ZGameModule *game) {
-    std::string path = app_pack_path(game);
-    size_t slash = path.find_last_of("/\\");
-    return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+std::string game_folder(const Launcher *l, const ZGameModule *game) {
+    return data_folder_resolve(game, l ? l->settings.registry : nullptr);
+}
+
+std::string game_pack_path(const Launcher *l, const ZGameModule *game) {
+    return app_pack_path(game, l ? l->settings.registry : nullptr);
 }
 
 std::vector<const ZGameConverter *> game_converters() {
@@ -317,7 +307,7 @@ bool read_data_state(Launcher *l, bool now) {
     l->art.shown.clear();
     l->art.all.clear();
     for (const ZGameModule *game : app_games()) {
-        const std::string folder = game_folder(game);
+        const std::string folder = game_folder(l, game);
         l->data.push_back(game_data_state(game, folder));
         /* The picture is shown only once it is whole: art_draw writes its note last. */
         const int shown = art_shown(game, folder);
@@ -382,7 +372,8 @@ void art_poll(Launcher *l) {
                 continue;
             a.tried[i][k] = true;
             const ZGameModule *game = games[i];
-            const std::string folder = game_folder(game);
+            const std::string folder = game_folder(l, game);
+            const std::string pack = game_pack_path(l, game);
             if (art_current(game, folder, index))
                 continue;
             std::vector<int> batch = {index};
@@ -400,10 +391,10 @@ void art_poll(Launcher *l) {
                        game->id);
             a.stop.store(false);
             a.running.store(true);
-            a.thread = std::thread([l, game, folder, batch]() {
+            a.thread = std::thread([l, game, folder, pack, batch]() {
                 zp_thread_set_name("artwork");
                 std::string error;
-                art_draw_batch(game, folder, app_pack_path(game), batch, true, [l]() { return l->art.stop.load(); },
+                art_draw_batch(game, folder, pack, batch, true, [l]() { return l->art.stop.load(); },
                                nullptr, l->log, &error);
                 l->art.running.store(false);
             });
@@ -415,10 +406,11 @@ void art_poll(Launcher *l) {
         a.compressed = true;
         std::vector<std::string> missing;
         for (size_t i = 0; i < games.size(); i++)
-            for (int k = 0; k < art_count(games[i]); k++)
-                if (art_current(games[i], game_folder(games[i]), k) &&
-                    !ui_art_compressed(art_picture_path(game_folder(games[i]), k)))
-                    missing.push_back(art_picture_path(game_folder(games[i]), k));
+            for (int k = 0; k < art_count(games[i]); k++) {
+                const std::string folder = game_folder(l, games[i]);
+                if (art_current(games[i], folder, k) && !ui_art_compressed(art_picture_path(folder, k)))
+                    missing.push_back(art_picture_path(folder, k));
+            }
         if (missing.empty())
             return;
         a.stop.store(false);
@@ -455,7 +447,23 @@ std::string size_text(uint64_t bytes) {
  * packs, a check of each pack written, the render pack when the one there is not current. A
  * stopped conversion continues where it stopped, a stopped build of the render pack starts again
  * from the beginning. */
-void convert_thread(Launcher *l, const ZGameModule *game, std::string disc_path) {
+void convert_thread(Launcher *l, const ZGameModule *game, std::string disc_path,
+                    std::vector<std::string> folders_snapshot) {
+    auto folder_of = [&](const ZGameModule *target) -> std::string {
+        const std::vector<const ZGameModule *> &games = app_games();
+        for (size_t i = 0; i < games.size() && i < folders_snapshot.size(); i++) {
+            if (games[i] == target)
+                return folders_snapshot[i];
+        }
+        return data_folder_default(target ? target->id : "");
+    };
+    auto pack_of = [&](const ZGameModule *target) -> std::string {
+        const std::string folder = folder_of(target);
+        if (folder.empty())
+            return target->main_pack;
+        const char last = folder.back();
+        return (last == '/' || last == '\\') ? folder + target->main_pack : folder + "/" + target->main_pack;
+    };
     Conversion &c = l->conversion;
     ConvertControl control;
     control.test_free_bytes = l->setup.test_free;
@@ -509,7 +517,7 @@ void convert_thread(Launcher *l, const ZGameModule *game, std::string disc_path)
         if (!game) {
             outcome = "launcher.convert.no_game";
         } else {
-            std::string folder = game_folder(game);
+            std::string folder = folder_of(game);
             finish(build_game_render_pack(game->converter, folder, control), -1, nullptr);
         }
     } else {
@@ -535,17 +543,24 @@ void convert_thread(Launcher *l, const ZGameModule *game, std::string disc_path)
                 std::lock_guard<std::mutex> lock(c.mutex);
                 c.disc = match.identity.disc;
             }
-            std::string folder = game_folder(game);
+            std::string folder = folder_of(game);
+            const std::filesystem::path folder_path(std::u8string(folder.begin(), folder.end()));
             std::error_code ec;
-            std::filesystem::create_directories(folder, ec);
-            finish(convert_game_disc(match, game->converter, folder, control), match.identity.disc, &match.identity);
+            std::filesystem::create_directories(folder_path, ec);
+            if (ec || !std::filesystem::is_directory(folder_path, ec)) {
+                outcome = "launcher.convert.failed";
+                detail = ec ? ec.message() : "cannot create destination folder";
+            } else {
+                finish(convert_game_disc(match, game->converter, folder, control), match.identity.disc, &match.identity);
+            }
         }
     }
     /* Draw the main screen pictures whose disc is converted, while the player waits anyway. They are
      * not needed to play: when one cannot be drawn the screen keeps the others or its plain
      * background. What a stop leaves (or another disc later provides) is drawn in the background. */
     if (ok && game && art_recipe(game) && !c.cancel.load()) {
-        const std::string folder = game_folder(game);
+        const std::string folder = folder_of(game);
+        const std::string pack = pack_of(game);
         const GameDataState state = game_data_state(game, folder);
         std::vector<int> missing;
         for (int k = 0; k < art_count(game); k++)
@@ -579,7 +594,7 @@ void convert_thread(Launcher *l, const ZGameModule *game, std::string disc_path)
                 const int size = static_cast<int>(batch.size());
                 c.art_picture.store(done + 1);
                 std::string error;
-                art_draw_batch(game, folder, app_pack_path(game), batch, false, [&c]() { return c.cancel.load(); },
+                art_draw_batch(game, folder, pack, batch, false, [&c]() { return c.cancel.load(); },
                                [&c, done, size, count](float part) {
                                    c.art_picture.store(std::min(done + size, done + 1 + static_cast<int>(part * size)));
                                    c.bytes_done.store(static_cast<uint64_t>((static_cast<float>(done) + part * size) *
@@ -637,143 +652,11 @@ std::vector<SettingsSaves> saves_list(Launcher *l) {
     return list;
 }
 
-void saves_chosen(void *user, const char *path, int filter) {
-    SavesPick *pick = static_cast<SavesPick *>(user);
-    std::lock_guard<std::mutex> lock(pick->mutex);
-    pick->path = path ? path : "";
-    pick->filter = filter;
-    pick->ready = true;
-}
-
-void saves_source_chosen(void *user, const char *path) {
-    saves_chosen(user, path, 0);
-}
-
-/* Whether a system dialog may open now: one at a time. */
-bool saves_pick_begin(SavesPick &pick) {
-    std::lock_guard<std::mutex> lock(pick.mutex);
-    if (pick.open)
-        return false;
-    pick.open = true;
-    pick.ready = false;
-    return true;
-}
-
-void saves_ask_import(Launcher *l, const ZGameModule *game) {
-    bool pick_open = false;
-    {
-        std::lock_guard<std::mutex> lock(l->saves.pick->mutex);
-        pick_open = l->saves.pick->open;
-    }
-    if (!game || l->saves.stage != SAVES_IDLE || pick_open)
-        return;
-    l->saves.game = game;
-    l->saves.exporting = false;
-    l->saves.stage = SAVES_ASK_SOURCE;
-}
-
-void saves_ask_export(Launcher *l, const ZGameModule *game, int slot) {
-    SavesScreen &s = l->saves;
-    if (!game || s.stage != SAVES_IDLE || !saves_pick_begin(*s.pick))
-        return;
-    s.game = game;
-    s.exporting = true;
-    s.slot = slot;
-    const char *const names[2] = {ui_text("launcher.saves.filter_psu"), ui_text("launcher.saves.filter_card")};
-    static const char *const extensions[2] = {"psu", "mcd;mc2;bin"};
-    char folder[33];
-    zsv_transfer_folder_name(game->save_transfer, slot, folder);
-    zp_save_file_dialog(l->window, ui_text("launcher.saves.export_dialog"), (std::string(folder) + ".psu").c_str(),
-                        names, extensions, 2, saves_chosen, s.pick);
-}
-
-/* Imports the chosen source. Saves whose slots are in use are asked about after the others are in. */
-void saves_import(Launcher *l, bool replace) {
-    SavesScreen &s = l->saves;
-    std::string program;
-    s.stage = SAVES_IDLE;
-    if (!saves_program(l, s.game, &program))
-        return;
-    s.result = save_files_import(s.game->save_transfer, program, s.source, replace);
-    s.stage = s.result.in_use ? SAVES_ASK_REPLACE : SAVES_RESULT;
-    home_reload_settings(l->home);
-}
-
-/* A file was chosen since the last frame. */
-void saves_poll(Launcher *l) {
-    SavesScreen &s = l->saves;
-    std::string path;
-    int filter = 0;
-    {
-        std::lock_guard<std::mutex> lock(s.pick->mutex);
-        if (!s.pick->ready)
-            return;
-        s.pick->ready = s.pick->open = false;
-        path.swap(s.pick->path);
-        filter = s.pick->filter;
-    }
-    std::string program;
-    if (path.empty() || !saves_program(l, s.game, &program))
-        return;
-    if (s.exporting) {
-        s.result = save_files_export(s.game->save_transfer, program, s.slot, path, filter == 1, app_pack_path(s.game));
-        s.stage = SAVES_RESULT;
-    } else {
-        s.source = path;
-        saves_import(l, false);
-    }
-}
-
-enum SavesButton { SAVES_BUTTON_FILE = 1, SAVES_BUTTON_FOLDER, SAVES_BUTTON_REPLACE, SAVES_BUTTON_CLOSE };
-
-/* The dialog over the settings screen. Returns false when there is nothing to show. */
-bool saves_dialog(const Launcher *l, HomeDialog *d) {
-    const SavesScreen &s = l->saves;
-    if (s.stage == SAVES_IDLE)
-        return false;
-    d->title = s.exporting ? ui_text("launcher.saves.export_dialog")
-                           : ui_format("launcher.saves.import_title", {s.game->label});
-    switch (s.stage) {
-    case SAVES_ASK_SOURCE:
-        d->text = ui_text("launcher.saves.import_help");
-        d->buttons = {{SAVES_BUTTON_FILE, ui_text("launcher.setup.choose_file")},
-                      {SAVES_BUTTON_FOLDER, ui_text("launcher.setup.choose_folder")},
-                      {SAVES_BUTTON_CLOSE, ui_text("launcher.setup.close")}};
-        break;
-    case SAVES_ASK_REPLACE:
-        d->text = ui_format("launcher.saves.replace_text", {std::to_string(s.result.in_use)});
-        d->buttons = {{SAVES_BUTTON_CLOSE, ui_text("launcher.saves.keep")},
-                      {SAVES_BUTTON_REPLACE, ui_text("launcher.saves.replace")}};
-        break;
-    default:
-        d->message = s.result.message;
-        d->message_good = s.result.good;
-        d->buttons = {{SAVES_BUTTON_CLOSE, ui_text("launcher.setup.close")}};
-        break;
-    }
-    return true;
-}
-
-void saves_answer(Launcher *l, int choice) {
-    SavesScreen &s = l->saves;
-    switch (choice) {
-    case HOME_DIALOG_NONE: break;
-    case SAVES_BUTTON_FILE:
-    case SAVES_BUTTON_FOLDER:
-        s.stage = SAVES_IDLE;
-        if (!saves_pick_begin(*s.pick))
-            break;
-        if (choice == SAVES_BUTTON_FILE)
-            zp_open_file_dialog(l->window, ui_text("launcher.saves.source_dialog"), saves_source_chosen, s.pick);
-        else
-            zp_open_folder_dialog(l->window, ui_text("launcher.saves.source_dialog"), saves_source_chosen, s.pick);
-        break;
-    case SAVES_BUTTON_REPLACE: saves_import(l, true); break;
-    default:
-        /* With the saves in use kept, the rest of the import is still to be told. */
-        s.stage = s.stage == SAVES_ASK_REPLACE ? SAVES_RESULT : SAVES_IDLE;
-        break;
-    }
+SavesTarget saves_target(const Launcher *l) {
+    SavesTarget target;
+    target.program = [l](const ZGameModule *game, std::string *program) { return saves_program(l, game, program); };
+    target.main_pack = [l](const ZGameModule *game) { return game_pack_path(l, game); };
+    return target;
 }
 
 void settings_open(SettingsScreen &screen, int log) {
@@ -794,6 +677,7 @@ void settings_open(SettingsScreen &screen, int log) {
     for (const ZGameModule *game : app_games())
         game_ids.push_back(game->id);
     mods_register_options(screen.registry, game_ids);
+    data_folder_register_options(screen.registry, game_ids);
     texture_dump_register_option(screen.registry);
     DebugOptions debug;
     debug_register_options(screen.registry, &debug);
@@ -801,6 +685,9 @@ void settings_open(SettingsScreen &screen, int log) {
     autosave_register_options(screen.registry, &autosave);
     FieldOptions field;
     field_register_options(screen.registry, &field);
+    AchievementOptions achievements;
+    achievement_register_options(screen.registry, &achievements);
+    update_register_options(screen.registry, &screen.update);
     /* Every game's options too, so that the screen shows them and writing the file keeps them. */
     for (const ZGameModule *game : app_games()) {
         if (game->register_options)
@@ -886,9 +773,19 @@ void apply_open_words(Launcher *l) {
                 l->setup.game = l->setup.pick->game = i;
             }
         }
+        if (l->setup.open && !folder_bytes_free(game_folder(l, app_games()[l->setup.game]), l->setup.bytes_free))
+            l->setup.bytes_free = 0;
         if (open_word(l->args.launcher_open, "data", nullptr))
             l->setup.view = SETUP_VIEW_DATA;
-        l->setup.pick->ready = l->setup.pick->open = open_word(l->args.launcher_open, "disc", &l->setup.pick->path);
+        std::string dest;
+        if (open_word(l->args.launcher_open, "dest", &dest)) {
+            l->setup.pick->kind = SETUP_PICK_DEST;
+            l->setup.pick->path = dest;
+            l->setup.pick->ready = l->setup.pick->open = true;
+        } else {
+            l->setup.pick->kind = SETUP_PICK_DISC;
+            l->setup.pick->ready = l->setup.pick->open = open_word(l->args.launcher_open, "disc", &l->setup.pick->path);
+        }
     }
 }
 
@@ -910,11 +807,14 @@ void start_conversion(Launcher *l, const ZGameModule *game, std::string disc) {
         c.message_args.clear();
         c.detail.clear();
     }
+    std::vector<std::string> folders_snapshot;
+    for (const ZGameModule *known : app_games())
+        folders_snapshot.push_back(game_folder(l, known));
     c.running.store(true);
     l->data_stale = true;
-    c.thread = std::thread([l, game, disc = std::move(disc)]() mutable {
+    c.thread = std::thread([l, game, disc = std::move(disc), folders_snapshot = std::move(folders_snapshot)]() mutable {
         zp_thread_set_name("convert");
-        convert_thread(l, game, std::move(disc));
+        convert_thread(l, game, std::move(disc), std::move(folders_snapshot));
     });
 }
 
@@ -937,8 +837,9 @@ void start_data_check(Launcher *l, const ZGameModule *game) {
         c.message_args.clear();
         c.detail.clear();
     }
+    const std::string folder = game_folder(l, game);
     c.running.store(true);
-    c.thread = std::thread([l, game]() {
+    c.thread = std::thread([l, game, folder]() {
         zp_thread_set_name("data check");
         Conversion &c = l->conversion;
         /* One bar for all the packs, each as long as its file. */
@@ -946,8 +847,9 @@ void start_data_check(Launcher *l, const ZGameModule *game) {
         uint64_t total = 0, before = 0;
         for (const std::string &name : game_pack_names(game)) {
             std::error_code ec;
-            const std::string path = game_folder(game) + "/" + name;
-            const uintmax_t size = std::filesystem::file_size(path, ec);
+            const std::string path = folder + "/" + name;
+            const std::filesystem::path file_path(std::u8string(path.begin(), path.end()));
+            const uintmax_t size = std::filesystem::file_size(file_path, ec);
             if (!ec) {
                 packs.emplace_back(path, static_cast<uint64_t>(size));
                 total += static_cast<uint64_t>(size);
@@ -984,7 +886,7 @@ void start_data_check(Launcher *l, const ZGameModule *game) {
 void start_mod_layer(Launcher *l, const ZGameModule *game) {
     const ZcfgOption *option = l->settings.registry ? mods_active_option(l->settings.registry, game->id) : nullptr;
     const std::string active = option ? zcfg_get_string(option) : "";
-    const std::string pack = l->args.pack.empty() ? app_pack_path(game) : l->args.pack;
+    const std::string pack = l->args.pack.empty() ? game_pack_path(l, game) : l->args.pack;
     const std::vector<std::string> extra = l->args.mods;
     Conversion &c = l->conversion;
     if (c.thread.joinable())
@@ -1233,7 +1135,7 @@ void mods_look(Launcher *l, size_t index, const std::vector<std::string> &ids, b
     }
     const std::string enabled = mods_join_ids(ids);
     if (conflicts && (g.conflicts_stale || g.conflicts_for != enabled)) {
-        const std::string pack = l->args.pack.empty() ? app_pack_path(game) : l->args.pack;
+        const std::string pack = l->args.pack.empty() ? game_pack_path(l, game) : l->args.pack;
         g.conflicts = mods_conflict_rows(game, pack, g.found, ids);
         g.conflicts_for = enabled;
         g.conflicts_stale = false;
@@ -1424,6 +1326,8 @@ void watch_memory(Launcher *l) {
 /* Starts the game's session in a new process. With wait, returns when it has ended, with its exit
  * status; without, returns at once with Z_EXIT_QUIT, and the loop sees the session end. */
 int start_session(Launcher *l, const ZGameModule *game, bool wait) {
+    if (l->settings.autosave)
+        settings_autosave_flush(l->settings.autosave);
     std::vector<std::string> strings = {"--game", game->id, "--from-launcher"};
     if (l->args.frame_limit > 0) {
         strings.push_back("--frames");
@@ -1501,6 +1405,11 @@ enum SetupStep {
 enum SetupButton {
     SETUP_BUTTON_FILE = 1,
     SETUP_BUTTON_FOLDER,
+    SETUP_BUTTON_DEST,
+    SETUP_BUTTON_DEST_PROGRAM,
+    SETUP_BUTTON_DEST_CUSTOM,
+    SETUP_BUTTON_DEST_DEFAULT,
+    SETUP_BUTTON_DEST_BACK,
     SETUP_BUTTON_CONVERT,
     SETUP_BUTTON_GRAPHICS,
     SETUP_BUTTON_PLAY,
@@ -1620,15 +1529,15 @@ void setup_look(Launcher *l) {
                 s.looks[i][disc].ask(s.chosen[i][disc]);
     s.bytes.clear();
     for (const ZGameModule *game : app_games())
-        s.bytes.push_back(game_files_bytes(game, game_folder(game)));
-    if (!folder_bytes_free(game_folder(app_games()[s.game]), s.bytes_free))
+        s.bytes.push_back(game_files_bytes(game, game_folder(l, game)));
+    if (!folder_bytes_free(game_folder(l, app_games()[s.game]), s.bytes_free))
         s.bytes_free = 0;
 }
 
 void setup_start(Launcher *l) {
     SetupScreen &s = l->setup;
     for (const ZGameModule *game : app_games()) {
-        s.chosen.push_back(disc_choices_read(game_folder(game), game->disc_count));
+        s.chosen.push_back(disc_choices_read(data_folder_default(game->id), game->disc_count));
         s.looks.emplace_back(static_cast<size_t>(game->disc_count));
     }
     read_data_state(l, true);
@@ -1651,6 +1560,8 @@ void setup_open(Launcher *l, size_t index) {
     s.view = SETUP_VIEW_STEP;
     s.open = true;
     s.game = index;
+    if (!folder_bytes_free(game_folder(l, app_games()[s.game]), s.bytes_free))
+        s.bytes_free = 0;
 }
 
 /* The game plays from its data now. */
@@ -1674,8 +1585,9 @@ void setup_delete(Launcher *l) {
         return;
     std::string failed;
     art_stop(l);
-    art_remove(game_folder(game));
-    const bool removed = game_files_remove(game, game_folder(game), failed);
+    const std::string folder = game_folder(l, game);
+    art_remove(folder);
+    const bool removed = game_files_remove(game, folder, failed);
     read_data_state(l, true);
     setup_look(l);
     if (removed) {
@@ -1704,6 +1616,7 @@ void setup_choose(Launcher *l, bool folder) {
             return;
         pick.open = true;
         pick.ready = false;
+        pick.kind = SETUP_PICK_DISC;
         pick.game = l->setup.game;
     }
     if (folder)
@@ -1711,6 +1624,50 @@ void setup_choose(Launcher *l, bool folder) {
     else
         zp_open_file_dialog_filtered(l->window, ui_text("launcher.disc_dialog"), ui_text("launcher.setup.filter"),
                                      "iso;chd;cso;zso", setup_chosen, &pick);
+}
+
+void setup_choose_dest(Launcher *l) {
+    SetupPick &pick = *l->setup.pick;
+    {
+        std::lock_guard<std::mutex> lock(pick.mutex);
+        if (pick.open)
+            return;
+        pick.open = true;
+        pick.ready = false;
+        pick.kind = SETUP_PICK_DEST;
+        pick.game = l->setup.game;
+    }
+    zp_open_folder_dialog(l->window, ui_text("launcher.setup.dest_dialog"), setup_chosen, &pick);
+}
+
+void setup_take_dest(Launcher *l, size_t index, const std::string &path) {
+    SetupScreen &s = l->setup;
+    const std::vector<const ZGameModule *> &games = app_games();
+    if (index >= games.size())
+        return;
+    const ZGameModule *game = games[index];
+    std::vector<std::string> others;
+    for (size_t i = 0; i < games.size(); i++) {
+        if (i != index)
+            others.push_back(game_folder(l, games[i]));
+    }
+    const std::string chosen = data_folder_choose_path(game, path, others);
+    if (ZcfgOption *opt = data_folder_option(l->settings.registry, game->id)) {
+        art_stop(l);
+        zcfg_set_string(opt, chosen.c_str());
+        if (l->settings.autosave)
+            settings_autosave_flush(l->settings.autosave);
+        if (index < l->art.tried.size())
+            std::fill(l->art.tried[index].begin(), l->art.tried[index].end(), false);
+        read_data_state(l, true);
+        setup_look(l);
+        s.message.clear();
+        s.good.clear();
+        if (l->data[index].can_start())
+            s.message = s.good = ui_text("launcher.setup.dest_found");
+        zlog_write(l->log, ZLOG_INFO, "setup: data folder of %s set to '%s'", game->id,
+                   game_folder(l, game).c_str());
+    }
 }
 
 /* Reads on a thread of its own which disc the path is: a drive or a network folder can be slow. */
@@ -1776,7 +1733,7 @@ void setup_take_disc(Launcher *l) {
         s.looks[check.game][disc].found(check.path);
         setup_look(l);
         s.message = identity.variant[0] == '\0' ? ui_text("launcher.convert.untested") : "";
-        if (!disc_choices_write(game_folder(game), s.chosen[check.game]))
+        if (!disc_choices_write(data_folder_default(game->id), s.chosen[check.game]))
             zlog_write(l->log, ZLOG_WARN, "setup: the chosen disc of %s could not be remembered", game->id);
         if (setup_disc_converted(l, check.game, identity.disc))
             s.message = ui_format("launcher.setup.already", {disc_name(identity.disc)});
@@ -1800,16 +1757,22 @@ void setup_poll(Launcher *l) {
     SetupScreen &s = l->setup;
     std::string path;
     size_t game = 0;
+    SetupPickKind kind = SETUP_PICK_DISC;
     {
         std::lock_guard<std::mutex> lock(s.pick->mutex);
         if (s.pick->ready && !s.check.started) {
             s.pick->ready = s.pick->open = false;
             path.swap(s.pick->path);
             game = s.pick->game;
+            kind = s.pick->kind;
         }
     }
-    if (!path.empty())
-        setup_check(l, game, path);
+    if (!path.empty()) {
+        if (kind == SETUP_PICK_DEST)
+            setup_take_dest(l, game, path);
+        else
+            setup_check(l, game, path);
+    }
     if (s.check.started && !s.check.running.load()) {
         s.check.thread.join();
         s.check.started = false;
@@ -1915,6 +1878,25 @@ HomeDialog setup_dialog(Launcher *l) {
             button(SETUP_BUTTON_DELETE_YES, "launcher.setup.delete_yes");
         return d;
     }
+    if (s.view == SETUP_VIEW_DEST) {
+        const std::string current = game_folder(l, game);
+        const std::string program_dir = data_folder_program(game->id);
+        const std::string default_dir = data_folder_default(game->id);
+        const bool writable = data_folder_program_writable();
+        d.title = ui_format("launcher.setup.dest_title", {game->label});
+        d.text = ui_text("launcher.setup.dest_text");
+        d.rows.push_back({ui_text("launcher.setup.save_to"), data_folder_display(current), false});
+        if (writable)
+            d.rows.push_back({ui_text("launcher.setup.dest_program_row"), data_folder_display(program_dir),
+                              data_folder_same(current, program_dir)});
+        if (writable && !data_folder_same(current, program_dir))
+            button(SETUP_BUTTON_DEST_PROGRAM, "launcher.setup.dest_program");
+        button(SETUP_BUTTON_DEST_CUSTOM, "launcher.setup.dest_custom");
+        if (!data_folder_same(current, default_dir))
+            button(SETUP_BUTTON_DEST_DEFAULT, "launcher.setup.dest_default");
+        button(SETUP_BUTTON_DEST_BACK, "launcher.setup.delete_no");
+        return d;
+    }
     if (s.view == SETUP_VIEW_DATA) {
         d.title = ui_format("launcher.setup.data", {game->label});
         d.text = ui_text("launcher.setup.data_text");
@@ -1923,6 +1905,7 @@ HomeDialog setup_dialog(Launcher *l) {
             d.rows.push_back(
                 {disc_name(disc), ui_text(there ? "launcher.disc_converted" : "launcher.disc_missing"), there});
         }
+        d.rows.push_back({ui_text("launcher.setup.save_to"), data_folder_display(game_folder(l, game)), false});
         d.rows.push_back({ui_text("launcher.setup.data_size"), size_text(s.bytes[s.game]), false});
         if (s.bytes_free)
             d.rows.push_back({ui_text("launcher.setup.data_free"), size_text(s.bytes_free), false});
@@ -1933,6 +1916,8 @@ HomeDialog setup_dialog(Launcher *l) {
         if (!busy && state.main)
             button(SETUP_BUTTON_CHECK, "launcher.setup.data_check");
         button(SETUP_BUTTON_OPEN_FOLDER, "launcher.setup.data_folder");
+        if (!busy && !playing)
+            button(SETUP_BUTTON_DEST, "launcher.setup.dest_change");
         if (!busy && !playing && s.bytes[s.game])
             button(SETUP_BUTTON_DELETE, "launcher.setup.data_delete");
         button(SETUP_BUTTON_CLOSE, "launcher.setup.close");
@@ -2012,6 +1997,11 @@ HomeDialog setup_dialog(Launcher *l) {
         break;
     }
     }
+    if (step != SETUP_READY || !missing.empty()) {
+        d.rows.push_back({ui_text("launcher.setup.save_to"), data_folder_display(game_folder(l, game)), false});
+        if (s.bytes_free)
+            d.rows.push_back({ui_text("launcher.setup.data_free"), size_text(s.bytes_free), false});
+    }
     if (!waiting.empty() && !other_running)
         button(SETUP_BUTTON_CONVERT, waiting.size() > 1 ? "launcher.setup.convert_all" : "launcher.convert");
     if (other_running && d.message.empty())
@@ -2021,6 +2011,8 @@ HomeDialog setup_dialog(Launcher *l) {
         button(SETUP_BUTTON_FILE, waiting.empty() ? "launcher.setup.choose_file" : "launcher.setup.choose_another");
         button(SETUP_BUTTON_FOLDER, "launcher.setup.choose_folder");
     }
+    if (!other_running && !playing && (step != SETUP_READY || !missing.empty()))
+        button(SETUP_BUTTON_DEST, "launcher.setup.dest_change");
     button(SETUP_BUTTON_CLOSE, "launcher.setup.close");
     return d;
 }
@@ -2053,6 +2045,26 @@ void setup_button(Launcher *l, int id) {
     switch (id) {
     case SETUP_BUTTON_FILE: setup_choose(l, false); break;
     case SETUP_BUTTON_FOLDER: setup_choose(l, true); break;
+    case SETUP_BUTTON_DEST:
+        if (!l->conversion.running.load() && !l->play_requested && !setup_playing(l, s.game)) {
+            s.dest_return = s.view == SETUP_VIEW_DATA ? SETUP_VIEW_DATA : SETUP_VIEW_STEP;
+            s.message.clear();
+            s.view = SETUP_VIEW_DEST;
+        }
+        break;
+    case SETUP_BUTTON_DEST_PROGRAM:
+        s.view = s.dest_return;
+        setup_take_dest(l, s.game, data_folder_program(app_games()[s.game]->id));
+        break;
+    case SETUP_BUTTON_DEST_CUSTOM:
+        s.view = s.dest_return;
+        setup_choose_dest(l);
+        break;
+    case SETUP_BUTTON_DEST_DEFAULT:
+        s.view = s.dest_return;
+        setup_take_dest(l, s.game, data_folder_default(app_games()[s.game]->id));
+        break;
+    case SETUP_BUTTON_DEST_BACK: s.view = s.dest_return; break;
     case SETUP_BUTTON_CONVERT:
         s.waiting_before = static_cast<int>(setup_waiting_discs(l, s.game).size());
         setup_convert(l, s.game);
@@ -2081,7 +2093,7 @@ void setup_button(Launcher *l, int id) {
         break;
     case SETUP_BUTTON_OPEN_FOLDER:
         s.message =
-            zp_open_folder(game_folder(app_games()[s.game]).c_str()) ? "" : ui_text("launcher.setup.data_no_folder");
+            zp_open_folder(game_folder(l, app_games()[s.game]).c_str()) ? "" : ui_text("launcher.setup.data_no_folder");
         break;
     case SETUP_BUTTON_DELETE:
         s.message.clear();
@@ -2097,6 +2109,8 @@ void setup_button(Launcher *l, int id) {
         /* Back from the question goes to the data it was asked from. */
         if (id == HOME_DIALOG_BACK && s.view == SETUP_VIEW_DELETE)
             s.view = SETUP_VIEW_DATA;
+        else if (id == HOME_DIALOG_BACK && s.view == SETUP_VIEW_DEST)
+            s.view = s.dest_return;
         else
             s.open = false;
         break;
@@ -2124,19 +2138,142 @@ void test_click(Launcher *l) {
 
 /* What a row of the settings screen asks for: a file or folder, a save to move, or a folder to
  * look at. */
+void update_check_now(Launcher *l);
+
 void follow_link(Launcher *l, int link, const SettingsRow &row) {
     if (path_pick_open(l->path_pick, link, l->settings.registry, l->window))
         return;
+    if (saves_pick_open(&l->saves, link, game_by_id(row.game), row.slot, l->window))
+        return;
     switch (link) {
-    case SETTINGS_LINK_IMPORT: saves_ask_import(l, game_by_id(row.game)); return;
-    case SETTINGS_LINK_EXPORT: saves_ask_export(l, game_by_id(row.game), row.slot); return;
     case SETTINGS_LINK_LICENSES: open_licenses(l, row.folder); return;
+    case SETTINGS_LINK_CHECK_UPDATES: update_check_now(l); return;
+    case SETTINGS_LINK_PORTABLE:
+        if (portable_mode_set(!portable_mode_marker_exists())) {
+            zlog_write(l->log, ZLOG_INFO, "portable mode marker %s (takes effect on next launch)",
+                       portable_mode_marker_exists() ? "created" : "removed");
+            home_reload_settings(l->home);
+        }
+        return;
     default: return;
     }
 }
 
 /* The main screen's frame: its list of episodes from the games' data, the dialog that sets a game up,
  * and what was chosen on them. */
+/* ---- The update check (update.h) ---- */
+
+enum { UPDATE_BUTTON_PAGE = 1, UPDATE_BUTTON_LATER, UPDATE_BUTTON_SKIP, UPDATE_BUTTON_CLOSE };
+
+void update_begin(Launcher *l) {
+    if (!l->updater) {
+        UpdateSetup setup;
+        setup.version = ZOHAR_VERSION;
+        setup.user_agent = std::string("ProjectZohar/") + ZOHAR_VERSION;
+        setup.source = l->args.update_source;
+        setup.log = l->log;
+        l->updater = update_create(setup);
+    }
+    l->update_answered = false;
+    update_check(l->updater);
+}
+
+/* At the start: looks for a new release only when the user turned the check on. Tests and automated
+ * runs look only when they ask for it, with --update-source or the word update of --launcher-open. */
+void update_start(Launcher *l) {
+    const bool test = !l->args.update_source.empty() || open_word(l->args.launcher_open, "update", nullptr);
+    const bool plain_start = l->args.launcher_open.empty() && l->args.launcher_frames == 0 && !l->args.hidden;
+    if (l->automatic || l->args.no_update_check || !zcfg_get_bool(l->settings.update.check) || (!plain_start && !test))
+        return;
+    update_begin(l);
+}
+
+/* Check for updates on the Settings screen: the answer shows whatever it is, over the settings. */
+void update_check_now(Launcher *l) {
+    l->update_manual = true;
+    if (update_busy(l->updater)) {
+        l->update_answered = false; /* the dialog follows the check that runs, from the start or before */
+        return;
+    }
+    update_begin(l);
+}
+
+/* Whether another of the launcher's dialogs or screens is in front: the question of a check at the
+ * start waits for it. */
+bool update_waits(Launcher *l) {
+    return l->pied_piper_prompt || saves_pick_active(&l->saves) || !l->notice.empty() ||
+           l->mods.stage != MODS_STAGE_IDLE || l->mods.failed || home_settings_shown(l->home) ||
+           home_account_asks(l->home) || home_mods(l->home) || l->setup.open;
+}
+
+/* The check's dialog, when one is to show. */
+bool update_dialog(Launcher *l, HomeDialog *d) {
+    if (!l->updater || !l->home || l->update_answered)
+        return false;
+    const UpdateState s = update_state(l->updater);
+    if (!l->update_manual &&
+        (s.stage != UPDATE_FOUND || update_waits(l) || s.version == zcfg_get_string(l->settings.update.skipped)))
+        return false;
+    d->title = ui_text("launcher.update.title");
+    switch (s.stage) {
+    case UPDATE_CHECKING:
+        d->text = ui_text("launcher.update.checking");
+        d->buttons = {{UPDATE_BUTTON_CLOSE, ui_text("launcher.update.close")}};
+        return true;
+    case UPDATE_FOUND:
+        d->text = message_text("launcher.update.text", {s.version, ZOHAR_VERSION});
+        d->buttons = {{UPDATE_BUTTON_PAGE, ui_text("launcher.update.page")},
+                      {UPDATE_BUTTON_LATER, ui_text("launcher.update.later")},
+                      {UPDATE_BUTTON_SKIP, ui_text("launcher.update.skip")}};
+        return true;
+    case UPDATE_CURRENT:
+        d->text = message_text("launcher.update.current", {ZOHAR_VERSION});
+        d->buttons = {{UPDATE_BUTTON_CLOSE, ui_text("launcher.update.close")}};
+        return true;
+    case UPDATE_FAILED:
+        d->text = ui_text("launcher.update.failed");
+        d->message = s.why;
+        d->buttons = {{UPDATE_BUTTON_CLOSE, ui_text("launcher.update.close")}};
+        return true;
+    default: return false;
+    }
+}
+
+void update_answer(Launcher *l, int choice) {
+    if (choice == HOME_DIALOG_NONE)
+        return;
+    const UpdateState s = update_state(l->updater);
+    static const char *const kChoices[] = {"", "open the release page", "later", "skip this version", "close"};
+    zlog_write(l->log, ZLOG_INFO, "update check: answered %s",
+               choice >= UPDATE_BUTTON_PAGE && choice <= UPDATE_BUTTON_CLOSE ? kChoices[choice] : "by leaving");
+    if (choice == UPDATE_BUTTON_PAGE && !zp_open_url(s.page.c_str())) {
+        zlog_write(l->log, ZLOG_WARN, "the browser could not be opened for '%s'", s.page.c_str());
+        l->notice_title = ui_text("launcher.update.title");
+        l->notice = message_text("launcher.update.open_failed", {s.page});
+    }
+    if (choice == UPDATE_BUTTON_SKIP)
+        zcfg_set_string(l->settings.update.skipped, s.version.c_str());
+    l->update_answered = true;
+    l->update_manual = false;
+}
+
+/* --launcher-open update=page|later|skip answers the question for tests (page logs the address
+ * instead of opening the browser). */
+void update_poll(Launcher *l) {
+    std::string answer;
+    if (!l->updater || l->update_answered || !open_word(l->args.launcher_open, "update", &answer))
+        return;
+    const UpdateState s = update_state(l->updater);
+    if (s.stage != UPDATE_FOUND && s.stage != UPDATE_CURRENT && s.stage != UPDATE_FAILED)
+        return;
+    if (s.stage == UPDATE_FOUND && answer == "page") {
+        zlog_write(l->log, ZLOG_INFO, "update check: the test would open %s", s.page.c_str());
+        l->update_answered = true;
+    } else {
+        update_answer(l, s.stage == UPDATE_FOUND && answer == "skip" ? UPDATE_BUTTON_SKIP : UPDATE_BUTTON_LATER);
+    }
+}
+
 void home_frame(Launcher *l) {
     /* Not while the window's size changes: reading the data takes longer than a frame. */
     if (!home_resizing(l->home) && read_data_state(l, false))
@@ -2179,12 +2316,14 @@ void home_frame(Launcher *l) {
     }
 
     const int choice = home_take_dialog(l->home);
-    const std::string typed = home_dialog_text(l->home);
+    std::string typed = home_dialog_text(l->home);
     /* Dispatch the user's answer to the dialog that was on screen before polling async OS dialogs,
      * so a newly finished picker cannot hijack a button click meant for another dialog. */
     if (l->automatic) {
         if (choice == SETUP_BUTTON_STOP)
             l->conversion.cancel.store(true);
+    } else if (l->update_shown) {
+        update_answer(l, choice);
     } else if (l->pied_piper_prompt) {
         if (choice == 1 && !zp_open_url(kPiedPiperUrl)) {
             zlog_write(l->log, ZLOG_WARN, "the browser could not be opened for '%s'", kPiedPiperUrl);
@@ -2193,20 +2332,26 @@ void home_frame(Launcher *l) {
         }
         if (choice != HOME_DIALOG_NONE)
             l->pied_piper_prompt = false;
-    } else if (l->saves.stage != SAVES_IDLE)
-        saves_answer(l, choice);
-    else if (!l->notice.empty())
+    } else if (saves_pick_active(&l->saves)) {
+        if (saves_pick_answer(&l->saves, choice, l->window, saves_target(l)))
+            home_reload_settings(l->home);
+    } else if (!l->notice.empty())
         l->notice = choice == HOME_DIALOG_NONE ? l->notice : "";
     else if (l->mods.stage != MODS_STAGE_IDLE || l->mods.failed)
         mods_answer(l, choice);
-    else if (home_settings_shown(l->home))
+    else if (home_settings_shown(l->home) || home_account_asks(l->home))
         home_settings_answer(l->home, choice, typed);
     else if (home_mods(l->home))
         mods_answer(l, choice);
     else
         setup_button(l, choice);
+    wipe_secret(typed);
     mods_poll(l);
-    saves_poll(l);
+    update_poll(l);
+    bool saves_reload = false;
+    saves_pick_poll(&l->saves, saves_target(l), &saves_reload);
+    if (saves_reload)
+        home_reload_settings(l->home);
     path_pick_take(l->path_pick);
     SettingsRow row;
     const int link = home_take_link(l->home, &row);
@@ -2234,17 +2379,20 @@ void home_frame(Launcher *l) {
     case HOME_NONE: break;
     }
     HomeDialog question;
+    bool update_now = false;
     if (l->automatic) {
         question = conversion_dialog(l);
         question.text.clear(); /* it speaks of Hide */
         question.buttons = {{SETUP_BUTTON_STOP, ui_text("launcher.convert.stop")}};
+        home_set_dialog(l->home, &question);
+    } else if ((update_now = update_dialog(l, &question))) {
         home_set_dialog(l->home, &question);
     } else if (l->pied_piper_prompt) {
         question.title = ui_text("launcher.pied_piper.modal_title");
         question.text = std::string(ui_text("launcher.pied_piper.modal_text")) + "\n" + kPiedPiperUrl;
         question.buttons = {{1, ui_text("launcher.pied_piper.accept")}, {2, ui_text("launcher.pied_piper.cancel")}};
         home_set_dialog(l->home, &question);
-    } else if (saves_dialog(l, &question)) {
+    } else if (saves_pick_dialog(&l->saves, &question)) {
         home_set_dialog(l->home, &question);
     } else if (!l->notice.empty()) {
         question.title = l->notice_title;
@@ -2253,7 +2401,7 @@ void home_frame(Launcher *l) {
         home_set_dialog(l->home, &question);
     } else if (mods_dialog(l, &question)) {
         home_set_dialog(l->home, &question);
-    } else if (home_settings_shown(l->home)) {
+    } else if (home_settings_shown(l->home) || home_account_asks(l->home)) {
         home_set_dialog(l->home, home_settings_question(l->home, &question) ? &question : nullptr);
     } else if (home_mods(l->home)) {
         home_set_dialog(l->home, nullptr);
@@ -2264,6 +2412,7 @@ void home_frame(Launcher *l) {
     } else {
         home_set_dialog(l->home, nullptr);
     }
+    l->update_shown = update_now;
     if (home_typing(l->home) != l->typing) {
         l->typing = !l->typing;
         zp_window_text_input(l->window, l->typing);
@@ -2356,8 +2505,9 @@ bool switch_fullscreen(void *user, bool down) {
 
 bool alt_enter(const ZpEvent &event) {
     ZiBinding enter = {}, keypad = {};
-    return event.type == ZP_EVENT_KEY_DOWN && event.c && zi_source_parse("key:Return", &enter) == Z_OK &&
-           zi_source_parse("key:KeypadEnter", &keypad) == Z_OK && (event.a == enter.code || event.a == keypad.code);
+    return event.type == ZP_EVENT_KEY_DOWN && (event.c & ZP_KEY_MOD_ALT) &&
+           zi_source_parse("key:Return", &enter) == Z_OK && zi_source_parse("key:KeypadEnter", &keypad) == Z_OK &&
+           (event.a == enter.code || event.a == keypad.code);
 }
 
 /* The setting Display, as a text that changes with it. The window follows a change of the setting only, so
@@ -2434,6 +2584,10 @@ void hide_for_game(Launcher *l, bool focus_lost) {
 
 /* The game has ended, in whatever way: the launcher is back in front if it was hidden or asked for. */
 void session_ended(Launcher *l, int reason) {
+    if (reason == Z_EXIT_TO_DESKTOP) {
+        l->quit = true;
+        return;
+    }
     const bool back = l->hidden_for_game || reason == Z_EXIT_TO_LAUNCHER;
     if (!l->render) {
         /* The device again, and a first frame drawn before the window shows, so that it never shows empty. */
@@ -2471,34 +2625,36 @@ int category_index(const std::string &id) {
     return 0;
 }
 
-/* --launcher-open saves: the page of the saves. Tests only: import=PATH and export=SLOT:PATH act on the saves
- * of saves=ID, the first game without it, as if the system's dialog had chosen that file. */
+/* --launcher-open saves: the page of the saves. Tests only: import=PATH, export=SLOT:PATH and export=all:PATH act on
+ * the saves of saves=ID, the first game without it, as if the system's dialog had chosen that file. */
 void open_saves(Launcher *l) {
     SettingsPage page;
     page.kind = SETTINGS_PAGE_SAVES;
     home_show_settings(l->home, category_index("saves"));
     home_open_page(l->home, page);
     std::string path;
-    SavesScreen &s = l->saves;
-    s.game = app_games()[open_game(l, "saves")];
+    const ZGameModule *game = app_games()[open_game(l, "saves")];
     const bool import = open_word(l->args.launcher_open, "import", &path);
-    s.exporting = !import && open_word(l->args.launcher_open, "export", &path);
+    const bool exporting = !import && open_word(l->args.launcher_open, "export", &path);
     const size_t colon = path.find(':');
-    if (!import && (!s.exporting || colon == std::string::npos))
+    if (!import && (!exporting || colon == std::string::npos))
         return;
-    if (s.exporting) {
-        s.slot = std::atoi(path.substr(0, colon).c_str());
+    bool all = false;
+    int slot = 0;
+    if (exporting) {
+        all = path.substr(0, colon) == "all";
+        slot = std::atoi(path.substr(0, colon).c_str());
         path = path.substr(colon + 1);
     }
-    saves_pick_begin(*s.pick);
-    saves_source_chosen(s.pick, path.c_str());
+    saves_pick_inject(&l->saves, game, exporting, all, slot, path);
 }
 
 /* The screen that --launcher-open names: settings=CATEGORY, mods=ID, or a page of the settings (saves, controls,
- * about). down=N moves N rows down. */
+ * about). down=N moves N rows down, pad=shapes|xbox|nintendo shows that controller's button prompts. */
 void open_screen(Launcher *l) {
-    std::string category, down;
+    std::string category, down, pad;
     SettingsPage page;
+    bool opened = true;
     if (open_word(l->args.launcher_open, "settings", &category)) {
         home_show_settings(l->home, category_index(category));
     } else if (open_word(l->args.launcher_open, "mods", nullptr)) {
@@ -2514,16 +2670,24 @@ void open_screen(Launcher *l) {
         home_show_settings(l->home, category_index("advanced"));
         home_open_page(l->home, page);
     } else {
-        return;
+        opened = false;
     }
     ZiBinding key = {};
-    if (!open_word(l->args.launcher_open, "down", &down) || zi_source_parse("key:Down", &key) != Z_OK)
-        return;
-    ZpEvent event = {};
-    event.type = ZP_EVENT_KEY_DOWN;
-    event.a = key.code;
-    for (int i = 0; i < std::atoi(down.c_str()); i++)
-        home_event(l->home, &event);
+    if (opened && open_word(l->args.launcher_open, "down", &down) && zi_source_parse("key:Down", &key) == Z_OK) {
+        ZpEvent event = {};
+        event.type = ZP_EVENT_KEY_DOWN;
+        event.a = key.code;
+        for (int i = 0; i < std::atoi(down.c_str()); i++)
+            home_event(l->home, &event);
+    }
+    if (open_word(l->args.launcher_open, "pad", &pad)) {
+        if (pad == "shapes" || pad == "ps")
+            home_set_pad_family(l->home, ZP_GAMEPAD_SHAPES);
+        else if (pad == "xbox")
+            home_set_pad_family(l->home, ZP_GAMEPAD_XBOX);
+        else if (pad == "nintendo")
+            home_set_pad_family(l->home, ZP_GAMEPAD_NINTENDO);
+    }
 }
 
 /* convert=DISC converts into the data of the game the disc belongs to, or for the game game=ID names as a
@@ -2556,10 +2720,21 @@ int app_run_launcher(const AppArgs &args) {
     l.automatic = open_word(args.launcher_open, "convert", nullptr) || open_word(args.launcher_open, "render", nullptr);
     /* An automated run has no one to press Play: it starts the first game that has data. */
     if (!l.automatic && args.launcher_frames == 0 && (args.frame_limit > 0 || args.hidden)) {
+        ZcfgRegistry *probe = zcfg_registry_create();
+        std::vector<std::string> game_ids;
+        for (const ZGameModule *game : app_games())
+            game_ids.push_back(game->id);
+        data_folder_register_options(probe, game_ids);
+        char cfg_folder[1024];
+        if (zp_path(ZP_PATH_CONFIG, cfg_folder, sizeof(cfg_folder)) == Z_OK)
+            zcfg_load(probe, (std::string(cfg_folder) + "settings.toml").c_str());
         for (const ZGameModule *game : app_games()) {
-            if (!args.pack.empty() || game_data_state(game, game_folder(game)).main)
+            if (!args.pack.empty() || game_data_state(game, data_folder_resolve(game, probe)).main) {
+                zcfg_registry_destroy(probe);
                 return start_session(&l, game, true) == Z_EXIT_ERROR ? Z_EXIT_ERROR : Z_EXIT_QUIT;
+            }
         }
+        zcfg_registry_destroy(probe);
         zlog_write(l.log, ZLOG_ERROR, "no game data was found");
         return Z_EXIT_ERROR;
     }
@@ -2571,11 +2746,13 @@ int app_run_launcher(const AppArgs &args) {
     /* The main screen's picture is read while the window and the graphics card start, so that it
      * shows with the first frame. */
     if (!l.automatic)
-        for (const ZGameModule *game : app_games())
-            if (const int shown = art_shown(game, game_folder(game)); shown >= 0) {
-                ui_art_preload(art_picture_path(game_folder(game), shown));
+        for (const ZGameModule *game : app_games()) {
+            const std::string folder = game_folder(&l, game);
+            if (const int shown = art_shown(game, folder); shown >= 0) {
+                ui_art_preload(art_picture_path(folder, shown));
                 break;
             }
+        }
     l.controls = program_controls_create(l.settings.input.program);
     program_controls_on(l.controls, "window_mode", switch_fullscreen, &l);
     ZpWindowDesc desc = {};
@@ -2622,17 +2799,23 @@ int app_run_launcher(const AppArgs &args) {
         SettingsRows rows;
         rows.registry = l.settings.registry;
         rows.input = l.settings.input_runtime;
-        for (const ZGameModule *game : app_games())
+        for (const ZGameModule *game : app_games()) {
             rows.games.push_back({game->id, game->label});
+            if (game->achievements)
+                rows.achievement_games.push_back(game->id);
+        }
         rows.components.assign(std::begin(kComponents), std::end(kComponents));
         rows.saves = [&l]() { return saves_list(&l); };
         home_set_settings(l.home, rows);
+        home_check_account(l.home);
         home_set_mods(l.home, mods_source(&l));
         if (!l.automatic)
             open_screen(&l);
     }
     if (l.automatic)
         start_automatic(&l);
+    else if (l.home)
+        update_start(&l);
 
     l.width = w;
     l.height = h;
@@ -2665,7 +2848,7 @@ int app_run_launcher(const AppArgs &args) {
         }
         const bool home_moves = l.home && home_moving(l.home);
         bool busy = l.automatic || l.conversion.running.load() || l.play_requested ||
-                    l.mods.stage == MODS_STAGE_COPYING || l.setup.check.started || home_moves;
+                    l.mods.stage == MODS_STAGE_COPYING || l.setup.check.started || home_moves || update_busy(l.updater);
         if (l.hidden_for_game)
             zp_wait_event(kHiddenWaitNs);
         else if (!busy && settle == 0)
@@ -2774,6 +2957,7 @@ int app_run_launcher(const AppArgs &args) {
     if (l.conversion.thread.joinable())
         l.conversion.thread.join();
     art_stop(&l);
+    update_destroy(l.updater);
     if (l.setup.check.thread.joinable())
         l.setup.check.thread.join();
     /* A game still playing goes on without the launcher. */
@@ -2805,15 +2989,7 @@ int app_run_launcher(const AppArgs &args) {
         if (!open)
             delete l.mods.dialog;
     }
-    {
-        bool open = false;
-        {
-            std::lock_guard<std::mutex> lock(l.saves.pick->mutex);
-            open = l.saves.pick->open;
-        }
-        if (!open)
-            delete l.saves.pick;
-    }
+    saves_pick_destroy(&l.saves);
     if (!l.path_pick->option)
         delete l.path_pick;
     zp_shutdown();

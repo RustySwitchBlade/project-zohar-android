@@ -31,7 +31,7 @@ Both decoders give pictures as a `ZvPicture`: width, height, RGBA bytes, the ind
 
 The RGBA pictures are ready to become runtime images of the renderer (see [Rendering](render.md)). Their alpha byte is 128, not 255. The console's blending counts alpha from 0 to 128, with 128 meaning fully opaque, and the renderer keeps that scale so that game code can blend movie pictures exactly as it blended them on the console.
 
-Video arrives as planar YUV, brightness and two colour planes, at full, half or quarter colour resolution (4:4:4, 4:2:2 or 4:2:0). The module converts it to RGB with the matrix of standard-definition video and the studio range of values, or the full range when the picture says it uses it. Any other picture format ends the movie with `Z_ERROR_UNSUPPORTED`.
+Video arrives as planar YUV, brightness and two colour planes, at full, half or quarter colour resolution (4:4:4, 4:2:2 or 4:2:0). The module converts it to RGB with the matrix of standard-definition video (BT.601) and the studio range of values, or the full range when the picture says it uses it; replacement movies of 720 lines or more use the HD matrix (BT.709) unless the file names a standard-definition matrix (BT.601 or FCC). Any other picture format ends the movie with `Z_ERROR_UNSUPPORTED`.
 
 ## The general decoder
 
@@ -48,7 +48,7 @@ The general decoder reads every movie except the games' program streams.
 | `zv_display_aspect` | The shape of the pictures on a screen: the width over the height times the shape of a pixel the file states, square when it states none |
 | `zv_close` | Frees the movie and its file |
 
-`ZvOpenParams` holds the kind of movie (`ZV_KIND_AUTO`, `ZV_KIND_PSS`, `ZV_KIND_IPU`) and whether to loop. With `ZV_KIND_AUTO` the first four bytes decide: `ipum` selects the IPU reader, a pack start code (`00 00 01 BA`) the MPEG program stream reader, and anything else is left to the library's own probing. That probing is how a replacement movie in Matroska or WebM opens through the same call. The decoder reads through callbacks on the file or the memory, takes the best video stream, ignores the others, and seeks back to the start at the end of a looping movie. A movie that the probing recognised decodes on the processor's threads, since it may be large, and its pictures of 720 lines or more are converted with the matrix of HD video (BT.709) unless the file names the one of standard definition. Pictures of 10 bits per sample are taken too.
+`ZvOpenParams` holds the kind of movie (`ZV_KIND_AUTO`, `ZV_KIND_PSS`, `ZV_KIND_IPU`) and whether to loop. With `ZV_KIND_AUTO` the first four bytes decide: `ipum` selects the IPU reader, a pack start code (`00 00 01 BA`) the MPEG program stream reader, and anything else is left to the library's own probing. That probing is how a replacement movie in Matroska or WebM opens through the same call. The decoder reads through callbacks on the file or the memory, takes the best video stream, ignores the others, and seeks back to the start at the end of a looping movie. A movie that the probing recognised decodes on the processor's threads, since it may be large, and its pictures of 720 lines or more are converted with the matrix of HD video (BT.709) unless the file names a standard-definition one (BT.601 or FCC). Pictures of 10 bits per sample are taken too.
 
 ### Pictures by their time
 

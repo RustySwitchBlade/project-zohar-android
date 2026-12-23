@@ -8,6 +8,7 @@
  * is a pointer. sefPacketFlush ended the particle program's packet with a FLUSH code; the effects are drawn as they
  * are sent, so it does nothing.
  */
+#include <math.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -18,8 +19,10 @@
 #include "main/seft.h"
 #include "main/sefGeometry.h"
 #include "main/sv_get_image_item.h"
+#include "main/xenoActor.h"
 #include "quadword.h"
 #include "vu0_macro.h"
+#include "x3_step_audit.h"
 
 /* The key run's header sits in front of its first key: the part table, the matrix kind and the three flags at these
  * byte offsets. */
@@ -58,6 +61,7 @@ int x3_sdvFlareAllocHead(void) {
         if (x3_gSdvFlareTable.headFlags[cursor] == 0) {
             x3_gSdvFlareTable.headFlags[cursor] = 1;
             x3_gSdvFlareTable.headCursor = (cursor + 1) % SDV_FLARE_HEAD_COUNT;
+            x3_sdvFlareShowForget(cursor);
             return cursor;
         }
         cursor = (cursor + 1) % SDV_FLARE_HEAD_COUNT;
@@ -80,6 +84,7 @@ void x3_sdvFlareHeadRelease(int headIndex) {
         memset(head->imageIds, -1, sizeof(head->imageIds));
         x3_gSdvFlareTable.headFlags[headIndex] = 0;
         x3_gSdvFlareTable.headCursor = headIndex;
+        x3_sdvFlareShowForget(headIndex);
     }
 }
 
@@ -122,6 +127,7 @@ void x3_sdvFlareInitTable(void) {
     memset(&x3_gSdvFlareTable, 0, sizeof(x3_gSdvFlareTable));
     for (i = 0; i < SDV_FLARE_HEAD_COUNT; i++) {
         memset(x3_gSdvFlareTable.heads[i].imageIds, -1, sizeof(x3_gSdvFlareTable.heads[i].imageIds));
+        x3_sdvFlareShowForget(i);
     }
 }
 
@@ -319,3 +325,187 @@ void x3_sdvFlareUpdateOwner(SdvFlareOwner *owner, const void *scriptBase, int el
 }
 
 SdvFlareTable x3_gSdvFlareTable;
+
+/*
+ * PORT: the flare heads between two logic frames (see sefShowBegin in seft.c). Each claimed head keeps its placement
+ * matrix (interpolated with x3_XenoActorStepMatrixAt) and its position (xyz), heading (xyzw) and previousScale (via
+ * SefShowKept), puts the shown values in for r < 1 and restores the logic frame's values after the draw.
+ */
+#define SDV_FLARE_SHOW_VALUES 8
+#define SDV_FLARE_STEP_CUT 24.0f
+
+typedef struct SdvFlareShow {
+    unsigned long long logic;
+    const SdvFlareKey *keys;
+    SefShowKept scalars;
+    Matrix4 placementStart;
+    Matrix4 placementEnd;
+    Matrix4 placementShown;
+    float placementMove;
+    unsigned char hasLogic;
+    unsigned char placementPaired;
+    unsigned char placementPut;
+} SdvFlareShow;
+
+static SdvFlareShow sdvFlareShow[SDV_FLARE_HEAD_COUNT];
+static unsigned int sdvFlareShowChecks;
+
+static float sdvFlareDistance(const float a[4], const float b[4]) {
+    float dx = a[0] - b[0];
+    float dy = a[1] - b[1];
+    float dz = a[2] - b[2];
+
+    return zgs_console_sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+static void sdvFlareShowValues(SdvFlareHead *head, float *values[SEF_SHOW_VALUES_MAX]) {
+    values[0] = &head->position.x;
+    values[1] = &head->position.y;
+    values[2] = &head->position.z;
+    values[3] = &head->heading.x;
+    values[4] = &head->heading.y;
+    values[5] = &head->heading.z;
+    values[6] = &head->heading.w;
+    values[7] = &head->previousScale;
+}
+
+void x3_sdvFlareShowForget(int index) {
+    if (index >= 0 && index < SDV_FLARE_HEAD_COUNT) {
+        sdvFlareShow[index].logic = SEF_SHOW_NONE;
+        sdvFlareShow[index].keys = 0;
+        sdvFlareShow[index].hasLogic = 0;
+        sdvFlareShow[index].placementPaired = 0;
+        sdvFlareShow[index].placementPut = 0;
+        sdvFlareShow[index].placementMove = 0.0f;
+        x3_sefShowForget(&sdvFlareShow[index].scalars);
+    }
+}
+
+void x3_sdvFlareShowKeep(unsigned long long logic) {
+    float *values[SEF_SHOW_VALUES_MAX];
+    int i;
+
+    for (i = 0; i < SDV_FLARE_HEAD_COUNT; i++) {
+        SdvFlareHead *head = &x3_gSdvFlareTable.heads[i];
+        SdvFlareShow *show = &sdvFlareShow[i];
+
+        if (x3_gSdvFlareTable.headFlags[i] == 0) {
+            x3_sdvFlareShowForget(i);
+            continue;
+        }
+        if (show->hasLogic && show->keys != head->keys) {
+            x3_sdvFlareShowForget(i);
+        }
+        sdvFlareShowValues(head, values);
+        x3_sefShowKeep(&show->scalars, values, SDV_FLARE_SHOW_VALUES, logic);
+        if (show->hasLogic && show->logic != SEF_SHOW_NONE && show->logic + 1 == logic) {
+            const float move = sdvFlareDistance(show->placementEnd[3], head->placement[3]);
+            const float last = show->placementPaired ? show->placementMove : 0.0f;
+
+            memcpy(show->placementStart, show->placementEnd, sizeof(Matrix4));
+            if (move <= 2.0f * last + SDV_FLARE_STEP_CUT) {
+                show->placementPaired = 1;
+                show->placementMove = move;
+            } else {
+                show->placementPaired = 0;
+                show->placementMove = 0.0f;
+            }
+        } else {
+            show->placementPaired = 0;
+            show->placementMove = 0.0f;
+        }
+        memcpy(show->placementEnd, head->placement, sizeof(Matrix4));
+        show->logic = logic;
+        show->keys = head->keys;
+        show->hasLogic = 1;
+        show->placementPut = 0;
+    }
+}
+
+void x3_sdvFlareShowPut(float r) {
+    float *values[SEF_SHOW_VALUES_MAX];
+    int i;
+
+    if (!(r < 1.0f)) {
+        return;
+    }
+    for (i = 0; i < SDV_FLARE_HEAD_COUNT; i++) {
+        SdvFlareHead *head = &x3_gSdvFlareTable.heads[i];
+        SdvFlareShow *show = &sdvFlareShow[i];
+
+        show->placementPut = 0;
+        if (x3_gSdvFlareTable.headFlags[i] == 0 || !show->hasLogic || show->keys != head->keys) {
+            continue;
+        }
+        if (show->scalars.paired) {
+            sdvFlareShowValues(head, values);
+            x3_sefShowPut(&show->scalars, values, SDV_FLARE_SHOW_VALUES, r);
+        }
+        if (show->placementPaired && memcmp(head->placement, show->placementEnd, sizeof(Matrix4)) == 0 &&
+            memcmp(show->placementStart, show->placementEnd, sizeof(Matrix4)) != 0) {
+            x3_XenoActorStepMatrixAt(head->placement, show->placementStart, show->placementEnd, r);
+            memcpy(show->placementShown, head->placement, sizeof(Matrix4));
+            show->placementPut = 1;
+        }
+    }
+}
+
+void x3_sdvFlareShowTake(void) {
+    float *values[SEF_SHOW_VALUES_MAX];
+    int i;
+
+    for (i = 0; i < SDV_FLARE_HEAD_COUNT; i++) {
+        SdvFlareHead *head = &x3_gSdvFlareTable.heads[i];
+        SdvFlareShow *show = &sdvFlareShow[i];
+
+        if (show->scalars.put != 0) {
+            sdvFlareShowValues(head, values);
+            x3_sefShowTake(&show->scalars, values, SDV_FLARE_SHOW_VALUES);
+        }
+        if (show->placementPut != 0) {
+            if (memcmp(head->placement, show->placementShown, sizeof(Matrix4)) == 0) {
+                memcpy(head->placement, show->placementEnd, sizeof(Matrix4));
+            }
+            show->placementPut = 0;
+        }
+    }
+}
+
+void x3_sdvFlareShowAudit(unsigned long long logic, float reached) {
+    float place;
+    int i;
+
+    for (i = 0; i < SDV_FLARE_HEAD_COUNT; i++) {
+        const SdvFlareShow *show = &sdvFlareShow[i];
+
+        if (show->scalars.paired && show->scalars.logic != SEF_SHOW_NONE && show->scalars.logic + 1 == logic) {
+            if (x3_sefShowDiffers(&show->scalars, SDV_FLARE_SHOW_VALUES, reached, &place)) {
+                x3_step_pose_mismatch(X3_STEP_POSE_EFFECT, 0x38000 + i, logic, reached, place, 0.0f);
+            }
+            x3_step_pose_count(X3_STEP_POSE_EFFECT, ++sdvFlareShowChecks);
+        }
+        if (show->placementPaired && show->hasLogic && show->logic != SEF_SHOW_NONE && show->logic + 1 == logic) {
+            Matrix4 shown;
+            float turn = 0.0f;
+            int row;
+            int col;
+
+            x3_XenoActorStepMatrixAt(shown, show->placementStart, show->placementEnd,
+                                     reached >= 1.0f ? 1.0f : reached);
+            for (row = 0; row < 3; row++) {
+                for (col = 0; col < 3; col++) {
+                    const float d = fabsf(shown[row][col] - show->placementEnd[row][col]);
+
+                    if (d > turn) {
+                        turn = d;
+                    }
+                }
+            }
+            place = sdvFlareDistance(shown[3], show->placementEnd[3]);
+            if (fabsf(reached - 1.0f) > 1.0e-4f || place > 1.0e-3f || turn > 1.0e-4f) {
+                x3_step_pose_mismatch(X3_STEP_POSE_EFFECT, 0x39000 + i, logic, reached, place, turn);
+            }
+            x3_step_pose_count(X3_STEP_POSE_EFFECT, ++sdvFlareShowChecks);
+        }
+    }
+}

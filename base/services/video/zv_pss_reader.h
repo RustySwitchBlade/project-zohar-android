@@ -1,18 +1,23 @@
 /* Reader of the program stream packs of the games' movies.
  *
  * Written from the MPEG-2 systems standard (ISO/IEC 13818-1) and the format notes of the
- * game: every pack is 16,384 bytes, starts with a pack header and holds whole PES packets.
- * The file ends with the program end code after the last pack. */
+ * game: the original packs are 16,384 bytes, start with a pack header and hold whole PES
+ * packets, and the file ends with the program end code after the last pack. The reader uses
+ * a sliding byte buffer so PES packets that cross 16 KiB boundaries (such as re-muxed or
+ * alternate streams) are read whole without truncation. */
 #ifndef ZOHAR_ZV_PSS_READER_H
 #define ZOHAR_ZV_PSS_READER_H
 
 #include "zohar/zfs.h"
 
 #include <cstdint>
+#include <vector>
 
 namespace zv_pss {
 
-constexpr int kPackSize = 16384;
+constexpr int kPackSize = 131072; /* 128 KiB read granularity (half of ZPK_CHUNK_SIZE) */
+/* Large enough for any 16-bit PES packet (6 + 65,535 bytes) with read-ahead headroom. */
+constexpr int kBufferCapacity = 65536 + kPackSize;
 constexpr uint8_t kStreamPrivate1 = 0xBD;
 constexpr uint8_t kStreamVideoFirst = 0xE0, kStreamVideoLast = 0xEF;
 constexpr uint8_t kAudioTag[4] = {0xFF, 0xA1, 0x00, 0x00}; /* ADPCM, channel 0 */
@@ -40,17 +45,24 @@ class PackReader {
     int64_t skipped_bytes() const { return skipped_; }
 
   private:
-    int load_pack();
+    int ensure(int needed);
+    bool valid_resync_candidate();
+    void warn_skipped(int64_t offset);
+    void warn_truncated(int64_t offset, uint8_t code, int expected, int got);
 
     ZfsFile *file_;
     int64_t file_size_;
-    int64_t next_pack_offset_ = 0;
-    int64_t pack_offset_ = 0;
-    int pack_bytes_ = 0;
+    int64_t next_offset_ = 0;
+    int64_t buf_offset_ = 0;
+    int buf_bytes_ = 0;
     int cursor_ = 0;
     bool ended_ = false;
+    bool resyncing_ = false;
+    uint8_t unbounded_video_id_ = 0;
+    bool warned_skipped_ = false;
+    bool warned_truncated_ = false;
     int64_t skipped_ = 0;
-    uint8_t pack_[kPackSize];
+    std::vector<uint8_t> buf_;
 };
 
 /* The sound header in front of the sound body, in the first audio packet. */
@@ -77,12 +89,24 @@ class AudioReader {
     int64_t first_pts() const { return first_pts_; }
 
   private:
+    int64_t compute_gap_bytes(const uint8_t *body, int size, int64_t pts, int64_t skipped_delta);
+
     PackReader packs_;
     SoundHeader header_;
     bool has_header_ = false;
     bool started_ = false;
     int64_t position_ = 0;
     int64_t first_pts_ = -1;
+    int64_t last_pts_ = -1;
+    int last_raw_bytes_ = 0;
+    int64_t last_skipped_bytes_ = 0;
+    bool verify_phase_ = false;
+    bool warned_gap_ = false;
+    int64_t gap_remaining_ = 0;
+    std::vector<uint8_t> gap_buf_;
+    const uint8_t *pending_data_ = nullptr;
+    int pending_size_ = 0;
+    int64_t pending_pts_ = -1;
 };
 
 } // namespace zv_pss

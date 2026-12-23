@@ -261,9 +261,47 @@ int x2_picture_read(int base, int x, int y, int width, int height, void *rgba_ou
 
 /* ---- Texture sets read to a buffer of the game ---- */
 
+#define LOADED_SLOTS 128
+
+static const void *loaded_buffers[LOADED_SLOTS];
+
+static void loaded_note(const void *buffer) {
+    int i, free_slot = -1;
+
+    if (!buffer)
+        return;
+    for (i = 0; i < LOADED_SLOTS; i++) {
+        if (loaded_buffers[i] == buffer)
+            return;
+        if (!loaded_buffers[i] && free_slot < 0)
+            free_slot = i;
+    }
+    if (free_slot >= 0)
+        loaded_buffers[free_slot] = buffer;
+}
+
+static void loaded_remove(const void *buffer) {
+    int i;
+
+    for (i = 0; i < LOADED_SLOTS; i++) {
+        if (loaded_buffers[i] == buffer)
+            loaded_buffers[i] = 0;
+    }
+}
+
 int x2_picture_set_load(const void *buffer, const char *game_path) {
-    x2_symbols_forget();
-    return zgs_texture_buffer_load(x2_files_system(), render_context(), buffer, game_path);
+    ZgsTextureSet *previous = zgs_texture_buffer_set(buffer);
+    const char *previous_path = previous ? zgs_texture_buffer_path(buffer) : 0;
+    int count;
+
+    if (previous && (!previous_path || !game_path || strcmp(previous_path, game_path) != 0))
+        x2_symbols_forget_set(previous);
+    count = zgs_texture_buffer_load(x2_files_system(), render_context(), buffer, game_path);
+    if (count >= 0)
+        loaded_note(buffer);
+    else
+        loaded_remove(buffer);
+    return count;
 }
 
 ZrImage *x2_picture_set_image(const void *buffer, unsigned int base_block, unsigned int buffer_width, int *width,
@@ -306,15 +344,44 @@ static void uploads_remove_range(const void *start, size_t size) {
 }
 
 void x2_picture_set_release(const void *buffer) {
+    ZgsTextureSet *set = zgs_texture_buffer_set(buffer);
+
     uploads_remove(buffer);
-    x2_symbols_forget();
+    loaded_remove(buffer);
+    if (set)
+        x2_symbols_forget_set(set);
     zgs_texture_buffer_release(render_context(), buffer);
 }
 
 void x2_picture_set_release_range(const void *start, size_t size) {
+    const unsigned char *low = start;
+    int before, after, released = 0, i;
+
     uploads_remove_range(start, size);
-    x2_symbols_forget();
+    if (!start || size == 0) {
+        zgs_texture_buffer_release_range(render_context(), start, size);
+        return;
+    }
+    before = zgs_texture_buffer_count();
+    if (before == 0)
+        return;
+    for (i = 0; i < LOADED_SLOTS; i++) {
+        const unsigned char *address = loaded_buffers[i];
+
+        if (address && address >= low && (size_t)(address - low) < size) {
+            ZgsTextureSet *set = zgs_texture_buffer_set(address);
+
+            if (set) {
+                x2_symbols_forget_set(set);
+                released++;
+            }
+            loaded_buffers[i] = 0;
+        }
+    }
     zgs_texture_buffer_release_range(render_context(), start, size);
+    after = zgs_texture_buffer_count();
+    if (before - after > released)
+        x2_symbols_forget_pictures();
 }
 
 void x2_picture_set_uploaded(const void *buffer) {

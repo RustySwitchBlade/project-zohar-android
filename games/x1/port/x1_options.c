@@ -15,6 +15,7 @@ typedef struct X1OptionSpec {
 static const X1OptionSpec specs[X1_OPTION_COUNT] = {
     {"game.x1.limit.battle_file_areas", "settings.game.x1.limit.battle_file_areas", 0, ZCFG_APPLY_RESTART},
     {"game.x1.fix.card_attack_palette", "settings.game.x1.fix.card_attack_palette", 0, ZCFG_APPLY_NEXT_SCENE},
+    {"game.x1.fix.utic_card_question", "settings.game.x1.fix.utic_card_question", 0, ZCFG_APPLY_NOW},
     {"game.x1.debug.menus", "settings.game.x1.debug.menus", 0, ZCFG_APPLY_RESTART},
     {"game.x1.debug.english", "settings.game.x1.debug.english", 0, ZCFG_APPLY_NOW},
 };

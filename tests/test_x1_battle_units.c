@@ -132,6 +132,15 @@ STAND_IN int x1_GameResourceSearch(int type, int key) {
     (void)key;
     return -1;
 }
+/* What a finished read releases: the twins of the files it has overwritten. */
+static const void *released_start;
+static size_t released_size;
+static int release_calls;
+STAND_IN void x1_nml_twin_release_range(const void *start, size_t size) {
+    released_start = start;
+    released_size = size;
+    release_calls++;
+}
 /* The test runs without a render context: no file has a twin to register. */
 STAND_IN void x1_nml_twin_register_file(const char *game_path, const void *data) {
     (void)game_path;
@@ -476,8 +485,11 @@ int main(void) {
         CHECK(callback_reads == 1);
         CHECK(x1_dataCdSync() == 1); /* one read under way */
         CHECK(pending_notify != 0);
+        release_calls = 0;
         if (pending_notify)
             pending_notify(4, 0); /* CD_EVENT_DONE */
+        /* Every twin registered for the memory the file now fills is released, once. */
+        CHECK(release_calls == 1 && released_start == target && released_size == FILE_SIZE);
         CHECK(x1_dataCdSync() == 0);
         CHECK(memcmp(target, file_bytes, FILE_SIZE) == 0);
     }

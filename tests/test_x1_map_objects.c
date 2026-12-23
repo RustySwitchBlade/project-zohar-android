@@ -21,6 +21,7 @@
  * The box is opened the way a script does it: Unit.setArgs(4, 1, 1) on its object.
  *
  * Exit code 77 means that the pack is not there and the test was skipped. */
+#include "main/Undulate.h"
 #include "main/act_1.h"
 #include "main/data.h"
 #include "main/exm_2.h"
@@ -49,6 +50,7 @@
 #include "zohar/zlog.h"
 #include "zohar/zmem.h"
 #include "zohar/zrt.h"
+#include "zohar/zstep.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -69,6 +71,8 @@
 
 extern MapUnitRecord x1_MapUnit[MAP_UNIT_COUNT];
 extern Actor x1_actor[ACTOR_COUNT];
+float x1_UnduCheck(float *sample, void *move, UnduParam *param);
+void x1_UnduParamInit(UnduParam *param);
 void x1_MAP_updateUnitItemBox(MapUnitRecord *unit);
 void x1_MAP_drawUnitItemBox(MapUnitRecord *unit);
 void x1_MAP_updateUnitDoor(MapUnitRecord *unit);
@@ -456,6 +460,172 @@ void x1_xglStudioEntry(void *argument) {
 static ZpkPack *pack;
 static ZfsSystem *files;
 
+/*
+ * Regression check for the Encephalon cave (cf2500 / MC_KAS16) behind breakable wall part[15]:
+ * sliding against part[15] at 30/60/120/240 Hz must keep Shion on the cave floor (never snap
+ * up onto the overhead cave roof at y ~= +2.5), must not leak 0x4000 into attrMask, and must
+ * still allow smooth horizontal wall sliding.
+ */
+static void check_cf2500_cave_nyuru(void) {
+    ZfsFile *fid = zfs_open(files, "data\\map\\MC_KAS16.id");
+    ZfsFile *flex = zfs_open(files, "data\\map\\MC_KAS16.lex");
+    ZmemScope *scope;
+    void *id_data;
+    unsigned char *lex_data;
+    int id_size, lex_size;
+    NmlModel *model;
+    Matrix4 *parts;
+    const float dts[4] = {1.0f, 0.5f, 0.25f, 0.125f};
+    int di, ang, step;
+    int pops = 0;
+
+    CHECK(fid != 0);
+    CHECK(flex != 0);
+    if (!fid || !flex) {
+        if (fid) zfs_close(fid);
+        if (flex) zfs_close(flex);
+        return;
+    }
+
+    scope = zmem_scope_open(ZMEM_SESSION, "cf2500_cave");
+    id_size = (int)zfs_size(fid);
+    id_data = zmem_alloc(scope, (size_t)id_size + 16u, 16u, "MC_KAS16.id");
+    zfs_read(fid, 0, id_data, id_size);
+    zfs_close(fid);
+
+    lex_size = (int)zfs_size(flex);
+    lex_data = zmem_alloc(scope, (size_t)lex_size + 16u, 16u, "MC_KAS16.lex");
+    zfs_read(flex, 0, lex_data, lex_size);
+    zfs_close(flex);
+
+    x1_UnduInit((union UnduColiBlob *)id_data);
+    model = (NmlModel *)lex_data;
+    parts = (Matrix4 *)(lex_data + model->weightedMatrixOffset);
+
+    for (di = 0; di < MAP_UNIT_COUNT; di++) {
+        x1_MapUnit[di].serial = -1;
+    }
+    x1_MapUnit[0].serial = 15;
+    x1_MapUnit[0].flags = MAP_UNIT_ACTIVE;
+    x1_MapUnit[0].uwamono.type = UWAMONO_TYPE_KOWARE;
+    x1_MapUnit[0].uwamono.shape = UWAMONO_SHAPE_BOX;
+    x1_MapUnit[0].basis = parts[15];
+    x1_MapUnit[0].position.x = parts[15][3][0];
+    x1_MapUnit[0].position.y = parts[15][3][1];
+    x1_MapUnit[0].position.z = parts[15][3][2];
+    x1_MapUnit[0].position.w = 1.0f;
+    x1_MapUnit[0].dimensions.x = 1.0f;
+    x1_MapUnit[0].dimensions.y = 2.0f;
+    x1_MapUnit[0].dimensions.z = 0.5f;
+
+    for (di = 0; di < 4; di++) {
+        float dt = dts[di];
+        for (ang = 0; ang < 360; ang += 1) {
+            float a1 = (float)ang * (6.2831853f / 360.0f);
+            Actor *p = &x1_actor[0];
+            memset(p, 0, sizeof(*p));
+            x1_UnduParamInit(&p->ground_query);
+            p->status_flags = 0x1910;
+            p->body_radius = 0.25f;
+            p->position.x = -17.0f;
+            p->position.y = -0.45f;
+            p->position.z = 6.50f;
+            p->position.w = 1.0f;
+            p->position.y = x1_UnduCheck(&p->position.x, 0, &p->ground_query);
+
+            for (step = 0; step < 200; step++) {
+                float a = (step < 60) ? a1 : ((step / 8) % 2 == 0 ? a1 : a1 + 2.8f);
+                Vector4 before = p->position;
+                UnduParam query_before = p->ground_query;
+                float fall;
+                float fh;
+
+                p->velocity.x = sinf(a) * 0.1016f;
+                p->velocity.z = cosf(a) * 0.1016f;
+                p->acceleration.y = -0.05f;
+                fall = zstep_fall(p->velocity.y, p->acceleration.y, dt);
+                p->velocity.y = fall;
+                if (dt != 1.0f) {
+                    p->velocity.x *= dt;
+                    p->velocity.z *= dt;
+                }
+                p->position.x += p->velocity.x;
+                p->position.z += p->velocity.z;
+                x1_HitCheckMapUnitWithNyuru(p);
+                if (p->position.y > 0.5f) {
+                    pops++;
+                    break;
+                }
+                p->velocity.x = p->position.x - before.x;
+                p->velocity.z = p->position.z - before.z;
+                p->status_flags = (p->status_flags & 0xfff8) | 2;
+                p->position.x = before.x;
+                p->position.z = before.z;
+                fh = x1_UnduCheck(&p->position.x, &p->velocity, &p->ground_query);
+                if (fh != UNDU_NO_HEIGHT && p->position.y < fh) {
+                    p->position.y = fh;
+                    p->velocity.y = 0.0f;
+                }
+                if (x1_HitCheckMapUnit(p) != -1) {
+                    p->position = before;
+                    p->ground_query = query_before;
+                }
+                if (p->position.y > 0.5f) {
+                    pops++;
+                    break;
+                }
+            }
+            CHECK((p->status_flags & 0x4000) == 0);
+        }
+    }
+    CHECK_INT(pops, 0);
+
+    /* Confirm smooth horizontal sliding along part[15] still works. */
+    {
+        Actor *p = &x1_actor[0];
+        float start_x;
+        memset(p, 0, sizeof(*p));
+        x1_UnduParamInit(&p->ground_query);
+        p->status_flags = 0x1910;
+        p->body_radius = 0.25f;
+        p->position.x = -17.08f;
+        p->position.y = -0.38f;
+        p->position.z = 6.72f;
+        p->position.w = 1.0f;
+        p->position.y = x1_UnduCheck(&p->position.x, 0, &p->ground_query);
+        start_x = p->position.x;
+        for (step = 0; step < 30; step++) {
+            Vector4 before = p->position;
+            UnduParam query_before = p->ground_query;
+            float fh;
+            p->velocity.x = sinf(0.7f) * 0.1016f * 0.5f;
+            p->velocity.z = cosf(0.7f) * 0.1016f * 0.5f;
+            p->velocity.y = -0.025f;
+            p->position.x += p->velocity.x;
+            p->position.z += p->velocity.z;
+            x1_HitCheckMapUnitWithNyuru(p);
+            p->velocity.x = p->position.x - before.x;
+            p->velocity.z = p->position.z - before.z;
+            p->status_flags = (p->status_flags & 0xfff8) | 2;
+            p->position.x = before.x;
+            p->position.z = before.z;
+            fh = x1_UnduCheck(&p->position.x, &p->velocity, &p->ground_query);
+            if (fh != UNDU_NO_HEIGHT && p->position.y < fh) {
+                p->position.y = fh;
+                p->velocity.y = 0.0f;
+            }
+            if (x1_HitCheckMapUnit(p) != -1) {
+                p->position = before;
+                p->ground_query = query_before;
+            }
+        }
+        CHECK(p->position.x - start_x > 0.10f);
+        CHECK(p->position.y < 0.0f);
+    }
+
+    zmem_scope_close(scope);
+}
+
 int main(void) {
     FILE *probe_file = fopen(PACK_PATH, "rb");
     setvbuf(stdout, 0, _IONBF, 0);
@@ -480,6 +650,7 @@ int main(void) {
     x1_InitializeSystem();
     x1_xglThreadInitial();
     x1_xglThreadRotate();
+    check_cf2500_cave_nyuru();
     x1_script_mem_close();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

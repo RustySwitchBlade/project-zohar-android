@@ -23,7 +23,9 @@
 #include "main/interactTargets.h"
 #include "main/playerController.h"
 #include "main/xgl_thread.h"
+#include "x3_original_defect.h"
 #include "x3_step_audit.h"
+#include "x3_cheats.h"
 
 /* The player is the map unit of key 0 (kind 1) of the table (rg_dispmodel.h). Its controller state is the player block
  * RgDispModel.block.player (mapUnitKinds.h): the stick or d-pad deflection (inputMagnitude) drives the walk animation
@@ -702,7 +704,9 @@ void x3_playerTrapAimUpdate(RgDispModel *actor) {
     spawnRequest.startDelay = 10;
     spawnRequest.groundId = actor->id;
     x3_trapCreate(&spawnRequest);
-    x3_itemCountSet(0, 56, itemCount - 1);
+    if (!x3_cheat_no_item_consume()) {
+        x3_itemCountSet(0, 56, itemCount - 1);
+    }
 }
 
 /* Clears flag 0x10000000 every frame and sets it again when pad button 0x100 is pressed while the actor is idle. */
@@ -935,6 +939,11 @@ void x3_playerFocusTargetUpdate(RgDispModel *actor) {
         return;
     }
     if (focusCandidate->actor == 0) {
+        return;
+    }
+    /* B58: an actor without a model has no matrices. The original read its matrix through the null pointer. */
+    if (focusCandidate->actor->pGlobalMat == 0) {
+        X3_ORIGINAL_DEFECT(B58, "the player looks at a person without a model");
         return;
     }
     if (x3_xrgObjectHasHumanSkeleton(focusCandidate->actor)) {

@@ -1,6 +1,6 @@
 # Pictures
 
-Almost every picture the games draw can be replaced: the textures of places, characters and objects, the pictures of menus and 2D screens, the battle interface, effects and the font sheets. Each picture is one PNG file, and a replacement may be larger than the original for more detail.
+Almost every picture the games draw can be replaced: the textures of places, characters and objects, the pictures of menus and 2D screens, the battle interface, effects and the font sheets. Each picture is one PNG or DDS file, and a replacement may be larger than the original for more detail.
 
 [← Back to Modding](README.md)
 
@@ -12,7 +12,7 @@ A picture lives in `textures/`, in the folder of the game path of the file it co
 textures/data/char/pc/kosmos.xtx/03.png        picture 3 of data/char/pc/kosmos.xtx
 ```
 
-The numbers have at least two digits: `00.png`, `01.png` ... `99.png`, then `100.png`. A mod holds only the pictures it changes, at the same place as in the extracted folder.
+The numbers have at least two digits: `00.png`, `01.png` ... `99.png`, then `100.png` (or `00.dds`, `01.dds` ... when using DDS). A mod holds only the pictures it changes, at the same place as in the extracted folder. If the same mod holds both `NN.dds` and `NN.png`, `.dds` is used; across two mods, the higher-priority mod wins regardless of extension.
 
 ### Folder names
 
@@ -32,9 +32,11 @@ Each folder has an `index.txt` with one line per picture: its name, its size, an
 
 ## The rules
 
-- **Format.** A PNG with 8 bits per channel and four channels: red, green, blue and alpha (RGBA). A PNG saved without an alpha channel, or with 16 bits per channel, is refused. In most editors this means exporting as PNG with transparency kept.
+- **Format.** Either:
+  - A **PNG** with 8 bits per channel and four channels: red, green, blue and alpha (RGBA). A PNG saved without an alpha channel, or with 16 bits per channel, is refused. In most editors this means exporting as PNG with transparency kept.
+  - A **DDS** (2D texture, legacy or DX10 header) in a supported color format: GPU block-compressed **BC1 (DXT1)**, **BC2 (DXT3)**, **BC3 (DXT5)**, **BC7**, or uncompressed 8-bit **RGBA8**, **BGRA8**, **RGBX8/BGRX8**, **RGB8/BGR8** (`_UNORM` or `_UNORM_SRGB`). BC1/BC2/BC3/BC7 textures whose dimensions are multiples of 4 are uploaded directly to the GPU without CPU decompression, saving VRAM and load time. Pre-authored mipmap chains stored inside the DDS file are used directly when mipmaps are active; single-level DDS files have mipmaps generated automatically when needed. Cubemaps, 3D volumes, texture arrays, premultiplied DXT2/DXT4, floating-point formats and 1/2-channel formats (BC4/BC5/R8/RG8) are refused for colour pictures.
 - **Size.** The original size, or that size times a whole number, the same number for width and height, up to 8192 pixels a side. For a 128 x 64 picture: 256 x 128, 384 x 192 and 512 x 256 work. 200 x 100 and 256 x 64 do not.
-- **Unchanged pictures.** Saving a picture again without touching its pixels changes nothing. `zmod diff` compares pixels, not files.
+- **Unchanged pictures.** Saving a PNG again without touching its pixels changes nothing (`zmod diff` compares PNG pixels, not file bytes). Any `.dds` placed in an edited tree is copied into the mod by `zmod diff`.
 
 A refused picture is left out with a warning in the game's log ([The log](troubleshooting.md#the-log)), and the game draws its original picture there. `zmod check` shows the same refusal before you play.
 
@@ -42,21 +44,30 @@ A refused picture is left out with a warning in the game's log ([The log](troubl
 
 A larger picture is drawn in the place of the original. Its extra detail shows only when the game is drawn with more pixels than the console's: choose a higher internal resolution in the Graphics settings of the launcher (the setting `video.resolution`). A picture enlarged by repeating each pixel looks the same as the original, so an upscaler or careful painting decides what the extra pixels add.
 
+### High-resolution font sheets
+
+When replacing a game's font sheet (such as `textures/data/font0.tex/03.png`) with an upscaled picture (scale > 1×), the games automatically upgrade their built-in outline pass to a smooth 12-direction circular outline drawn beneath the anti-aliased glyph at sub-console-pixel offsets across all three games, so upscaled font sheets look smooth out of the box without any extra configuration.
+
+If your high-resolution font PNG already bakes its own outline or shadow directly into the texture, you can configure two optional `mod.toml` fields across all three games:
+
+- `font_shadow = false` disables the game's built-in shadow and outline passes.
+- `font_margin = N` (integer `0` to `4`, default `0`) expands proportional glyph quads horizontally by up to `N` console pixels on each side (strictly clamped within each glyph's 20-pixel cell so neighboring cells never bleed) without changing character spacing, preventing baked outlines from being clipped by the game's proportional bounds table.
+
 ## PBR material maps
 
 Beside any 3D texture (`NN.png`), a mod can supply optional linear PBR companion maps that add surface relief, per-pixel roughness, metallic response and parallax depth. You do **not** have to replace `NN.png` to use them: a mod can keep the game's original colour texture and provide only companion maps.
 
 ### Naming and channels
 
-Put each companion PNG in the same folder as the base picture, with a suffix before `.png`:
+Put each companion PNG or DDS in the same folder as the base picture, with a suffix before `.png` or `.dds`:
 
 ```text
-textures/data/char/pc/kosmos.xtx/03.png        base colour (optional if keeping the original)
-textures/data/char/pc/kosmos.xtx/03_n.png      tangent-space normal map
-textures/data/char/pc/kosmos.xtx/03_r.png      roughness map
-textures/data/char/pc/kosmos.xtx/03_m.png      metallic map
-textures/data/char/pc/kosmos.xtx/03_orm.png    packed ORM map (G = roughness, B = metallic)
-textures/data/char/pc/kosmos.xtx/03_h.png      height / displacement map (parallax occlusion)
+textures/data/char/pc/kosmos.xtx/03.png        base colour (or 03.dds; optional if keeping the original)
+textures/data/char/pc/kosmos.xtx/03_n.png      tangent-space normal map (or 03_n.dds, e.g. BC5 / BC7)
+textures/data/char/pc/kosmos.xtx/03_r.png      roughness map (or 03_r.dds, e.g. BC4 / R8)
+textures/data/char/pc/kosmos.xtx/03_m.png      metallic map (or 03_m.dds, e.g. BC4 / R8)
+textures/data/char/pc/kosmos.xtx/03_orm.png    packed ORM map (or 03_orm.dds; G = roughness, B = metallic)
+textures/data/char/pc/kosmos.xtx/03_h.png      height / displacement map (or 03_h.dds, e.g. BC4 / R8)
 ```
 
 | Suffix | Map | Channels & values (linear, 0–255) |
@@ -69,7 +80,7 @@ textures/data/char/pc/kosmos.xtx/03_h.png      height / displacement map (parall
 
 ### Companion map rules
 
-- **Format.** 8-bit PNG with **1, 2, 3 or 4 channels** (greyscale, greyscale+alpha, RGB or RGBA). 16-bit PNGs are refused. Unlike colour replacements, companion maps are always read as linear data with no console alpha scaling.
+- **Format.** Either an 8-bit **PNG** with **1, 2, 3 or 4 channels** (greyscale, greyscale+alpha, RGB or RGBA; 16-bit PNGs are refused) or a supported 2D UNORM **DDS** (**BC5 (ATI2)** for normal maps with automatic Z reconstruction on the GPU, **BC4 (ATI1)** for single-channel `_r`/`_m`/`_h`, **BC1/BC2/BC3/BC7**, or uncompressed **R8/RG8/L8A8/RGB8/RGBA8/BGRA8**). Unlike colour replacements, companion maps are always read as linear data with no console alpha scaling. You can freely mix `.png` and `.dds` across base and companion maps.
 - **Size.** Same size rule as colour pictures: the original picture's width and height times one whole factor on both sides, up to 8192 pixels a side. Each companion map may use a different whole factor from the colour picture and from the other companion maps (for example, a 4× `_n.png` with a 2× `_r.png`).
 - **Checking.** `zmod diff` copies companion maps into your mod automatically, and `zmod check` validates their format and dimensions the same way the game does. Invalid maps are refused with a warning in the log (`render.textures`) without breaking the base texture.
 
@@ -91,7 +102,7 @@ A few pictures use the console's scale, where 128 means opaque. Their line in `i
 alpha 0-255 as the console's, 128 opaque
 ```
 
-In those pictures, values above 128 make the picture brighter than opaque where the game blends it, which the games use for glows and light. Keep the alpha of such a picture as you found it, or change it on the same scale.
+In those pictures, values above 128 make the picture brighter than opaque where the game blends it, which the games use for glows and light. Keep the alpha of such a picture as you found it, or change it on the same scale. When replacing one of these pictures with a `.dds`, use a format with full alpha (`BC3`, `BC7` or `RGBA8`), not an opaque format such as `BC1` or `RGBX8`.
 
 ## Finding a picture
 

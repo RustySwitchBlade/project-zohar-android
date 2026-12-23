@@ -119,7 +119,7 @@ struct RgParticleChar {
 RgParticleEffect *x1_CreateRgParticleEffect(RgParticleEffectEssence *essence, int essenceCount);
 void x1_DisposeRgParticleEffect(RgParticleEffect *effect);
 void x1_InitRgParticleEffectEssence(RgParticleEffectEssence *essence);
-void x1_RgParticleEffectEssenceSerialize(RgParticleEffectEssence *essence, RgParticleEffectEssence *destination);
+void x1_RgParticleEffectEssenceSerialize(RgParticleEffectEssence *essence, void *destination);
 void x1_RgParticleEffectEssenceResume(RgParticleEffectEssence *essence, RgParticleEffectEssence *source);
 void x1_RgParticleEffectSetShootLocal(RgParticleEffect *effect, RgMatrix local);
 void x1_RgParticleEffectSetShootInertia(RgParticleEffect *effect, RgVector inertia);

@@ -126,6 +126,7 @@ if(WIN32)
         file(ARCHIVE_EXTRACT INPUT "${_dxc_zip}" DESTINATION "${_dxc_dir}")
     endif()
     set(ZOHAR_DXC_DLL "${_dxc_dir}/bin/${_dxc_arch}/dxcompiler.dll" CACHE INTERNAL "")
+    set(ZOHAR_DXC_INCLUDE_DIR "${_dxc_dir}/inc" CACHE INTERNAL "")
 endif()
 
 # ---- zstd -----------------------------------------------------------------
@@ -226,6 +227,44 @@ FetchContent_Declare(stb
 FetchContent_MakeAvailable(stb)
 add_library(zohar_stb INTERFACE)
 target_include_directories(zohar_stb SYSTEM INTERFACE "${stb_SOURCE_DIR}")
+
+# ---- rcheevos -------------------------------------------------------------
+# RetroAchievements' library, built into the achievements module (app/achievements) only: the one
+# part of the program that talks to the network, loaded while the player has achievements on. The
+# disc hashing (all but its MD5, which the runtime uses), the libretro helpers and RAIntegration are
+# left out.
+FetchContent_Declare(rcheevos
+    GIT_REPOSITORY https://github.com/RetroAchievements/rcheevos.git
+    GIT_TAG 1433173220a7eaede6a9ed7a18e94117be1821e0 # v12.5.0
+    SOURCE_SUBDIR _none_)
+FetchContent_MakeAvailable(rcheevos)
+set(ZOHAR_RCHEEVOS_SOURCES
+    "${rcheevos_SOURCE_DIR}/src/rc_client.c"
+    "${rcheevos_SOURCE_DIR}/src/rc_client_external.c"
+    "${rcheevos_SOURCE_DIR}/src/rc_compat.c"
+    "${rcheevos_SOURCE_DIR}/src/rc_util.c"
+    "${rcheevos_SOURCE_DIR}/src/rc_version.c"
+    "${rcheevos_SOURCE_DIR}/src/rapi/rc_api_common.c"
+    "${rcheevos_SOURCE_DIR}/src/rapi/rc_api_info.c"
+    "${rcheevos_SOURCE_DIR}/src/rapi/rc_api_runtime.c"
+    "${rcheevos_SOURCE_DIR}/src/rapi/rc_api_user.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/alloc.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/condition.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/condset.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/consoleinfo.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/format.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/lboard.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/memref.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/operand.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/rc_validate.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/richpresence.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/runtime.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/runtime_progress.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/trigger.c"
+    "${rcheevos_SOURCE_DIR}/src/rcheevos/value.c"
+    "${rcheevos_SOURCE_DIR}/src/rhash/md5.c")
+set(ZOHAR_RCHEEVOS_INCLUDE "${rcheevos_SOURCE_DIR}/include")
+
 
 # ---- FreeType (the font engine of RmlUi) ------------------------------------
 # Under the FreeType License (its FTL choice of FTL or GPL-2.0). Only the font formats the menus

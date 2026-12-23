@@ -40,7 +40,7 @@ void x1_SsdSetVoiceDR(int voice, int rate) {
 /* Sets the sustain level in the voice's ADSR1 word. */
 void x1_SsdSetVoiceSL(int voice, int level) {
     unsigned short adsr = x1_sound_hw_voice_envelope1_read(voice);
-    adsr = level | (adsr | 0xfff0);
+    adsr = level | (adsr & 0xfff0);
     x1_sound_hw_voice_envelope1(voice, adsr);
 }
 

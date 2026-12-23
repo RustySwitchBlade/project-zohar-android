@@ -55,7 +55,7 @@ Names compare without regard to case, as the disc's file system does. The table 
 
 ### The overlapping attack effect
 
-The card game reads `effect\atac_b.bin` 0x380 bytes before the end of `effect\atac_a.bin`, so the second read overwrites the end of the palette of the last picture of the first file. On the console, the last picture of the first part of the direct attack effect shows with some wrong colours. `CGPAtacOverlap` in `cgp.c` copies those bytes over by default, so the picture looks as the console showed it, and reports the defect `C1`. The setting `game.x1.fix.card_attack_palette` leaves the first file whole. This is the one entry of class c in the register: reproduced by default, fixed by a setting. See [Options and the defect register](options-and-defects.md).
+The card game reads `effect\atac_b.bin` 0x380 bytes before the end of `effect\atac_a.bin`, so the second read overwrites the end of the palette of the last picture of the first file. On the console, the last picture of the first part of the direct attack effect shows with some wrong colours. `CGPAtacOverlap` in `cgp.c` copies those bytes over by default, so the picture looks as the console showed it, and reports the defect `C1`. The setting `game.x1.fix.card_attack_palette` leaves the first file whole. It is an entry of class c in the register: reproduced by default, fixed by a setting. See [Options and the defect register](options-and-defects.md).
 
 ## The A.G.W.S. battle game (code overlay 12)
 

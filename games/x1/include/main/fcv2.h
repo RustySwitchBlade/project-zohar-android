@@ -119,7 +119,10 @@ FcvPackAttribute *x1_FCV2_getPackAttribute(void **x1_cursor);
 int x1_FCV2_checkData(void *data);
 
 /* While set, a compact spline read at a moment between two steps of the clock mixes the values of
- * the two steps around it (the poses of the pictures between two logic frames). */
+ * the two steps around it (the poses of the pictures between two logic frames).
+ * x1_FCV2_setBetweenSpan supplies the exact [from, to] logic-frame sample times and interpolation
+ * fraction so non-1.0 playback speeds or arbitrary start frames never quantize backwards across a cut. */
 void x1_FCV2_setBetween(int between);
+void x1_FCV2_setBetweenSpan(f32 from, f32 to, f32 part);
 
 #endif /* INCLUDE_MAIN_FCV2_H */

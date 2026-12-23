@@ -162,8 +162,8 @@ body {
   position: relative;
   display: block;
   box-sizing: border-box;
-  min-width: 12.5rem;
-  padding: 1.35rem 2.4rem 0.85rem;   /* the demo's 1.1rem, with the label 0.25rem lower: RmlUi sets Orbitron higher than the browser */
+  min-width: 9rem;                   /* five fit beside the name at the right */
+  padding: 1.35rem 1.6rem 0.85rem;   /* the demo's 1.1rem, with the label 0.25rem lower: RmlUi sets Orbitron higher than the browser */
   border: 0.2rem var(--line);
   border-radius: 1rem;
   z-index: 0;   /* keeps the fill and shine inside the tab, above its background (the demo's isolation: isolate) */
@@ -200,6 +200,25 @@ body {
   transition: opacity 0.22s cubic-out;
 }
 .category:hover .halo { opacity: 0.55; }
+.category.is-other { display: none; }   /* of the other screen: the settings' or the achievements' */
+
+/* the Achievements screen: the list as boxes across the screen */
+.settings-body.is-boxes .rows-box { flex: 1 1 0; }
+.settings-body.is-boxes .pane { display: none; }
+.row.achievement { align-items: center; gap: 1.6rem; padding: 1rem 1.6rem 1rem 1.6rem; border: 0.15rem #4664c847; border-radius: 1rem; }
+.ach-picture { display: block; flex: 0 0 6rem; height: 6rem; background-color: #19378c38; }
+.ach-picture img { display: block; width: 6rem; height: 6rem; }
+.ach-main { display: block; flex: 1 1 0; }
+.row.achievement .row-name { display: block; }
+.ach-about { display: block; margin-top: 0.3rem; font-size: 1.4rem; color: #d8e2ff; }
+.ach-side { display: block; flex: 0 0 17rem; text-align: right; }
+.ach-points { display: block; font-family: Saira; font-weight: 700; font-size: 1.6rem; color: #6fe6f0; }
+.ach-note { display: block; margin-top: 0.3rem; font-size: 1.3rem; line-height: 1.4; color: var(--mid); }
+.row.achievement.is-locked .row-name, .row.achievement.is-locked .ach-about, .row.achievement.is-locked .ach-points { color: #8c9ad0; }
+/* focused: the box itself lights up, without the slanted plate of the other lists */
+.row.achievement .plate, .row.achievement .rim { display: none; }
+.row.achievement:focus { border-color: var(--line-hi); background-color: #2a1d78b0; }
+.row.achievement:focus .row-name, .row.achievement:focus .ach-about, .row.achievement:focus .ach-points { color: var(--hi); }
 .menu-item:focus .halo, .category.is-current .halo, .dialog-button:focus .halo { opacity: 1; }
 
 /* the brighter fill cross-fades in place (the demo's ::before) */
@@ -301,9 +320,26 @@ body {
   white-space: nowrap;
 }
 /* not in the demo: shown for a game that has converted data */
-#prompt-data-box { display: none; cursor: pointer; }
+#prompt-data-box { display: none; }
 #prompt-data-box.is-shown { display: block; }
+#prompt-clear-box.is-hidden { display: none; }
 #prompt-reset-box.is-hidden { display: none; }   /* a list of files has no defaults */
+.prompts span.is-hidden { display: none; }
+.prompt-action {
+  cursor: pointer;
+  transition: color 0.16s cubic-out;
+}
+.prompt-action .key, .key.prompt-action {
+  transition: border-color color 0.16s cubic-out;
+}
+.prompt-action:hover {
+  color: #6fe6f0;
+  font-effect: zohar-glow(var(--fx-0-3) 0px 0px #505fffcc);
+}
+.prompt-action:hover .key, .key.prompt-action:hover {
+  border-color: #6fe6f0;
+  color: #6fe6f0;
+}
 .key {
   font-family: Orbitron;
   font-weight: 700;
@@ -314,6 +350,14 @@ body {
   padding: 0.3rem 0.5rem 0;   /* the demo's 0.1rem, moved for how RmlUi sets Orbitron in its line */
   margin-right: 0.6rem;
 }
+/* PlayStation face buttons: vector shapes (ui_plate.cpp) so they do not depend on missing font glyphs.
+   A non-breaking space keeps the same line box as a letter key, and wider side padding matches a single
+   Orbitron letter's badge width. */
+.key.key-cross, .key.key-circle, .key.key-square, .key.key-triangle { padding: 0.3rem 0.78rem 0; }
+.key.key-cross { decorator: zohar-key-cross(); }
+.key.key-circle { decorator: zohar-key-circle(); }
+.key.key-square { decorator: zohar-key-square(); }
+.key.key-triangle { decorator: zohar-key-triangle(); }
 
 /* ===== dialog: the demo's .confirm window, its convert bar and its outlined buttons ===== */
 #dialog {
@@ -344,12 +388,13 @@ body {
 #dialog-message { color: #d4abc4; }   /* the demo's --magenta */
 #dialog-text, #dialog-message { word-break: break-word; }   /* a long path */
 /* a line to type in: not in the demo, the look of its value box */
-#dialog-field {
-  display: block;
+.dialog-input {
+  display: none;
   box-sizing: border-box;
   width: 100%;
   height: 3.6rem;
-  padding: 0.75rem 1.2rem 0;
+  padding: 0.65rem 1.2rem;   /* (3.6 - 0.3 border - 2.0 line) / 2: the line clear of both edges */
+  line-height: 2rem;
   border: 0.15rem #4664c847;
   border-radius: 0.4rem;
   background-color: #19378c38;
@@ -360,11 +405,12 @@ body {
   caret-color: #6fe6f0;
   cursor: text;
 }
-#dialog-field:focus { border-color: var(--line-hi); }
-#dialog-field selection { background-color: #5257ff; color: #ffffff; }
+.dialog-input.is-shown { display: block; }
+.dialog-input:focus { border-color: var(--line-hi); }
+.dialog-input selection { background-color: #5257ff; color: #ffffff; }
 .dialog-row { display: flex; gap: 2rem; padding: 0.3rem 0; }
-.dialog-name { width: 7rem; font-family: Saira; font-weight: 600; color: var(--hi); }
-.dialog-value { flex: 1; font-family: Saira; font-weight: 500; color: var(--mid); }
+.dialog-name { width: 9.5rem; flex-shrink: 0; font-family: Saira; font-weight: 600; color: var(--hi); }
+.dialog-value { flex: 1; font-family: Saira; font-weight: 500; color: var(--mid); word-break: break-word; }
 .dialog-value.is-good { color: #6fe6f0; }
 #dialog-progress.is-shown { display: flex; align-items: center; gap: 1.6rem; margin-top: 2rem; }
 .convert-track { display: block; flex: 1; height: 0.5rem; border-radius: 0.25rem; background-color: #17208499; }
@@ -738,7 +784,7 @@ body {
 #mods-note-box { flex: 0 1 auto; white-space: nowrap; font-size: 1.35rem; color: #6fe6f0; }
 #mods-note { visibility: hidden; }
 #mods-note.is-shown { visibility: visible; }
-#prompt-remove-box { visibility: hidden; cursor: pointer; }   /* not in the demo: shown for a mod of the folder */
+#prompt-remove-box { visibility: hidden; }   /* not in the demo: shown for a mod of the folder */
 #prompt-remove-box.is-shown { visibility: visible; }
 
 /* ===== the window over a running game =====
@@ -749,7 +795,7 @@ body {
 .in-game { background-color: #00000000; decorator: none; }
 
 .in-game .settings {
-  left: 12.5%; top: 12.5%; right: 12.5%; bottom: 12.5%;
+  left: 8%; top: 10%; right: 8%; bottom: 10%;
   padding: 2rem 2.4rem 5.6rem;
   border: 0.2rem var(--line);
   border-radius: 1rem;
@@ -757,7 +803,7 @@ body {
   box-shadow: #3c50c859 0px 0px 1.6rem;
 }
 .in-game .bar {
-  left: 12.5%; right: 12.5%; bottom: 12.5%;
+  left: 8%; right: 8%; bottom: 10%;
   margin: 0 0.2rem 0.2rem;   /* inside the window's border */
   border-bottom: 0;
   border-radius: 0 0 0.8rem 0.8rem;
@@ -821,7 +867,8 @@ body {
    stops, and pressed tabs don't squeeze. */
 @media (theme: reduced-motion) {
   .plate, .rim, .episode-title, .episode-sub, .menu-item, .menu-item .fill, .dialog-button, .dialog-button .fill,
-  .halo, .screen, .in-game .bar, .category, .category .fill, .row .row-name, #art, #art-next { transition: none; }
+  .halo, .screen, .in-game .bar, .category, .category .fill, .row .row-name, #art, #art-next,
+  .prompt-action, .prompt-action .key { transition: none; }
   .row.is-listening .bind-cell, .row.is-listening .item-text { animation: none; }
   .menu-item:focus .shine { animation: none; opacity: 0; }
   .menu-item.is-pressed { transform: none; }

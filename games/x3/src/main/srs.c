@@ -200,6 +200,9 @@ char *x3_srsBuildAssetName(char *name, s32 isLoaded) {
             (nameSeventhChar = name[7]) == nameSixthChar && name[8] == nameSeventhChar) {
             position = x3_xglGetLanguageCode(0);
             sprintf(gSrsAssetNameBuffer, x3_gSrsAssetFormatCeRepeatTag, position, (position >> 8) & 0xFFFF, name);
+            if (x3_xglCdGetFileSize(gSrsAssetNameBuffer) < 0) {
+                sprintf(gSrsAssetNameBuffer, x3_gSrsAssetFormatCdChars, name[0], name[1], name[2], name);
+            }
         } else {
             sprintf(gSrsAssetNameBuffer, x3_gSrsAssetFormatCdChars, name[0], name[1], name[2], name);
         }

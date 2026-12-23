@@ -653,10 +653,23 @@ int x1_xglMcMain(void) {
     case MC_PHASE_READ:
         if (result >= 0) {
             if (mw.state.subphase == 0) {
+                int rw_result = 0;
+
                 mw.state.descriptor = result;
                 switch (mw.state.phase) {
                 case MC_PHASE_WRITE: zgs_card_write(result, savedMcRequest.buffer, savedMcRequest.size); break;
                 case MC_PHASE_READ: zgs_card_read(result, savedMcRequest.buffer, savedMcRequest.size); break;
+                }
+                /* On the host save store, read/write finishes immediately; finish and close
+                 * in the same transition instead of idling an extra frame in subphase 1. */
+                if (zgs_card_sync(&rw_result) == 1) {
+                    zgs_card_close(mw.state.descriptor);
+                    if (rw_result < 0) {
+                        *savedMcRequest.result = rw_result;
+                        mw.state.status.combined = MC_STATUS_BUSY_BOTH;
+                    }
+                    mw.state.phase = MC_PHASE_IDLE;
+                    break;
                 }
                 mw.state.subphase = 1;
                 return MC_STATUS_BUSY_BOTH;

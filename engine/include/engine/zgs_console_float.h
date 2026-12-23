@@ -225,6 +225,7 @@ static inline float zgs_console_orient(float px, float pz, float ax, float az, f
     float largest;
     float sum;
     double exact;
+    double exact_det;
     int i;
 
     terms[0] = px * az;
@@ -241,6 +242,13 @@ static inline float zgs_console_orient(float px, float pz, float ax, float az, f
             largest = fabsf(terms[i]);
     }
     if (i == 6 && largest >= 0x1p-100f && largest <= 0x1p100f) {
+        /* A point lying exactly on an edge (e.g., cf2120 entrance 1 on z = -7.0, or cf0820
+         * Pleroma patrol waypoint (-5.08, -5.20) on z = -5.20) must not be rejected from both
+         * triangles sharing the edge by cancellation drift in the 6-term left-to-right sum. */
+        exact_det = ((double)ax - (double)px) * ((double)bz - (double)pz) -
+                    ((double)bx - (double)px) * ((double)az - (double)pz);
+        if (exact_det == 0.0)
+            return 0.0f;
         exact = (double)terms[0] + (double)terms[1] + (double)terms[2] - (double)terms[3] - (double)terms[4] -
                 (double)terms[5];
         if (fabs(exact) > (double)largest * 0x1p-14)

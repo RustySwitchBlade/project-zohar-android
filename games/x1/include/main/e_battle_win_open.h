@@ -1,6 +1,7 @@
 #ifndef INCLUDE_MAIN_E_BATTLE_WIN_OPEN_H
 #define INCLUDE_MAIN_E_BATTLE_WIN_OPEN_H
 
+#include "shared.h"
 #include "main/e_message.h"
 #include "main/e_number_main.h"
 #include "main/open_close_main.h"
@@ -185,6 +186,28 @@ void x1_eBattleWinClose3(void);
 void x1_eBattleWinInit(void);
 void x1_WindowSPKeepSelect(WindowSPCursor *x1_cursor, WindowSPKeepBuffer keep);
 void x1_WindowSPKeepSelectCheck(WindowSPKeepBuffer keep);
+
+typedef struct BattleWinAnalysisParams {
+    int x;
+    int y;
+    int style;
+    const char *name;
+    short current_hp;
+    short max_hp;
+    unsigned short weakness_flags;
+    unsigned char unmodeled_16[2];
+    int tech_points;
+    int ether_points;
+    int skill_points;
+    int experience;
+    x1_s64 money;
+    unsigned short item;
+    unsigned short rare_item;
+    const char *item_text;
+    const char *rare_item_text;
+} BattleWinAnalysisParams;
+
+void x1_eBattleWinOpen3(const BattleWinAnalysisParams *data);
 
 /* Functions and data used by other translation units. */
 void *x1_eBattleWinInit2(void *arg);

@@ -242,7 +242,7 @@ static int unit_input(BattleUnit *unit) {
     case PLAN_BACK:
         if (mode == BATTLE_MENU_KEYS) {
             /* Backed out: from here the unit waits. */
-            pilot.plan = pilot.unit_frames > INPUT_LIMIT - STEP_LIMIT ? PLAN_WAIT : PLAN_NONE;
+            pilot.plan = pilot.unit_frames >= INPUT_LIMIT - STEP_LIMIT ? PLAN_WAIT : PLAN_NONE;
             pilot.last_mode = -1;
             pilot.wait = 3;
             return 0;

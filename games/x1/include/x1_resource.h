@@ -26,11 +26,11 @@ void x1_resource_mem_close(void);
 void *x1_resource_alloc(size_t size, const char *tag);
 void x1_resource_free(void *block);
 
-/* The checks that the original's fixed sizes produced. Each is on by default. */
+/* The checks that the original's fixed sizes produced. */
 typedef struct X1ResourceOptions {
     /* A screen that borrows the free part of the area (menu, shop, U.M.N.) and asks for
-     * more than is free makes the scene load again when it closes. The borrowed block
-     * never damages a resource here, so the reload can be turned off. */
+     * more than is free made the original reload the scene when it closed. The borrowed block
+     * never damages a resource here, so the reload is off by default. */
     int reload_after_borrow;
 } X1ResourceOptions;
 extern X1ResourceOptions x1_resource_options;

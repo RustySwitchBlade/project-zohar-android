@@ -1,12 +1,17 @@
 /* Compressed image sources: CSO and ZSO (indexed blocks, deflate or LZ4) and CHD. */
 #include "zd_internal.h"
 
+#include "zohar/zlog.h"
+
+#include <libchdr/cdrom.h>
 #include <libchdr/chd.h>
 #include <lz4.h>
 #include <miniz.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace zd {
@@ -100,7 +105,11 @@ class ChdImage final : public SectorSource {
   public:
     chd_file *chd = nullptr;
     uint32_t hunk_bytes = 0;
+    uint32_t unit_bytes = ZD_SECTOR_SIZE;
+    uint32_t data_offset = 0;
     uint64_t logical_bytes = 0;
+    uint64_t first_unit = 0;
+    uint64_t total_sectors = 0;
     std::vector<uint8_t> hunk;
     uint64_t cached_hunk = UINT64_MAX;
 
@@ -109,13 +118,10 @@ class ChdImage final : public SectorSource {
             chd_close(chd);
     }
     int kind() const override { return ZD_KIND_CHD; }
-    uint64_t sector_count() const override { return logical_bytes / ZD_SECTOR_SIZE; }
+    uint64_t sector_count() const override { return total_sectors; }
 
-    int read(uint64_t lba, uint32_t count, void *out) override {
-        uint8_t *dst = static_cast<uint8_t *>(out);
-        uint64_t offset = lba * ZD_SECTOR_SIZE;
-        uint64_t left = static_cast<uint64_t>(count) * ZD_SECTOR_SIZE;
-        if (offset + left > logical_bytes)
+    int read_bytes(uint64_t offset, uint8_t *dst, size_t left) {
+        if (offset > logical_bytes || left > logical_bytes - offset)
             return Z_ERROR_RANGE;
         while (left > 0) {
             uint64_t number = offset / hunk_bytes;
@@ -134,7 +140,94 @@ class ChdImage final : public SectorSource {
         }
         return Z_OK;
     }
+
+    int read(uint64_t lba, uint32_t count, void *out) override {
+        if (lba > total_sectors || count > total_sectors - lba)
+            return Z_ERROR_RANGE;
+        uint8_t *dst = static_cast<uint8_t *>(out);
+        if (unit_bytes == ZD_SECTOR_SIZE && data_offset == 0)
+            return read_bytes((first_unit + lba) * ZD_SECTOR_SIZE, dst, static_cast<size_t>(count) * ZD_SECTOR_SIZE);
+        for (uint32_t i = 0; i < count; i++) {
+            uint64_t unit = first_unit + lba + i;
+            int r = read_bytes(unit * unit_bytes + data_offset, dst + static_cast<size_t>(i) * ZD_SECTOR_SIZE,
+                               ZD_SECTOR_SIZE);
+            if (r != Z_OK)
+                return r;
+        }
+        return Z_OK;
+    }
 };
+
+bool cd_track_data_offset(const char *type, uint32_t *offset) {
+    if (std::strcmp(type, "MODE1") == 0 || std::strcmp(type, "MODE2_FORM1") == 0) {
+        *offset = 0;
+        return true;
+    }
+    if (std::strcmp(type, "MODE1_RAW") == 0) {
+        *offset = 16;
+        return true;
+    }
+    if (std::strcmp(type, "MODE2_RAW") == 0) {
+        *offset = 24;
+        return true;
+    }
+    if (std::strcmp(type, "MODE2") == 0 || std::strcmp(type, "MODE2_FORM_MIX") == 0) {
+        *offset = 8;
+        return true;
+    }
+    return false;
+}
+
+bool parse_cd_track1(chd_file *chd, uint32_t *data_offset, uint64_t *first_unit, uint64_t *frames_out,
+                     std::string *type_out) {
+    char meta[512];
+    uint32_t meta_len = 0;
+    int track = 0;
+    unsigned frames = 0, pad = 0, pregap = 0, postgap = 0;
+    char type[64] = {}, subtype[64] = {}, pgtype[64] = {}, pgsub[64] = {};
+
+    auto check = [&](bool has_pregap) -> bool {
+        if (track != 1 || frames == 0)
+            return false;
+        if (type_out)
+            *type_out = type;
+        if (!cd_track_data_offset(type, data_offset))
+            return false;
+        /* In chdman metadata, a leading 'V' on PGTYPE means the pregap frames are stored verbatim
+         * at the start of the track in the CHD, so track data begins after them. */
+        if (has_pregap && pgtype[0] == 'V' && pregap > 0 && pregap < frames) {
+            *first_unit = pregap;
+            *frames_out = frames - pregap;
+        } else {
+            *first_unit = 0;
+            *frames_out = frames;
+        }
+        return true;
+    };
+
+    if (chd_get_metadata(chd, CDROM_TRACK_METADATA2_TAG, 0, meta, sizeof(meta) - 1, &meta_len, nullptr, nullptr) ==
+        CHDERR_NONE) {
+        meta[std::min<size_t>(meta_len, sizeof(meta) - 1)] = '\0';
+        if (std::sscanf(meta, "TRACK:%d TYPE:%63s SUBTYPE:%63s FRAMES:%u PREGAP:%u PGTYPE:%63s PGSUB:%63s POSTGAP:%u",
+                        &track, type, subtype, &frames, &pregap, pgtype, pgsub, &postgap) >= 4)
+            return check(true);
+    }
+    if (chd_get_metadata(chd, GDROM_TRACK_METADATA_TAG, 0, meta, sizeof(meta) - 1, &meta_len, nullptr, nullptr) ==
+        CHDERR_NONE) {
+        meta[std::min<size_t>(meta_len, sizeof(meta) - 1)] = '\0';
+        if (std::sscanf(meta,
+                        "TRACK:%d TYPE:%63s SUBTYPE:%63s FRAMES:%u PAD:%u PREGAP:%u PGTYPE:%63s PGSUB:%63s POSTGAP:%u",
+                        &track, type, subtype, &frames, &pad, &pregap, pgtype, pgsub, &postgap) >= 4)
+            return check(true);
+    }
+    if (chd_get_metadata(chd, CDROM_TRACK_METADATA_TAG, 0, meta, sizeof(meta) - 1, &meta_len, nullptr, nullptr) ==
+        CHDERR_NONE) {
+        meta[std::min<size_t>(meta_len, sizeof(meta) - 1)] = '\0';
+        if (std::sscanf(meta, "TRACK:%d TYPE:%63s SUBTYPE:%63s FRAMES:%u", &track, type, subtype, &frames) == 4)
+            return check(false);
+    }
+    return false;
+}
 
 } // namespace
 
@@ -191,20 +284,80 @@ std::unique_ptr<SectorSource> open_chd(const char *path, int *error) {
         }
     }
     auto image = std::make_unique<ChdImage>();
-    if (chd_open(path, CHD_OPEN_READ, nullptr, &image->chd) != CHDERR_NONE) {
+    chd_error chd_err = chd_open(path, CHD_OPEN_READ, nullptr, &image->chd);
+    if (chd_err != CHDERR_NONE) {
+        zlog_write(zlog_channel("disc"), ZLOG_WARN, "chd open failed for '%s': %s", path, chd_error_string(chd_err));
         image->chd = nullptr;
-        *error = Z_ERROR_CORRUPT;
+        *error = (chd_err == CHDERR_UNSUPPORTED_VERSION || chd_err == CHDERR_UNSUPPORTED_FORMAT ||
+                  chd_err == CHDERR_NOT_SUPPORTED || chd_err == CHDERR_REQUIRES_PARENT)
+                     ? Z_ERROR_UNSUPPORTED
+                     : Z_ERROR_CORRUPT;
         return nullptr;
     }
     const chd_header *header = chd_get_header(image->chd);
     image->hunk_bytes = header->hunkbytes;
     image->logical_bytes = header->logicalbytes;
-    /* A DVD image has 2048-byte units. A CD image (2448-byte frames) is not a disc this reader handles. */
-    if (image->hunk_bytes == 0 || header->unitbytes != ZD_SECTOR_SIZE) {
+    if (image->hunk_bytes == 0 || image->logical_bytes < ZD_SECTOR_SIZE) {
         *error = Z_ERROR_UNSUPPORTED;
         return nullptr;
     }
     image->hunk.resize(image->hunk_bytes);
+
+    if (header->unitbytes == CD_FRAME_SIZE) {
+        /* A CD-format CHD (2448-byte frames), which chdman createcd also produces when compressing
+         * PS2 DVD ISOs (TYPE:MODE1, 2048 bytes at offset 0) as well as raw CD dumps (MODE1_RAW at
+         * offset 16, MODE2_RAW at offset 24, MODE2/MODE2_FORM_MIX at offset 8). */
+        image->unit_bytes = CD_FRAME_SIZE;
+        const uint64_t max_units = image->logical_bytes / CD_FRAME_SIZE;
+        std::string track_type;
+        if (parse_cd_track1(image->chd, &image->data_offset, &image->first_unit, &image->total_sectors, &track_type)) {
+            if (image->first_unit >= max_units) {
+                *error = Z_ERROR_CORRUPT;
+                return nullptr;
+            }
+            image->total_sectors = std::min(image->total_sectors, max_units - image->first_unit);
+        } else if (!track_type.empty()) {
+            zlog_write(zlog_channel("disc"), ZLOG_WARN, "chd '%s' has unsupported track 1 type '%s'", path,
+                       track_type.c_str());
+            *error = Z_ERROR_UNSUPPORTED;
+            return nullptr;
+        } else {
+            /* Legacy CD CHD without CHT2/CHTR/CHGD text metadata: probe sector 16 for the ISO 9660
+             * primary volume descriptor at the standard user-data offsets. */
+            bool found = false;
+            for (uint32_t candidate : {0u, 16u, 24u, 8u}) {
+                uint8_t sig[6];
+                if (max_units > 16 &&
+                    image->read_bytes(16ull * CD_FRAME_SIZE + candidate, sig, sizeof(sig)) == Z_OK && sig[0] == 1 &&
+                    std::memcmp(sig + 1, "CD001", 5) == 0) {
+                    image->data_offset = candidate;
+                    image->first_unit = 0;
+                    image->total_sectors = max_units;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                zlog_write(zlog_channel("disc"), ZLOG_WARN, "chd '%s' (2448-byte units) has no readable data track",
+                           path);
+                *error = Z_ERROR_UNSUPPORTED;
+                return nullptr;
+            }
+        }
+    } else if (header->unitbytes == ZD_SECTOR_SIZE ||
+               (header->unitbytes > 0 &&
+                (ZD_SECTOR_SIZE % header->unitbytes == 0 || header->unitbytes % ZD_SECTOR_SIZE == 0))) {
+        /* DVD CHD (2048-byte units from chdman createdvd) or flat sector-aligned CHD (e.g. 512-byte
+         * HD units or older v3/v4 images where libchdr sets unitbytes = hunkbytes). */
+        image->unit_bytes = ZD_SECTOR_SIZE;
+        image->data_offset = 0;
+        image->first_unit = 0;
+        image->total_sectors = image->logical_bytes / ZD_SECTOR_SIZE;
+    } else {
+        zlog_write(zlog_channel("disc"), ZLOG_WARN, "chd '%s' has unsupported unit size %u", path, header->unitbytes);
+        *error = Z_ERROR_UNSUPPORTED;
+        return nullptr;
+    }
     *error = Z_OK;
     return image;
 }

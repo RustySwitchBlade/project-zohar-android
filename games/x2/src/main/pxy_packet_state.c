@@ -103,6 +103,11 @@ static int x2_xglPacketMode4Flag;
 static int x2_pxyUploadMode;
 static PxyPacket *x2_pxyUploadedPacket;
 static PxyPacket *x2_pxyBoneCachePacket;
+static const u8 *x2_pxyBoneCacheMatrixTable;
+static int x2_pxyBoneCacheMatrixIndex = -1;
+static const float *x2_pxyBoneCacheBones;
+static int x2_pxyBoneCacheCount;
+static unsigned int x2_pxyBoneCacheSerial;
 static TxyBlock *x2_pxyTextureTableCache;
 static int x2_pxyTextureChannelCache = -1;
 
@@ -256,6 +261,10 @@ void x2_nmlPacketClrTextureCache(void) {
 
 void x2_nmlPacketClrMatrixCache(void) {
     x2_pxyBoneCachePacket = 0;
+    x2_pxyBoneCacheMatrixTable = 0;
+    x2_pxyBoneCacheMatrixIndex = -1;
+    x2_pxyBoneCacheBones = 0;
+    x2_pxyBoneCacheCount = 0;
 }
 
 void x2_xglPacketModeReset(void) {
@@ -679,6 +688,7 @@ void x2_pxyUploadRenderFlags(int mode) {
 void x2_pxyUploadBoneMatrices(void) {
     PxyPacket *packet = CURRENT_PXY;
     PxyPart *part = CURRENT_PART;
+    const unsigned int serial = x2_nml_frame_serial();
     int joints, count = 0, i;
     float *list;
 
@@ -688,16 +698,38 @@ void x2_pxyUploadBoneMatrices(void) {
         return;
     joints = packet->header->nJointMatrix;
     if (joints <= 0x40) {
+        if (x2_pxyBoneCachePacket == packet && x2_pxyBoneCacheMatrixTable == packet->matrixTable &&
+            x2_pxyBoneCacheSerial == serial && x2_pxyBoneCacheBones != 0) {
+            draw.bones = x2_pxyBoneCacheBones;
+            draw.bone_count = x2_pxyBoneCacheCount;
+            return;
+        }
         list = x2_nml_frame_alloc(((size_t)joints + 1) * sizeof(Matrix4));
         if (list == 0)
             return;
         memcpy(list + 16, packet->matrixTable, (size_t)joints * sizeof(Matrix4));
         count = joints;
+        x2_xglMatrixUnit((float (*)[4])list);
+        draw.bones = list;
+        draw.bone_count = count + 1;
+        x2_pxyBoneCachePacket = packet;
+        x2_pxyBoneCacheMatrixTable = packet->matrixTable;
+        x2_pxyBoneCacheMatrixIndex = -1;
+        x2_pxyBoneCacheBones = list;
+        x2_pxyBoneCacheCount = count + 1;
+        x2_pxyBoneCacheSerial = serial;
     } else {
         const u8 *ids;
 
         if (part == 0 || packet->channelTable == 0)
             return;
+        if (x2_pxyBoneCachePacket == packet && x2_pxyBoneCacheMatrixTable == packet->matrixTable &&
+            x2_pxyBoneCacheMatrixIndex == (int)part->matrixIndex && x2_pxyBoneCacheSerial == serial &&
+            x2_pxyBoneCacheBones != 0) {
+            draw.bones = x2_pxyBoneCacheBones;
+            draw.bone_count = x2_pxyBoneCacheCount;
+            return;
+        }
         ids = packet->channelTable + (size_t)part->matrixIndex * 0x70 + 0x30;
         while (count < 0x40 && ids[count] != 0)
             count++;
@@ -706,11 +738,16 @@ void x2_pxyUploadBoneMatrices(void) {
             return;
         for (i = 0; i < count; i++)
             memcpy(list + 16 * (i + 1), packet->matrixTable + ((size_t)ids[i] - 1) * sizeof(Matrix4), sizeof(Matrix4));
+        x2_xglMatrixUnit((float (*)[4])list);
+        draw.bones = list;
+        draw.bone_count = count + 1;
+        x2_pxyBoneCachePacket = packet;
+        x2_pxyBoneCacheMatrixTable = packet->matrixTable;
+        x2_pxyBoneCacheMatrixIndex = (int)part->matrixIndex;
+        x2_pxyBoneCacheBones = list;
+        x2_pxyBoneCacheCount = count + 1;
+        x2_pxyBoneCacheSerial = serial;
     }
-    x2_xglMatrixUnit((float (*)[4])list);
-    draw.bones = list;
-    draw.bone_count = count + 1;
-    x2_pxyBoneCachePacket = packet;
 }
 
 /* Uploaded the texture set of the part's layer when it was not the one in texture memory, and set

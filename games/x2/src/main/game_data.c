@@ -30,6 +30,7 @@
 #include "main/xgl_studio.h"
 #include "x2_step_audit.h"
 #include "x2_frame.h"
+#include "x2_minimap.h"
 #include "main/cfePlugIn.h"
 #include "main/control_entry.h"
 #include "main/xgl_font.h"
@@ -485,6 +486,7 @@ static void GameFieldDrawRun(void) {
             x2_uwamonoPlayerStepShow(x2_StepShown);
         }
         x2_XenoActorDisp();
+        x2_minimap_queue();
     }
     x2_xglSleepFrame();
     x2_StepDrawRun = 0;
@@ -814,6 +816,7 @@ void x2_Game(void) {
                         }
                     }
                     x2_msgUpdateTimed();
+                    x2_quick_heal_dialog_update();
                 }
                 if (x2_gameWork.control & 0x10000000) {
                     break;
@@ -843,7 +846,8 @@ void x2_Game(void) {
             x2_resJumpPointsUpdate();
             if (x2_sRender.fade_update_callback != 0 || x2_gameWork.encounterReaction != -1 || (x2_gameWork.control & 0x230) ||
                 x2_gameWork.nextMap != -1 || x2_uwamonoLadderState.state == 2 || x2_uwamonoLadderState.state == 3 ||
-                x2_uwamonoLadderState.state == 7 || x2_gameWork.inputDelay != 0 || x2_xglRenderGlobalFadeGet() < 0) {
+                x2_uwamonoLadderState.state == 7 || x2_gameWork.inputDelay != 0 || x2_xglRenderGlobalFadeGet() < 0 ||
+                x2_quick_heal_dialog_active()) {
                 if (x2_gameWork.inputDelay != 0) {
                     x2_gameWork.inputDelay--;
                 }
@@ -887,6 +891,7 @@ void x2_Game(void) {
                     x2_pxyProfileBegin("XenoActorDisp");
                     x2_XenoActorDisp();
                     x2_pxyProfileEnd("XenoActorDisp");
+                    x2_minimap_queue();
                 }
             }
             if (x2_gameWork.encounterReaction == -1) {

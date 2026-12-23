@@ -1291,7 +1291,7 @@ void test_reverb() {
         ZTEST_CHECK(energy_of(both, 28, second) > 0);
     }
 
-    /* Delay: one echo, then silence. Echo: repeats that get weaker. */
+    /* Delay: one echo, then silence, ignoring feedback (single-tap delay). Echo: repeats that get weaker. */
     {
         const std::vector<int16_t> wet = burst_response(ZA_REVERB_DELAY, true, false, true, 6 * second);
         if (std::getenv("ZA_TEST_VERBOSE")) {
@@ -1301,6 +1301,24 @@ void test_reverb() {
         ZTEST_CHECK(energy_of(wet, 0, 2 * second) > 0);
         ZTEST_CHECK(peak_of(wet, 0, second) > 100);
         ZTEST_CHECK(peak_of(wet, second, 6 * second) <= 2);
+
+        /* Passing a non-zero feedback to ZA_REVERB_DELAY must not add repeating feedback taps,
+         * while delay still controls the single echo's timing. */
+        const std::vector<int16_t> delay_fb0 = burst_response(ZA_REVERB_DELAY, true, false, true, 6 * second, 64, 0);
+        const std::vector<int16_t> delay_fb120 = burst_response(ZA_REVERB_DELAY, true, false, true, 6 * second, 64, 120);
+        ZTEST_CHECK(delay_fb120 == delay_fb0);
+        ZTEST_CHECK(peak_of(delay_fb120, 0, second) > 100);
+        ZTEST_CHECK(peak_of(delay_fb120, second, 6 * second) <= 2);
+
+        const std::vector<int16_t> delay_near = burst_response(ZA_REVERB_DELAY, true, false, true, second, 30, 120);
+        int first_delay_far = 0, first_delay_near = 0;
+        while (first_delay_far < second && wet[static_cast<size_t>(first_delay_far) * 2] == 0 &&
+               wet[static_cast<size_t>(first_delay_far) * 2 + 1] == 0)
+            first_delay_far++;
+        while (first_delay_near < second && delay_near[static_cast<size_t>(first_delay_near) * 2] == 0 &&
+               delay_near[static_cast<size_t>(first_delay_near) * 2 + 1] == 0)
+            first_delay_near++;
+        ZTEST_CHECK(first_delay_near < first_delay_far);
     }
     {
         const std::vector<int16_t> wet = burst_response(ZA_REVERB_ECHO, true, false, true, 8 * second, 127, 64);
@@ -1330,6 +1348,76 @@ void test_reverb() {
          * of 24 kHz or 32720 output frames. The all-pass taps add 8 steps and the two passes
          * of the resampling filter about 40 frames. The burst lasts 28 frames. */
         ZTEST_CHECK(first_far >= 32720 && first_far <= 32720 + 16 + 60);
+        /* ZA_REVERB_ECHO with feedback == 0 keeps the room's default feedback (repeats continue). */
+        const std::vector<int16_t> echo_default_fb = burst_response(ZA_REVERB_ECHO, true, false, true, 4 * second, 64, 0);
+        ZTEST_CHECK(energy_of(echo_default_fb, 2 * second, 4 * second) > 0);
+    }
+
+    /* Reflection IIR saturation on a full-scale transient: driving opposite full-scale steps timed
+     * with wall feedback must saturate cleanly instead of overflowing signed 32-bit multiplication
+     * and wrapping polarity. */
+    {
+        ZaBank *b = new_bank();
+        int codes[28];
+        uint8_t block[16];
+        constant_codes(codes, 7);
+        make_block(block, 0, 1, ZA_BLOCK_LOOP_START | ZA_BLOCK_END | ZA_BLOCK_REPEAT, codes);
+        za_bank_write(b, 0x0, block, 16);
+        constant_codes(codes, 8);
+        make_block(block, 0, 1, ZA_BLOCK_LOOP_START | ZA_BLOCK_END | ZA_BLOCK_REPEAT, codes);
+        za_bank_write(b, 0x10, block, 16);
+        /* Two voices per polarity saturate the reverb send cleanly to +32767 or -32768. */
+        set_voice(b, 0, 0x0, 0x1000, 0x3FFF, 0x3FFF);
+        set_voice(b, 1, 0x0, 0x1000, 0x3FFF, 0x3FFF);
+        set_voice(b, 2, 0x10, 0x1000, 0x3FFF, 0x3FFF);
+        set_voice(b, 3, 0x10, 0x1000, 0x3FFF, 0x3FFF);
+        za_core_switches(b, 0, 0, 0, 0, 0);
+        za_voice_key(b, 0xFu, 0);
+        render(b, 8); /* reach full envelope and saturated +/-32767..32768 samples */
+
+        ZaReverbParams params = {ZA_REVERB_ECHO, 0x7FFF, 0x7FFF, 1, 127};
+        za_reverb_set(b, 0, &params);
+        za_reverb_enable(b, 0, true);
+
+        std::vector<int16_t> out;
+        /* Delay 1 gives a 208-frame reflection feedback loop. Prime the delay line so that at
+         * frame ~267 input (+32768) and wall feedback (+32511) sum to +65279 while same_previous
+         * is -32768; without saturation/64-bit math this wraps negative and latches at -32768. */
+        za_core_switches(b, 0, 0, 0, 0xCu, 0); /* wet = -32768 */
+        render(b, 40, &out);
+        za_core_switches(b, 0, 0, 0, 0x3u, 0); /* wet = +32767 */
+        render(b, 80, &out);
+        za_core_switches(b, 0, 0, 0, 0x0u, 0); /* wet = 0 */
+        render(b, 88, &out);
+        za_core_switches(b, 0, 0, 0, 0x3u, 0); /* wet = +32767 */
+        render(b, 40, &out);
+        za_core_switches(b, 0, 0, 0, 0xCu, 0); /* wet = -32768 */
+        render(b, 80, &out);
+        za_core_switches(b, 0, 0, 0, 0x0u, 0); /* wet = 0 */
+        render(b, 372, &out);
+
+        /* The echo of frames 248..327 arrives at frames ~511..590 and must stay strongly positive. */
+        int min_l = 32767, min_r = 32767;
+        for (int f = 530; f <= 570; f++) {
+            min_l = std::min(min_l, static_cast<int>(out[static_cast<size_t>(f) * 2]));
+            min_r = std::min(min_r, static_cast<int>(out[static_cast<size_t>(f) * 2 + 1]));
+        }
+        ZTEST_CHECK(min_l > 20000);
+        ZTEST_CHECK(min_r > 20000);
+
+        /* Exercise full-scale alternating transients across all active presets to guard against
+         * any signed overflow across room coefficient sets. */
+        for (int type = ZA_REVERB_ROOM; type < ZA_REVERB_TYPE_COUNT; type++) {
+            ZaReverbParams p = {type, 0x7FFF, 0x7FFF, 1, 127};
+            za_reverb_set(b, 0, &p);
+            std::vector<int16_t> stress;
+            for (int step = 0; step < 200; step++) {
+                za_core_switches(b, 0, 0, 0, (step & 1) ? 0x3u : 0xCu, 0);
+                render(b, 64, &stress);
+            }
+            ZTEST_CHECK(peak_of(stress, 0, static_cast<int>(stress.size() / 2)) > 0);
+        }
+        za_bank_destroy(b);
     }
 
     /* The depth scales the reverb output, and changing only the depth keeps the tail. */
@@ -1396,6 +1484,132 @@ void test_lock() {
     mixer.join();
     ZTEST_CHECK_EQ(za_bank_frames_rendered(b), 200 * 480);
     za_bank_destroy(b);
+}
+
+void test_initial_mix_level() {
+    int codes[28];
+    constant_codes(codes, 4);
+    uint8_t block[16];
+    make_block(block, 0, 0, ZA_BLOCK_LOOP_START | ZA_BLOCK_END | ZA_BLOCK_REPEAT, codes);
+
+    /* A bank created while global master/group levels are already muted or lowered must start
+     * immediately at those targets with zero initial 10 ms ramp burst. */
+    za_mix_set_master_level(0.0f);
+    za_mix_set_group_level(ZA_GROUP_MUSIC, 0.25f);
+    {
+        ZaBank *b = new_bank();
+        ZTEST_CHECK_EQ(za_bank_group_level_now(b, ZA_GROUP_MUSIC), 0.25f);
+        za_bank_write(b, 0, block, 16);
+        set_voice(b, 0, 0, 0x1000, 0x3FFF, 0x3FFF);
+        za_voice_set_group(b, 0, ZA_GROUP_MUSIC);
+        za_voice_key(b, 1, 0);
+        std::vector<int16_t> out;
+        render(b, 64, &out);
+        bool silent = true;
+        for (int16_t s : out)
+            silent = silent && s == 0;
+        ZTEST_CHECK(silent);
+        za_bank_destroy(b);
+    }
+
+    za_mix_set_master_level(1.0f);
+    za_mix_set_group_level(ZA_GROUP_MUSIC, 0.0f);
+    {
+        ZaBank *b = new_bank();
+        ZTEST_CHECK_EQ(za_bank_group_level_now(b, ZA_GROUP_MUSIC), 0.0f);
+        ZTEST_CHECK_EQ(za_bank_group_level_now(b, ZA_GROUP_EFFECTS), 1.0f);
+        za_bank_write(b, 0, block, 16);
+        set_voice(b, 0, 0, 0x1000, 0x3FFF, 0x3FFF);
+        za_voice_set_group(b, 0, ZA_GROUP_MUSIC);
+        za_voice_key(b, 1, 0);
+        std::vector<int16_t> out;
+        render(b, 64, &out);
+        bool silent = true;
+        for (int16_t s : out)
+            silent = silent && s == 0;
+        ZTEST_CHECK(silent);
+        za_bank_destroy(b);
+    }
+
+    za_mix_set_master_level(1.0f);
+    za_mix_set_group_level(ZA_GROUP_MUSIC, 1.0f);
+}
+
+void test_envelope_and_sweep_wait_preservation() {
+    int codes[28];
+    constant_codes(codes, 4);
+    uint8_t block[16];
+    make_block(block, 0, 0, ZA_BLOCK_LOOP_START | ZA_BLOCK_END | ZA_BLOCK_REPEAT, codes);
+
+    /* Redundant envelope writes or writes affecting non-active phases must preserve envelope_wait. */
+    {
+        ZaBank *b = new_bank();
+        za_bank_write(b, 0, block, 16);
+        const uint16_t slow_attack = static_cast<uint16_t>((13 << 10) | 0x0F); /* wait 4, delta +7 */
+        set_voice(b, 0, 0, 0x1000, 0x3FFF, 0x3FFF, slow_attack, kHoldEnvelope2);
+        za_voice_key(b, 1, 0);
+        render(b, 2);
+        ZTEST_CHECK_EQ(za_voice_envelope(b, 0), 0);
+        ZaVoiceParams p{};
+        p.envelope1 = slow_attack;                           /* unchanged */
+        p.envelope2 = static_cast<uint16_t>(kHoldEnvelope2 | 5); /* release change during attack */
+        za_voice_set(b, 0, &p, ZA_VOICE_ENVELOPE1 | ZA_VOICE_ENVELOPE2);
+        render(b, 1);
+        ZTEST_CHECK_EQ(za_voice_envelope(b, 0), 0);
+        render(b, 1);
+        ZTEST_CHECK_EQ(za_voice_envelope(b, 0), 7);
+
+        /* Changing the active phase's rate resets envelope_wait so the faster rate acts at once. */
+        render(b, 2);
+        ZTEST_CHECK_EQ(za_voice_envelope(b, 0), 7);
+        p.envelope1 = static_cast<uint16_t>((11 << 10) | 0x0F); /* wait 1, delta +7 */
+        za_voice_set(b, 0, &p, ZA_VOICE_ENVELOPE1);
+        render(b, 1);
+        ZTEST_CHECK_EQ(za_voice_envelope(b, 0), 14);
+        za_bank_destroy(b);
+    }
+
+    /* In sustain, rewriting envelope1 or changing release bits in envelope2 preserves sustain wait. */
+    {
+        ZaBank *b = new_bank();
+        za_bank_write(b, 0, block, 16);
+        const uint16_t slow_sustain = static_cast<uint16_t>(0x4000 | (13 << 8) | 5); /* wait 4, delta -8 */
+        set_voice(b, 0, 0, 0x1000, 0x3FFF, 0x3FFF, kFastEnvelope1, slow_sustain);
+        za_voice_key(b, 1, 0);
+        render(b, 3);
+        ZTEST_CHECK_EQ(za_voice_envelope(b, 0), 0x7FFF);
+        ZTEST_CHECK_EQ(info_of(b, 0).phase, ZA_PHASE_SUSTAIN);
+        render(b, 2);
+        ZTEST_CHECK_EQ(za_voice_envelope(b, 0), 0x7FFF);
+        ZaVoiceParams p{};
+        p.envelope1 = static_cast<uint16_t>((13 << 10) | 0x0F);
+        p.envelope2 = static_cast<uint16_t>(0x4000 | (13 << 8) | 10); /* only release shift changed */
+        za_voice_set(b, 0, &p, ZA_VOICE_ENVELOPE1 | ZA_VOICE_ENVELOPE2);
+        render(b, 1);
+        ZTEST_CHECK_EQ(za_voice_envelope(b, 0), 0x7FFF);
+        render(b, 1);
+        ZTEST_CHECK_EQ(za_voice_envelope(b, 0), 0x7FFF - 8);
+        za_bank_destroy(b);
+    }
+
+    /* Rewriting an identical volume sweep word preserves the sweep wait counter. */
+    {
+        ZaBank *b = new_bank();
+        za_bank_write(b, 0, block, 16);
+        set_voice(b, 0, 0, 0x1000, 0x0100, 0);
+        const int16_t slow_sweep = static_cast<int16_t>(0x8000 | (13 << 2)); /* wait 4, delta +7 */
+        ZaVoiceParams p{};
+        p.volume_left = slow_sweep;
+        za_voice_set(b, 0, &p, ZA_VOICE_VOLUME_LEFT);
+        render(b, 2);
+        ZTEST_CHECK_EQ(info_of(b, 0).volume_left, 0x200);
+        za_voice_set(b, 0, &p, ZA_VOICE_VOLUME_LEFT); /* redundant write */
+        render(b, 1);
+        ZTEST_CHECK_EQ(info_of(b, 0).volume_left, 0x200);
+        render(b, 1);
+        ZTEST_CHECK_EQ(info_of(b, 0).volume_left, 0x200 + 7);
+        za_bank_destroy(b);
+    }
 }
 
 } // namespace
@@ -1525,5 +1739,7 @@ int main() {
     test_reverb();
     test_reverb_settled();
     test_lock();
+    test_initial_mix_level();
+    test_envelope_and_sweep_wait_preservation();
     ZTEST_END();
 }

@@ -57,6 +57,7 @@ struct Frame {
     std::vector<float> bones; /* 16 per matrix */
     std::vector<ZrGpuShadowDraw> records;
     std::vector<Draw> draws;
+    std::vector<Draw> receiver_draws;
     /* The contact shadows of the frame (part of the dynamic shadows, zr_contact.h): on, their strength and the
      * length of their rays on the places in the world; the light set of the shadow pass, whose key
      * light's share a lit surface in a shadow loses; and the receivers of the shadow, four words each:
@@ -83,6 +84,7 @@ struct Frame {
         bones.clear();
         records.clear();
         draws.clear();
+        receiver_draws.clear();
         contact = false;
         has_contact_receivers = false;
         receivers.clear();

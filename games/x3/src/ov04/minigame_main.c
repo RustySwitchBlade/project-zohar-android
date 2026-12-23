@@ -43,6 +43,8 @@
 #include "x3_freecam.h"
 #include "x3_nml.h"
 #include "engine/zgs_console_float.h"
+#include "zohar/zp.h"
+#include "zohar/zrt.h"
 #include "zohar/zstep.h"
 
 #include <string.h>
@@ -1025,115 +1027,137 @@ void x3_loadingScreenRun(void) {
     x3_messageLogAddEntry(0x1BB);
     x3_recordTextShowEntry(0x37B, 16, 64, 128, 32, 0.8f, 0, -1);
     do {
-        switch (readWait) {
-        case 0:
-            switch (loadSection) {
-            case LOAD_SECTION_RESOURCES:
-                fileRequest.path = x3_gResourcePaths[fileIndex];
-                readWait = 1;
-                x3_gLoadedResources[fileIndex] = x3_xglCdReadRecordAllocate(&fileRequest);
-                break;
-            case LOAD_SECTION_CHARACTERS:
-                readWait = 1;
-                x3_cdReadSlotStart(0, CHARACTER_FILES(x3_gOptionWords.characterIndex[fileIndex]).modelFile,
-                                   x3_gScreenModeControlStorage.modelBuffers[fileIndex]);
-                x3_cdReadSlotStart(1, CHARACTER_FILES(x3_gOptionWords.characterIndex[fileIndex]).motionFile,
-                                   x3_gScreenModeControlStorage.motionBuffers[fileIndex]);
-                x3_cdReadSlotStart(2, x3_gOptionWords.characterIndex[fileIndex] + 1, 0);
-                break;
-            case LOAD_SECTION_STAGES:
-                if (x3_gScreenModeControlStorage.stageCacheLoaded[fileIndex] == 1) {
-                    fileIndex++;
-                } else {
-                    boardEntry = fileIndex + 2;
-                    stagePath[20] = fileIndex / 100 + '0';
-                    stagePath[21] = fileIndex / 10 % 10 + '0';
-                    stagePath[23] = fileIndex % 10 + '0';
-                    if (fileIndex % 45 == 0 && voicesPlayed < LOADING_VOICE_COUNT) {
-                        x3_characterVoicePlay(characterOrder[voicesPlayed], x3_Get_Rnd(1, 10));
-                        voicesPlayed++;
-                    }
-                    if (x3_xglCdGetFileSize(stagePath) <= 0) {
+        int stepMode = zrt_clock_mode() == ZRT_CLOCK_STEP;
+        uint64_t deadline = stepMode ? 0 : zp_time_ns() + 10000000ULL;
+
+        while (keepLoading) {
+            switch (readWait) {
+            case 0:
+                switch (loadSection) {
+                case LOAD_SECTION_RESOURCES:
+                    fileRequest.path = x3_gResourcePaths[fileIndex];
+                    readWait = 1;
+                    x3_gLoadedResources[fileIndex] = x3_xglCdReadRecordAllocate(&fileRequest);
+                    break;
+                case LOAD_SECTION_CHARACTERS:
+                    readWait = 1;
+                    x3_cdReadSlotStart(0, CHARACTER_FILES(x3_gOptionWords.characterIndex[fileIndex]).modelFile,
+                                       x3_gScreenModeControlStorage.modelBuffers[fileIndex]);
+                    x3_cdReadSlotStart(1, CHARACTER_FILES(x3_gOptionWords.characterIndex[fileIndex]).motionFile,
+                                       x3_gScreenModeControlStorage.motionBuffers[fileIndex]);
+                    x3_cdReadSlotStart(2, x3_gOptionWords.characterIndex[fileIndex] + 1, 0);
+                    break;
+                case LOAD_SECTION_STAGES:
+                    if (x3_gScreenModeControlStorage.stageCacheLoaded[fileIndex] == 1) {
                         fileIndex++;
                     } else {
-                        x3_xglCdReadFile(stagePath, x3_gSpareBoard, 2, (CdCompletionCallback *)1);
-                        readWait = 1;
-                    }
-                }
-                break;
-            }
-        case 1:
-            switch (loadSection) {
-            case LOAD_SECTION_RESOURCES:
-                x3_xglFontDebugPrintf(4, 4, "Load:%s", fileRequest.path);
-                if (x3_xglCdReadQueuedCount(0) == 0) {
-                    fileIndex++;
-                    readWait = 0;
-                    if (fileIndex >= RESOURCE_COUNT) {
-                        loadSection++;
-                        fileIndex = 0;
-                        keepLoading = loadSection < LOAD_SECTION_DONE;
-                    }
-                }
-                break;
-            case LOAD_SECTION_CHARACTERS:
-                x3_xglFontDebugPrintf(4, 4, "Load Char:%8d", x3_gOptionWords.characterIndex[fileIndex]);
-                x3_cdReadSlotsUpdate();
-                if (x3_xglCdReadFileTable[0].state == 3 && x3_xglCdReadFileTable[1].state == 3 &&
-                    x3_xglCdReadFileTable[2].state == 3) {
-                    x3_actorFilesLoad(fileIndex, -1, -1, 1);
-                    switch (fileIndex) {
-                    case 0:
-                        x3_soundBankLoad(10, -1, 1);
-                        x3_gScreenModeControlStorage.modeBits &= ~0x1000;
-                        break;
-                    case 1:
-                        x3_soundBankLoad(11, -1, 1);
-                        x3_gScreenModeControlStorage.modeBits &= ~0x2000;
-                        break;
-                    case 2:
-                        x3_soundBankLoad(12, -1, 1);
-                        x3_gScreenModeControlStorage.modeBits &= ~0x4000;
-                        break;
-                    case 3:
-                        x3_soundBankLoad(13, -1, 1);
-                        x3_gScreenModeControlStorage.modeBits &= ~0x8000;
-                        break;
-                    }
-                    fileIndex++;
-                    readWait = 0;
-                    if (fileIndex >= SELECTED_CHARACTER_COUNT) {
-                        loadSection++;
-                        fileIndex = 0;
-                        /* kept: the goto reaches the loadSection test after the last case, as in the original. */
-                        if (x3_gOptionWords.flags & OPTION_STAGE_ONMEMORY) {
-                            goto checkRunning;
+                        boardEntry = fileIndex + 2;
+                        stagePath[20] = fileIndex / 100 + '0';
+                        stagePath[21] = fileIndex / 10 % 10 + '0';
+                        stagePath[23] = fileIndex % 10 + '0';
+                        if (fileIndex % 45 == 0 && voicesPlayed < LOADING_VOICE_COUNT) {
+                            x3_characterVoicePlay(characterOrder[voicesPlayed], x3_Get_Rnd(1, 10));
+                            voicesPlayed++;
                         }
-                        loadSection = LOAD_SECTION_DONE;
-                        keepLoading = 0;
+                        if (x3_xglCdGetFileSize(stagePath) <= 0) {
+                            fileIndex++;
+                        } else {
+                            x3_xglCdReadFile(stagePath, x3_gSpareBoard, 2, (CdCompletionCallback *)1);
+                            readWait = 1;
+                        }
                     }
+                    break;
                 }
-                break;
-            case LOAD_SECTION_STAGES:
-                x3_xglFontDebugPrintf(4, 4, "Load Stage:%s", stagePath);
-                if (x3_xglCdServiceIfPending() == 0) {
-                    memmove(x3_gSpareBoard, stageFileBoard, sizeof(BoardImage));
-                    x3_gBoardTable[boardEntry] = *stageBoard;
-                    x3_gScreenModeControlStorage.stageCacheLoaded[fileIndex] = 1;
-                    fileIndex++;
-                    readWait = 0;
-                    if (fileIndex >= STAGE_COUNT) {
-                        loadSection++;
-                        fileIndex = 0;
-                        keepLoading = loadSection < LOAD_SECTION_DONE;
+            case 1:
+                switch (loadSection) {
+                case LOAD_SECTION_RESOURCES:
+                    if (x3_xglCdReadQueuedCount(0) == 0) {
+                        fileIndex++;
+                        readWait = 0;
+                        if (fileIndex >= RESOURCE_COUNT) {
+                            loadSection++;
+                            fileIndex = 0;
+                            keepLoading = loadSection < LOAD_SECTION_DONE;
+                        }
                     }
+                    break;
+                case LOAD_SECTION_CHARACTERS:
+                    x3_cdReadSlotsUpdate();
+                    if (x3_xglCdReadFileTable[0].state == 3 && x3_xglCdReadFileTable[1].state == 3 &&
+                        x3_xglCdReadFileTable[2].state == 3) {
+                        x3_actorFilesLoad(fileIndex, -1, -1, 1);
+                        switch (fileIndex) {
+                        case 0:
+                            x3_soundBankLoad(10, -1, 1);
+                            x3_gScreenModeControlStorage.modeBits &= ~0x1000;
+                            break;
+                        case 1:
+                            x3_soundBankLoad(11, -1, 1);
+                            x3_gScreenModeControlStorage.modeBits &= ~0x2000;
+                            break;
+                        case 2:
+                            x3_soundBankLoad(12, -1, 1);
+                            x3_gScreenModeControlStorage.modeBits &= ~0x4000;
+                            break;
+                        case 3:
+                            x3_soundBankLoad(13, -1, 1);
+                            x3_gScreenModeControlStorage.modeBits &= ~0x8000;
+                            break;
+                        }
+                        fileIndex++;
+                        readWait = 0;
+                        if (fileIndex >= SELECTED_CHARACTER_COUNT) {
+                            loadSection++;
+                            fileIndex = 0;
+                            /* kept: the goto reaches the loadSection test after the last case, as in the original. */
+                            if (x3_gOptionWords.flags & OPTION_STAGE_ONMEMORY) {
+                                goto checkRunning;
+                            }
+                            loadSection = LOAD_SECTION_DONE;
+                            keepLoading = 0;
+                        }
+                    }
+                    break;
+                case LOAD_SECTION_STAGES:
+                    if (x3_xglCdServiceIfPending() == 0) {
+                        memmove(x3_gSpareBoard, stageFileBoard, sizeof(BoardImage));
+                        x3_gBoardTable[boardEntry] = *stageBoard;
+                        x3_gScreenModeControlStorage.stageCacheLoaded[fileIndex] = 1;
+                        fileIndex++;
+                        readWait = 0;
+                        if (fileIndex >= STAGE_COUNT) {
+                            loadSection++;
+                            fileIndex = 0;
+                            keepLoading = loadSection < LOAD_SECTION_DONE;
+                        }
+                    }
+                    break;
+                checkRunning:
+                    keepLoading = loadSection < LOAD_SECTION_DONE;
+                    break;
                 }
-                break;
-            checkRunning:
-                keepLoading = loadSection < LOAD_SECTION_DONE;
                 break;
             }
+            if (stepMode || !keepLoading) {
+                break;
+            }
+            {
+                uint64_t now = zp_time_ns();
+                if (now >= deadline) {
+                    break;
+                }
+                if (readWait == 1) {
+                    x3_xglCdDrainControlThread((unsigned int)((deadline - now) / 1000ULL));
+                }
+            }
+        }
+        switch (loadSection) {
+        case LOAD_SECTION_RESOURCES: x3_xglFontDebugPrintf(4, 4, "Load:%s", fileRequest.path); break;
+        case LOAD_SECTION_CHARACTERS:
+            x3_xglFontDebugPrintf(4, 4, "Load Char:%8d", x3_gOptionWords.characterIndex[fileIndex]);
             break;
+        case LOAD_SECTION_STAGES: x3_xglFontDebugPrintf(4, 4, "Load Stage:%s", stagePath); break;
+        default: break;
         }
         if (loadSection > 0 || (loadSection == 0 && fileIndex >= 16)) {
             if (x3_gScreenModeControlStorage.elapsedFrames % 30 == 0) {

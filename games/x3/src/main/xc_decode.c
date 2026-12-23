@@ -12,7 +12,9 @@
 #include "main/xglCdReadQueue.h"
 #include "main/xc_decode.h"
 #include "main/assert_fail.h"
+#include "engine/zgs_loaded.h"
 #include "shared.h"
+#include "x3_files.h"
 #include "x3_original_defect.h"
 
 
@@ -43,6 +45,8 @@ extern const char *x3_gXcMdlMapCfTstNames[];
 extern const char *x3_gXcMdlMapCfChkNames[];
 
 #define XC_TABLE_END 284
+/* The key table of the common effect packages (ef\esp\default.esp and ef\esp\cfdef.esp). */
+#define XC_KEY_TABLE_EF_ESP 0x04000000u
 /* The key table of the minigame files (mg1\). */
 #define XC_KEY_TABLE_MINIGAME 0x10000000u
 
@@ -274,13 +278,53 @@ void x3_xcBlockClear(void *clearedBlock) {
     memset(clearedBlock, 0, sizeof(XcLoadCommand));
 }
 
+/* Builds the path for key without the language folder (e.g. "ef\esp\cfdef.esp"), for releases such as
+ * SLPS-25640 that keep a common effect package directly under ef\esp\ rather than ef\esp\<lang>\.
+ * Returns buffer when key belongs to a localized table and resolves to an entry, else 0. */
+static char *xcKeyBuildUnlocalizedPath(char *buffer, s32 key) {
+    s32 index = key & XC_KEY_INDEX_MASK;
+    u32 i;
+    XcKeyRecord *record = x3_gXcKeyRecords;
+
+    buffer[0] = 0;
+    for (i = 0; i < XC_KEY_RECORD_COUNT; i++, record++) {
+        if (record->key == (u32)(key & XC_KEY_ID_MASK)) {
+            if (record->appendText == 0 || record->maxIndex < index || xcKeyEntry(record, index) == 0) {
+                return 0;
+            }
+            strcpy(buffer, record->indexedTable[0]);
+            strcat(buffer, record->indexedTable[index]);
+            strcat(buffer, record->suffix);
+            return buffer;
+        }
+    }
+    return 0;
+}
+
+/* Resolves the load path of key: the standard path from xcKeyBuildFilePath first, falling back to
+ * the unlocalized ef\esp\<name> path for common effect packages when the language subfolder copy is
+ * not present in the mounted packs. */
+static char *xcResolveLoadPath(char *buffer, s32 key) {
+    if (x3_xcKeyBuildFilePath(buffer, key) == 0) {
+        return 0;
+    }
+    if ((u32)(key & XC_KEY_ID_MASK) == XC_KEY_TABLE_EF_ESP && x3_xglCdGetAlignedFileSize(buffer) < 0) {
+        char fallback[0x80];
+
+        if (xcKeyBuildUnlocalizedPath(fallback, key) != 0 && x3_xglCdGetAlignedFileSize(fallback) >= 0) {
+            strcpy(buffer, fallback);
+        }
+    }
+    return buffer;
+}
+
 /* Queues a read of the file named by command->key into command->buffer. Returns 0 when the key has no name, else the
  * result of xglCdReadRecordPrepare. */
 int x3_xcLoadFile(XcLoadCommand *command) {
     char name[0x80];
     CdFileRequest fileRequest;
 
-    if (x3_xcKeyBuildFilePath(name, command->key) == 0) {
+    if (xcResolveLoadPath(name, command->key) == 0) {
         return 0;
     }
     x3_xglCdFileRequestClear(&fileRequest);
@@ -304,7 +348,7 @@ void *x3_xcLoadToPool(XcLoadCommand *command) {
     void *fileBuffer;
     s32 fileSize;
 
-    if (x3_xcKeyBuildFilePath(name, command->key) == 0) {
+    if (xcResolveLoadPath(name, command->key) == 0) {
         return 0;
     }
     fileSize = x3_xglCdGetAlignedFileSize(name);
@@ -383,6 +427,70 @@ s32 x3_xcDecodeLzTwoBitStream(XcStream *stream);
 #define XC_VERSION_LZ_TWO_BIT 0x0401
 #define XC_LZ_LITERAL_FLAG 0x80 /* flag-byte bit (MSB first) that marks a literal byte; also selects a short form */
 
+static u32 xcReadU32(const u8 *p) {
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+/* PORT: notes the game paths of named txy and esp sections of a top-level Xc container so the
+ * texture set and effect loaders resolve them as <base>|txy and <base>|esp (or <base>|esp#<n>)
+ * rather than <base>@<offset>, matching games/x3/convert/x3_convert.cpp. */
+static void xc_note_sections(const void *envelope, const void *payload, unsigned int payload_size) {
+    const u8 *hdr = (const u8 *)envelope;
+    const u8 *p = (const u8 *)payload;
+    s16 section_count;
+    char base[ZGS_LOADED_PATH_BYTES];
+    char section_path[ZGS_LOADED_PATH_BYTES + 24];
+    size_t name_at = 0x10;
+    int esp_count = 0;
+    s16 i;
+
+    if (!hdr || !p || payload_size == 0) {
+        return;
+    }
+    if (hdr[0] != 'X' || hdr[1] != 'c' || hdr[0x0E] != 'X' || hdr[0x0F] != 'p') {
+        return;
+    }
+    section_count = (s16)((u16)hdr[0x0C] | ((u16)hdr[0x0D] << 8));
+    if (section_count <= 0 || (size_t)section_count * 8u > (size_t)payload_size) {
+        return;
+    }
+    if (zgs_loaded_path(x3_files_system(), envelope, 0x40, base, sizeof(base)) != 0 || strchr(base, '@') != 0) {
+        return;
+    }
+    for (i = 0; i < section_count; i++) {
+        size_t length = 0;
+        const char *sec_name;
+        u32 off, sz;
+
+        while (name_at + length < 0x40 && hdr[name_at + length] != 0) {
+            length++;
+        }
+        if (name_at + length >= 0x40 || length == 0) {
+            return;
+        }
+        sec_name = (const char *)(hdr + name_at);
+        name_at += length + 1;
+
+        off = xcReadU32(p + (size_t)i * 8u);
+        sz = xcReadU32(p + (size_t)i * 8u + 4u);
+        if (sz == 0 || off > payload_size || sz > payload_size - off) {
+            continue;
+        }
+        if (strcmp(sec_name, "txy") == 0) {
+            snprintf(section_path, sizeof(section_path), "%s|txy", base);
+            zgs_loaded_note(p + off, (size_t)sz, section_path);
+        } else if (strcmp(sec_name, "esp") == 0) {
+            if (esp_count == 0) {
+                snprintf(section_path, sizeof(section_path), "%s|esp", base);
+            } else {
+                snprintf(section_path, sizeof(section_path), "%s|esp#%d", base, esp_count);
+            }
+            esp_count++;
+            zgs_loaded_note(p + off, (size_t)sz, section_path);
+        }
+    }
+}
+
 /* XC header dispatcher: validates the envelope at request->sourceAddress, builds a local stream (payload, length,
  * destination) and runs the decoder selected by the envelope version; the copied count goes to request->copied and the
  * decoder's result is returned (0 for a bad header or unknown version). */
@@ -409,6 +517,9 @@ s32 x3_xcBlockDecode(XcStream *request) {
     default: return 0;
     }
     request->copied = stream.copied;
+    if (result != 0 && stream.copied > 0) {
+        xc_note_sections(envelope, request->destinationAddress, (unsigned int)stream.copied);
+    }
     return result;
 }
 
@@ -438,6 +549,38 @@ s32 x3_xcStreamCopy(XcStream *stream) {
     return 1;
 }
 
+/* Fast bit-exact LZSS back-reference copy: uses memcpy when non-overlapping, memset for RLE
+ * (offset == 1), 8-byte chunks for offset >= 8, and byte-by-byte fallback for 2..7 byte overlap. */
+static inline u8 *xcLzCopy(u8 *destination, u32 offset, s32 length) {
+    u8 *backSource = destination - offset;
+
+    if (offset >= (u32)length) {
+        memcpy(destination, backSource, (size_t)length);
+        return destination + length;
+    }
+    if (offset == 1) {
+        memset(destination, backSource[0], (size_t)length);
+        return destination + length;
+    }
+    if (offset >= 8) {
+        while (length >= 8) {
+            memcpy(destination, backSource, 8);
+            destination += 8;
+            backSource += 8;
+            length -= 8;
+        }
+        if (length > 0) {
+            memcpy(destination, backSource, (size_t)length);
+            destination += length;
+        }
+        return destination;
+    }
+    while (length-- != 0) {
+        *destination++ = *backSource++;
+    }
+    return destination;
+}
+
 /* LZ-style stream decoder with 12-bit back offsets: each flag byte gives eight items (MSB first). A set bit copies one
  * literal byte; a clear bit reads two bytes holding a 4-bit length (high nibble, plus 3) and a 12-bit offset (0 ends
  * the stream), then copies that many bytes from offset bytes back. The number of bytes written is stored at
@@ -447,7 +590,6 @@ s32 x3_xcDecodeLzShortStream(XcStream *stream) {
     u8 *destination = stream->destinationAddress;
     u32 flags;
     s32 offset;
-    u8 *backSource;
     s32 written = 0;
     s32 bit;
     s32 length;
@@ -468,10 +610,7 @@ s32 x3_xcDecodeLzShortStream(XcStream *stream) {
                     return 1;
                 }
                 written += length;
-                backSource = destination - offset;
-                while (length-- != 0) {
-                    *destination++ = *backSource++;
-                }
+                destination = xcLzCopy(destination, (u32)offset, length);
             }
             flags <<= 1;
         }
@@ -492,7 +631,6 @@ s32 x3_xcDecodeLzLongStream(XcStream *stream) {
     u8 *destination = stream->destinationAddress;
     u32 flags;
     u32 offset;
-    u8 *backSource;
     s32 written = 0;
     s32 bit;
     s32 length;
@@ -514,10 +652,7 @@ s32 x3_xcDecodeLzLongStream(XcStream *stream) {
                 offset += 1;
                 length++;
                 written += length;
-                backSource = destination - offset;
-                while (length-- != 0) {
-                    *destination++ = *backSource++;
-                }
+                destination = xcLzCopy(destination, offset, length);
             }
             flags <<= 1;
         }
@@ -534,7 +669,6 @@ s32 x3_xcDecodeLzTwoBitStream(XcStream *stream) {
     u8 *destination = stream->destinationAddress;
     u32 flags;
     s32 offset;
-    u8 *backSource;
     s32 written = 0;
     s32 bit;
     s32 length;
@@ -568,10 +702,7 @@ s32 x3_xcDecodeLzTwoBitStream(XcStream *stream) {
                 }
                 offset += 1;
                 written += length;
-                backSource = destination - offset;
-                while (length-- != 0) {
-                    *destination++ = *backSource++;
-                }
+                destination = xcLzCopy(destination, (u32)offset, length);
             }
             flags <<= 1;
         }
@@ -592,7 +723,13 @@ s32 x3_xcLocatePayload(void *payloadOut, void *block) {
         return 0;
     }
     *selectedPayload = (envelope->useLongForm != 0) ? envelope->longFormPayload : envelope->shortFormPayload;
-    return envelope->version == 1;
+    if (envelope->version == 1) {
+        if (envelope->copyLength > 0) {
+            xc_note_sections(envelope, *selectedPayload, (unsigned int)envelope->copyLength);
+        }
+        return 1;
+    }
+    return 0;
 }
 
 

@@ -185,9 +185,12 @@ s32 x3_soundSlotLoadNext(void) {
 }
 
 
-/* Nonzero when the bank of the last loaded slot is no longer busy, that is when its load has ended. */
+/* Nonzero when the bank of the last loaded slot is no longer busy, that is when its load has ended.
+ * PORT: treat a negative error status (-2 from X3_SNDF_BANK_ERROR) as no longer busy, matching
+ * gameLoopRuntime.c and minigame_main.c (x3_seBankBusy(...) > 0), so a refused bank cannot
+ * softlock x3_battleStepAwaitLoads. */
 s32 x3_soundSlotCurrentBankReady(void) {
-    return x3_seBankBusy(gSoundDriverState.slots[gCurrentSoundSlot - 1].id) == 0;
+    return x3_seBankBusy(gSoundDriverState.slots[gCurrentSoundSlot - 1].id) <= 0;
 }
 
 /* Steps the load state machine (SOUND_LOAD_*); returns nonzero once every bank is ready. */
@@ -228,8 +231,10 @@ void x3_unitSoundSlotRelease(BattleUnit *battleUnit) {
     s32 soundSlot;
 
     soundSlot = battleUnit->stats->soundSlot;
-    x3_soundBankSlotRelease(x3_gSoundHandleSlots[soundSlot].id);
-    x3_soundSlotHandleClear(soundSlot);
+    if (soundSlot >= 0 && soundSlot < SOUND_SLOT_COUNT) {
+        x3_soundBankSlotRelease(x3_gSoundHandleSlots[soundSlot].id);
+        x3_soundSlotHandleClear(soundSlot);
+    }
 }
 
 /* Stores the current sound id and bank in the current slot. */
@@ -342,9 +347,8 @@ extern const char *x3_gSoundNameKeyTable[];
 extern const char *x3_gSoundNameKindTable[];
 static char gSoundNameBuffer[64];
 /* Builds the sound name of a unit and sound kind into gSoundNameBuffer; null for an out-of-range key or kind.
- * The key table holds ten pointers (keys 0 to 9); key 10 ("allen") reads the next object in memory, which is the first
- * entry of the kind table, so entry 0 of the kind table is the name of key 10 and is never used as a kind. kept: the
- * table sizes 10 and 14 and the roll thresholds 51 and 81 have no proven names. */
+ * PORT: x3_gSoundNameKeyTable includes key 10 ("allen") directly instead of relying on cross-global adjacency into
+ * x3_gSoundNameKindTable[0]. kept: the table sizes 10 and 14 and the roll thresholds 51 and 81 have no proven names. */
 char *x3_unitSoundNameGet(BattleUnit *battleUnit, int soundKind) {
     const char *suffix;
     short lookupKey;
@@ -457,8 +461,8 @@ void x3_unitSoundPlayNamed(BattleUnit *battleUnit, CombatCommand *command) {
     }
 }
 
-/* .data: the initialized data of this file, in address order. The first entry of gSoundNameKindTable is the name of key
- * 10 (allen), read through the key table. */
+/* .data: the initialized data of this file, in address order. PORT: key 10 (allen) is stored in x3_gSoundNameKeyTable
+ * so lookupKey == 10 does not read past the end of the array into x3_gSoundNameKindTable[0]. */
 SoundSlotEntry x3_gSoundHandleSlots[] = {
     {4, 96}, {5, 120}, {6, 144}, {8, 168}, {9, 192}, {10, 216}, {11, 240}, {7, 64}, {-1, -1},
 };
@@ -474,9 +478,10 @@ const char *x3_gSoundNameKeyTable[] = {
     x3_gSoundNameKeyJr,
     x3_gSoundNameKeyMiyuki,
     x3_gSoundNameKeyCanan,
+    x3_gSoundNameKeyAllen,
 };
 const char *x3_gSoundNameKindTable[] = {
-    x3_gSoundNameKeyAllen, x3_gSoundNameKindBst,  x3_gSoundNameKindBed,   x3_gSoundNameKindEtl1,  x3_gSoundNameKindEtl2,
+    0,                     x3_gSoundNameKindBst,  x3_gSoundNameKindBed,   x3_gSoundNameKindEtl1,  x3_gSoundNameKindEtl2,
     x3_gSoundNameKindEtl3, x3_gSoundNameKindEtl4, x3_gSoundNameKindEtl5,  x3_gSoundNameKindItm1,  x3_gSoundNameKindItm2,
     x3_gSoundNameKindDead, x3_gSoundNameKindRec,  x3_gSoundNameKindSp01a, x3_gSoundNameKindSp02a, x3_gSoundNameKindSp03a,
 };

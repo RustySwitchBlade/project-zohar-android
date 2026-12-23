@@ -142,7 +142,8 @@ void check_data(const char *project) {
     std::vector<Row> edits;
     for (int i : picked) {
         Row r = rows[static_cast<size_t>(i)];
-        r.text = "Edited é";
+        /* The first row of puzzle.csv is drawn with the sprites of the puzzle game, which have no é. */
+        r.text = r.file == "puzzle.csv" ? "Edited!" : "Edited é";
         edits.push_back(r);
     }
     Row unknown = rows[static_cast<size_t>(picked[0])];
@@ -151,6 +152,17 @@ void check_data(const char *project) {
     undrawable.text = "a snowman \xe2\x98\x83";
     Row tag = rows[static_cast<size_t>(picked[0])];
     tag.text = "a {tag";
+    /* Texts of the puzzle game's sprites: small letters are taken, a letter the sprites lack is not. */
+    const std::vector<Row> sprites = {{"puzzle/Message.csv", "Message:906", "", "Comenzar!", ""},
+                                      {"puzzle/Message.csv", "Message:906", "", "BOT\xc3\x93N", ""},
+                                      {"puzzle.csv", "actor_edit_world_clear", "", "MUNDO, FIN", ""}};
+    const Imported sprite_import = import_rows(files, sprites);
+    ZTEST_CHECK_EQ(sprite_import.files.size(), 1u);
+    ZTEST_CHECK_EQ(sprite_import.problems.size(), 2u);
+    for (const auto &p : sprite_import.problems) {
+        ZTEST_CHECK(p.first > 0 && p.second.find("sprites") != std::string::npos);
+        std::printf("x3: refused: %s: %s\n", sprites[static_cast<size_t>(p.first)].id.c_str(), p.second.c_str());
+    }
     std::vector<Row> all = edits;
     all.push_back(unknown);
     all.push_back(undrawable);

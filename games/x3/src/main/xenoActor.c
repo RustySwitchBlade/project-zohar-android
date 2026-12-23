@@ -2558,6 +2558,8 @@ static XenoActor *xenoTickDrawActors[XENO_TICK_DRAW_COPIES];
 static int xenoTickDrawCount;
 static int xenoTickDrawCursor;
 static uint64_t xenoTickDrawLogic = ~(uint64_t)0;
+/* PORT: per-logic-frame fog suppression flag (e.g. Erde Kaiser summon), replayed on draw runs. */
+static int xenoTickSuppressFog;
 
 #define XENO_STEP_MATRICES 16384
 #define XENO_STEP_PLACE 8.0f
@@ -2781,6 +2783,7 @@ static void xenoStepPoolReset(void) {
     xenoTickDrawCount = 0;
     xenoTickDrawCursor = 0;
     xenoTickDrawLogic = ~(uint64_t)0;
+    xenoTickSuppressFog = 0;
     xenoPoseRecordCount = 0;
     xenoPoseArenaUsed = 0;
     xenoPoseArenaLogic = ~(uint64_t)0;
@@ -3853,10 +3856,15 @@ void x3_XenoActorDisp(void) {
 
     drawShadows = 0;
     x3_pxyAbortModel();
-    if (!x3_StepDrawRun && xenoTickDrawLogic != x3_xglStepLogicFrame()) {
-        xenoStepLogicBegin(x3_xglStepLogicFrame(), xenoTickDrawLogic);
-        xenoTickDrawLogic = x3_xglStepLogicFrame();
-        xenoTickDrawCount = 0;
+    if (!x3_StepDrawRun) {
+        xenoTickSuppressFog = x3_gXenoActorSuppressFogFlag;
+        if (xenoTickDrawLogic != x3_xglStepLogicFrame()) {
+            xenoStepLogicBegin(x3_xglStepLogicFrame(), xenoTickDrawLogic);
+            xenoTickDrawLogic = x3_xglStepLogicFrame();
+            xenoTickDrawCount = 0;
+        }
+    } else {
+        x3_gXenoActorSuppressFogFlag = xenoTickSuppressFog;
     }
     for (i = 0; i < x3_XenoActorPoolCount; i++) {
         actor = ((XenoActor **)x3_XenoActorActiveTable)[i];

@@ -154,6 +154,7 @@ void x1_ssd_SsdInitVagStreamMono(int bytes, int channels, void (*callback)(void 
 void x1_SsdInitVagStream(int bytes_per_channel, int channels, void (*callback)(void *), void *arg) {
     int half_bytes = bytes_per_channel * channels;
     int total_bytes = half_bytes * 2;
+    int channel;
 
     x1_SsdVagStrWork.flags = SSD_STREAM_FLAG_OPEN;
     x1_SsdVagStrWork.status = SSD_STREAM_STOPPED;
@@ -165,6 +166,12 @@ void x1_SsdInitVagStream(int bytes_per_channel, int channels, void (*callback)(v
     x1_SsdVagStrWork.buffers[0] = x1_SsdNewPtr(total_bytes);
     x1_sound_hw_unlock();
     if (!x1_SsdVagStrWork.buffers[0]) {
+        x1_SsdVagStrWork.channel_count = 0;
+        x1_SsdVagStrWork.flags = 0;
+        x1_SsdVagStrWork.buffers[1] = 0;
+        x1_SsdVagStrWork.buffer_bytes = 0;
+        x1_SsdVagStrWork.half_buffer_bytes = 0;
+        x1_SsdVagStrWork.transfer_source = 0;
         printf("Ssd lack of memory  vag stream dma buffer!\n");
         return;
     }
@@ -177,6 +184,11 @@ void x1_SsdInitVagStream(int bytes_per_channel, int channels, void (*callback)(v
     x1_SsdVagStreamClearMemory(x1_SsdVagStrWork.buffers[0], total_bytes);
     x1_SsdVagStreamInitTrans(x1_SsdVagStrWork.buffers[0], bytes_per_channel);
     x1_SsdVagStrWork.master_volume.current.value = 0;
+    x1_SsdVagStrWork.master_volume.remaining = 0;
+    for (channel = 0; channel < SSD_VAG_MAX_CHANNELS; channel++) {
+        x1_SsdVagStrWork.channels[channel].controls[0].remaining = 0;
+        x1_SsdVagStrWork.channels[channel].controls[1].remaining = 0;
+    }
     x1_SsdAllocVoiceVagStream();
     x1_sound_hw_lock();
     x1_SsdSetVagStreamCallback(x1_SsdVagStreamCallback);
@@ -184,11 +196,12 @@ void x1_SsdInitVagStream(int bytes_per_channel, int channels, void (*callback)(v
     x1_sound_hw_unlock();
 }
 
-/* Stops the stream if it plays, removes its callbacks and update proc, and frees its buffer. */
+/* Stops the stream if it plays, releases its voices, removes its callbacks and update proc, and frees its buffer. */
 void x1_ssd_SsdDisposeVagStream(void) {
     if (x1_SsdVagStrWork.status == SSD_STREAM_PLAYING)
         x1_ssd_SsdStopVagStream(0);
     x1_sound_hw_lock();
+    x1_SsdFreeVoiceVagStream();
     x1_SsdSetVagStreamCallback(0);
     x1_SsdUnlinkProc(&x1_SsdVagStrWork.update_proc);
     x1_sound_hw_unlock();
@@ -196,6 +209,7 @@ void x1_ssd_SsdDisposeVagStream(void) {
         x1_SsdDisposePtr(x1_SsdVagStrWork.buffers[0]);
         x1_SsdVagStrWork.buffers[0] = 0;
     }
+    x1_SsdVagStrWork.channel_count = 0;
     x1_SsdVagStrWork.flags = 0;
 }
 
@@ -225,6 +239,8 @@ void x1_ssd_SsdPlayVagStream(int volume, int ticks, int pitch) {
     int channels = x1_SsdVagStrWork.channel_count;
     int channel;
 
+    if (!x1_SsdVagStrWork.buffers[0] || channels <= 0)
+        return;
     if (x1_SsdVagStrWork.status != SSD_STREAM_PLAYING) {
         x1_SsdVagStreamClearMemory(x1_SsdVagStrWork.buffers[0], x1_SsdVagStrWork.buffer_bytes);
         x1_SsdSetVagStreamMasterVolume(0, 0);
@@ -261,7 +277,11 @@ int x1_SsdGetVagStreamStatus(void) {
 }
 
 int x1_ssd_SsdGetVagStreamParam(int channel, int *pitch, int *volume, int *pan) {
-    SsdVagChannel *stream = &x1_SsdVagStrWork.channels[channel];
+    SsdVagChannel *stream;
+
+    if (channel < 0 || channel >= SSD_VAG_MAX_CHANNELS)
+        return x1_SsdVagStrWork.status;
+    stream = &x1_SsdVagStrWork.channels[channel];
 
     if (pitch)
         *pitch = stream->pitch;
@@ -372,8 +392,10 @@ void x1_SsdVagStreamDmaCallback(int first, void *context) {
         x1_sound_hw_address_set(SSD_SPU_STREAM_BASE + SSD_VAG_IRQ_OFFSET + (x1_SsdVagStrWork.buffer_index << 10));
         x1_sound_hw_address_enable(1);
         if (start_voices) {
-            for (channel = 0; channel < x1_SsdVagStrWork.channel_count; channel++)
-                x1_SsdKeyonVoice(x1_SsdVagStrWork.channels[channel].voice);
+            for (channel = 0; channel < x1_SsdVagStrWork.channel_count; channel++) {
+                if (x1_SsdVagStrWork.channels[channel].voice != 0)
+                    x1_SsdKeyonVoice(x1_SsdVagStrWork.channels[channel].voice);
+            }
         }
     }
 }
@@ -394,6 +416,7 @@ void x1_SsdVagStreamBlockTrans(int channel, int x1_start, void *buffer, int byte
     if (x1_start == 1) {
         x1_SsdVagStrWork.flags |= SSD_VAG_FLAG_TRANSFERRING | SSD_VAG_FLAG_START_PENDING;
         x1_SsdVagStrWork.buffer_index = 0;
+        x1_SsdVagStrWork.completed_blocks = 0;
         x1_sound_hw_address_enable(0);
         x1_SsdSetIrqCallback(x1_SsdVagStreamIrqCallback);
         x1_SsdSetPcmStreamCallback(x1_SsdVagStreamDmaCallback);
@@ -404,8 +427,10 @@ void x1_SsdVagStreamBlockTrans(int channel, int x1_start, void *buffer, int byte
     } else {
         x1_SsdVagStrWork.flags &= ~(SSD_VAG_FLAG_TRANSFERRING | SSD_VAG_FLAG_START_PENDING);
         x1_SsdSetPcmStreamCallback(0);
-        for (voice = 0; voice < x1_SsdVagStrWork.channel_count; voice++)
-            x1_SsdCutoffUnlinkVoice(x1_SsdVagStrWork.channels[voice].voice);
+        for (voice = 0; voice < x1_SsdVagStrWork.channel_count; voice++) {
+            if (x1_SsdVagStrWork.channels[voice].voice != 0)
+                x1_SsdCutoffUnlinkVoice(x1_SsdVagStrWork.channels[voice].voice);
+        }
         x1_sound_hw_address_enable(0);
     }
 }
@@ -458,8 +483,38 @@ void x1_SsdVagStreamDmaTransfer(int first) {
         } while (0);
         destination = buffer_index * SSD_VAG_CHUNK_BYTES + spu_start;
     }
-    if (first)
-        packet->flags = SSD_VAG_PACKET_LOOP | SSD_VAG_PACKET_LOOP_START;
+    /* Sanitize interior ADPCM block flags so stray END or LOOP_START bits in an unaligned or
+     * re-muxed stream cannot stop the stream voices or break the double-buffer IRQ loop.
+     * Sony's VAG encoder appends a 16-byte EOF sentinel (00 07 77 77 ...) after the final
+     * END block; with flags cleared the voice plays into it and decodes 28 samples of +28672
+     * DC rail (a loud pop), so silence any such terminator block before clearing flags. */
+    {
+        int i;
+
+        for (i = 0; i < SSD_VAG_PACKETS_PER_CHUNK; i++) {
+            if (packet[i].coding == 0x00 &&
+                packet[i].flags == (SSD_VAG_PACKET_LOOP_END | SSD_VAG_PACKET_LOOP | SSD_VAG_PACKET_LOOP_START)) {
+                int j;
+                int is_sentinel = 1;
+
+                for (j = 0; j < 14; j++) {
+                    if (packet[i].samples[j] != 0x77) {
+                        is_sentinel = 0;
+                        break;
+                    }
+                }
+                if (is_sentinel) {
+                    packet[i].coding = 0x0c;
+                    for (j = 0; j < 14; j++)
+                        packet[i].samples[j] = 0;
+                }
+            }
+            if (i < SSD_VAG_PACKETS_PER_CHUNK - 1)
+                packet[i].flags = 0;
+        }
+    }
+    if (first || buffer_index == 0)
+        packet[0].flags = SSD_VAG_PACKET_LOOP | SSD_VAG_PACKET_LOOP_START;
     last_packet = &packet[SSD_VAG_PACKETS_PER_CHUNK - 1];
     if (buffer_index)
         last_packet->flags = SSD_VAG_PACKET_LOOP | SSD_VAG_PACKET_LOOP_END;
@@ -485,6 +540,11 @@ void x1_SsdInitVagStreamVoice(int channel) {
     SsdVagChannel *stream = &x1_SsdVagStrWork.channels[channel];
     SsdVoice *voice = stream->voice;
 
+    if (voice == 0)
+        return;
+    if (voice->channel != 0)
+        x1_SsdUnlinkChannelVoice(voice);
+    voice->allocation.priority = (voice->allocation.priority & 0xffff) | SSD_VAG_VOICE_PRIORITY;
     voice->pitch = stream->pitch;
     x1_SsdCalcDirectVoiceVolume(&voice->left_volume,
                                 (stream->controls[0].current.value >> 16) *
@@ -503,13 +563,15 @@ void x1_SsdInitVagStreamVoice(int channel) {
 
 /* Sets a channel's pitch. Applies only when the stream has fewer than two channels. */
 void x1_ssd_SsdSetVagStreamPitch(int channel, int pitch) {
-    if (x1_SsdVagStrWork.channel_count < 2) {
+    if (x1_SsdVagStrWork.channel_count < 2 && channel >= 0 && channel < x1_SsdVagStrWork.channel_count) {
         SsdVagChannel *stream = &x1_SsdVagStrWork.channels[channel];
         SsdVoice *voice = stream->voice;
 
         stream->pitch = pitch;
-        voice->pitch = pitch;
-        voice->flags |= SSD_VOICE_FLAG_PITCH;
+        if (voice != 0) {
+            voice->pitch = pitch;
+            voice->flags |= SSD_VOICE_FLAG_PITCH;
+        }
     }
 }
 
@@ -526,6 +588,8 @@ void x1_ssd_SsdSetVagStreamVolume(int channel, int volume, int ticks) {
         end = x1_SsdVagStrWork.channel_count;
         channel = 0;
     } else {
+        if (channel >= x1_SsdVagStrWork.channel_count)
+            return;
         end = channel + 1;
     }
     fixed_volume = volume << 16;
@@ -539,8 +603,10 @@ void x1_ssd_SsdSetVagStreamVolume(int channel, int volume, int ticks) {
             stream->controls[0].current.value = fixed_volume;
             level = volume * (x1_SsdVagStrWork.master_volume.current.value >> 16) / SSD_MIDI_VALUE_MAX;
             voice = stream->voice;
-            x1_SsdCalcDirectVoiceVolume(&voice->left_volume, level, stream->controls[1].current.value >> 16);
-            voice->flags |= SSD_VOICE_FLAG_VOLUME;
+            if (voice != 0) {
+                x1_SsdCalcDirectVoiceVolume(&voice->left_volume, level, stream->controls[1].current.value >> 16);
+                voice->flags |= SSD_VOICE_FLAG_VOLUME;
+            }
         } else {
             stream->controls[0].step = (fixed_volume - stream->controls[0].current.value) / ticks;
         }
@@ -560,6 +626,8 @@ void x1_ssd_SsdSetVagStreamPanpot(int channel, int pan) {
         end = x1_SsdVagStrWork.channel_count;
         channel = 0;
     } else {
+        if (channel >= x1_SsdVagStrWork.channel_count)
+            return;
         end = channel + 1;
     }
     if (channel >= end)
@@ -575,33 +643,49 @@ void x1_ssd_SsdSetVagStreamPanpot(int channel, int pan) {
         master_volume = x1_SsdVagStrWork.master_volume.current.value >> 16;
         level = channel_volume * master_volume / SSD_MIDI_VALUE_MAX;
         voice = stream->voice;
-        x1_SsdCalcDirectVoiceVolume(&voice->left_volume, level, pan);
-        voice->flags |= SSD_VOICE_FLAG_VOLUME;
+        if (voice != 0) {
+            x1_SsdCalcDirectVoiceVolume(&voice->left_volume, level, pan);
+            voice->flags |= SSD_VOICE_FLAG_VOLUME;
+        }
         ++channel;
     } while (channel < end);
 }
 
 /* Sets the pitch, volume and pan of one channel at once and refreshes its voice. */
 void x1_ssd_SsdSetVagStreamParam(int channel, int pitch, int volume, int pan) {
-    SsdVagChannel *stream = &x1_SsdVagStrWork.channels[channel];
-    SsdVoice *voice = stream->voice;
+    SsdVagChannel *stream;
+    SsdVoice *voice;
+
+    if (channel < 0 || channel >= x1_SsdVagStrWork.channel_count)
+        return;
+    stream = &x1_SsdVagStrWork.channels[channel];
+    voice = stream->voice;
 
     stream->controls[0].current.value = volume * 65536;
     stream->pitch = pitch;
     stream->controls[1].current.value = pan * 65536;
-    voice->pitch = pitch;
-    x1_SsdCalcDirectVoiceVolume(
-        &voice->left_volume, volume * (x1_SsdVagStrWork.master_volume.current.value >> 16) / SSD_MIDI_VALUE_MAX, pan);
-    voice->flags |= SSD_VOICE_FLAG_PITCH | SSD_VOICE_FLAG_VOLUME;
+    if (voice != 0) {
+        voice->pitch = pitch;
+        x1_SsdCalcDirectVoiceVolume(
+            &voice->left_volume, volume * (x1_SsdVagStrWork.master_volume.current.value >> 16) / SSD_MIDI_VALUE_MAX, pan);
+        voice->flags |= SSD_VOICE_FLAG_PITCH | SSD_VOICE_FLAG_VOLUME;
+    }
 }
 
 /* Refreshes a channel's voice effect setting and sets the voice flags in dirty. */
 void x1_SsdSetVagStreamHWEffect(int channel, int control, int dirty) {
-    SsdVagChannel *stream = &x1_SsdVagStrWork.channels[channel];
-    SsdVoice *voice = stream->voice;
+    SsdVagChannel *stream;
+    SsdVoice *voice;
 
-    voice->effects = stream->effect;
-    voice->flags |= dirty;
+    if (channel < 0 || channel >= x1_SsdVagStrWork.channel_count)
+        return;
+    stream = &x1_SsdVagStrWork.channels[channel];
+    voice = stream->voice;
+
+    if (voice != 0) {
+        voice->effects = stream->effect;
+        voice->flags |= dirty;
+    }
 }
 
 /*
@@ -624,8 +708,10 @@ void x1_SsdSetVagStreamMasterVolume(int volume, int ticks) {
             do {
                 level = (stream->controls[0].current.value >> 16) * volume / SSD_MIDI_VALUE_MAX;
                 voice = stream->voice;
-                x1_SsdCalcDirectVoiceVolume(&voice->left_volume, level, stream->controls[1].current.value >> 16);
-                voice->flags |= SSD_VOICE_FLAG_VOLUME;
+                if (voice != 0) {
+                    x1_SsdCalcDirectVoiceVolume(&voice->left_volume, level, stream->controls[1].current.value >> 16);
+                    voice->flags |= SSD_VOICE_FLAG_VOLUME;
+                }
                 stream++;
                 channel++;
             } while (channel < x1_SsdVagStrWork.channel_count);
@@ -676,11 +762,13 @@ void x1_SsdVagStreamVolumeFadeProc(SsdGlobalWork *global_work, void *context) {
                 if (changed_channels[channel]) {
                     SsdVagChannel *stream = &work->channels[channel];
                     SsdVoice *voice = stream->voice;
-                    x1_SsdCalcDirectVoiceVolume(&voice->left_volume,
-                                                (stream->controls[0].current.value >> 16) *
-                                                    (work->master_volume.current.value >> 16) / SSD_MIDI_VALUE_MAX,
-                                                stream->controls[1].current.value >> 16);
-                    voice->flags |= SSD_VOICE_FLAG_VOLUME;
+                    if (voice != 0) {
+                        x1_SsdCalcDirectVoiceVolume(&voice->left_volume,
+                                                    (stream->controls[0].current.value >> 16) *
+                                                        (work->master_volume.current.value >> 16) / SSD_MIDI_VALUE_MAX,
+                                                    stream->controls[1].current.value >> 16);
+                        voice->flags |= SSD_VOICE_FLAG_VOLUME;
+                    }
                 }
                 channel++;
             } while (channel < work->channel_count);
@@ -713,7 +801,11 @@ void x1_SsdFreeVoiceVagStream(void) {
     int channel;
 
     for (channel = 0; channel < x1_SsdVagStrWork.channel_count; channel++) {
-        x1_SsdCutoffUnlinkVoice(x1_SsdVagStrWork.channels[channel].voice);
-        x1_SsdVagStrWork.channels[channel].voice = 0;
+        SsdVoice *voice = x1_SsdVagStrWork.channels[channel].voice;
+        if (voice != 0) {
+            if (voice->channel == 0)
+                x1_SsdCutoffUnlinkVoice(voice);
+            x1_SsdVagStrWork.channels[channel].voice = 0;
+        }
     }
 }

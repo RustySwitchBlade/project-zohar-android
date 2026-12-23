@@ -236,3 +236,10 @@ void x1_YmineTest(void) {
 
 /* Defined here: s_nPause_00A42038 (declared above). */
 static int s_nPause_00A42038 = 0;
+
+/* For the achievements (port/x1_achievements.c): how many of each card the player owns. The pointers
+ * before it in the work area move it from the original's place. */
+const void *x1_achOwnedCards(unsigned int *size) {
+    *size = sizeof(proc_0.ownedCount);
+    return proc_0.ownedCount;
+}

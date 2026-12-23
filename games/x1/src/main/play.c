@@ -130,10 +130,18 @@ void x1_PLAY_loadCamera(void) {}
 #define PLAY_CAMERA_CUT_TURN 0.5f
 #define PLAY_CAMERA_CUT_FOV 0.1f
 #define PLAY_CAMERA_CUT_RATIO 3.0f
+#define PLAY_CAMERA_SNAP_DISTANCE 0.25f
+#define PLAY_CAMERA_SNAP_REST_DISTANCE 0.05f
+#define PLAY_CAMERA_SNAP_TURN 0.07f
+#define PLAY_CAMERA_SNAP_REST_TURN 0.02f
+#define PLAY_CAMERA_SNAP_FOV 0.04f
+#define PLAY_CAMERA_SNAP_REST_FOV 0.005f
+#define PLAY_CAMERA_SNAP_RATIO 10.0f
 
 static struct {
-    const Play *play; /* the play sampled on the tick before, 0 for none */
-    uint64_t logic_frame; /* the logic frame of that tick */
+    const Play *play;          /* the play sampled on the tick before, 0 for none */
+    const PlaySource *source;  /* the camera source sampled on the tick before */
+    uint64_t logic_frame;      /* the logic frame of that tick */
     float from;
     float to;
     Vector4 last_position;
@@ -144,6 +152,7 @@ static struct {
     float last_fov_step;
     int has_last;
     int cut;
+    int was_enabled;
 } playCamera;
 
 static float PlayCameraAngleDiff(float a, float b) {
@@ -158,10 +167,15 @@ static float PlayCameraAngleDiff(float a, float b) {
     return diff;
 }
 
-static void PlayCameraSample(const Play *play, StudioCamera *camera, float time, int between) {
+static void PlayCameraSample(const Play *play, StudioCamera *camera, float time, int between, float from, float to,
+                             float part) {
     if (play->source->formatTag == PLAY_SOURCE_FORMAT_MAC) {
         x1_FCV2_setStep(play->frameStep);
-        x1_FCV2_setBetween(between);
+        if (between) {
+            x1_FCV2_setBetweenSpan(from, to, part);
+        } else {
+            x1_FCV2_setBetween(0);
+        }
         x1_TCAMERA_transMPack2(camera, play->source, time);
         x1_FCV2_setBetween(0);
     } else {
@@ -179,7 +193,7 @@ static void PlayCameraMove(Play *play) {
 
     x1_xglStudioGetCamera(&camera, play->cameraIndex);
     if (camera->state != 2 && play->source != 0) {
-        PlayCameraSample(play, camera, time, between);
+        PlayCameraSample(play, camera, time, between, playCamera.from, playCamera.to, phase);
     }
 }
 
@@ -227,13 +241,16 @@ void x1_PLAY_ctrl(void) {
     play = playControl;
     if (play == 0 || !x1_script_ptr_ok(play, sizeof(Play))) {
         playCamera.play = 0;
+        playCamera.source = 0;
         playCamera.has_last = 0;
         playCamera.cut = 0;
+        playCamera.was_enabled = 0;
         return;
     }
     pad_data = &x1_PadData;
     if (!(play->flags & PLAY_FLAG_ENABLED)) {
         playCamera.play = 0;
+        playCamera.source = 0;
         playCamera.has_last = 0;
         playCamera.cut = 0;
     }
@@ -241,7 +258,7 @@ void x1_PLAY_ctrl(void) {
     if (play->flags & PLAY_FLAG_ENABLED) {
         if (play->cameraIndex >= 0) {
             StudioCamera *camera;
-            const int same_play = playCamera.play == play;
+            const int same_play = playCamera.play == play && playCamera.source == play->source;
 
             current_time = play->currentTime;
             start_time = playCamera.to;
@@ -251,12 +268,15 @@ void x1_PLAY_ctrl(void) {
                 playCamera.has_last = 0;
                 playCamera.last_moved = 0.0f;
                 playCamera.last_turned = 0.0f;
-                if (same_play) {
+                playCamera.last_fov_step = 0.0f;
+                if (same_play || playCamera.was_enabled) {
                     playCamera.cut = 1;
                     x1_frame_camera_cut();
                 }
             }
             playCamera.play = play;
+            playCamera.source = play->source;
+            playCamera.was_enabled = 1;
             playCamera.from = start_time;
             playCamera.to = current_time;
             playCamera.logic_frame = x1_xglStepLogicFrame();
@@ -264,7 +284,7 @@ void x1_PLAY_ctrl(void) {
             if (camera->state != 2 && play->source != 0) {
                 const float phase = x1_StepPhase + x1_Step.dt;
 
-                PlayCameraSample(play, camera, current_time, 0);
+                PlayCameraSample(play, camera, current_time, 0, current_time, current_time, 1.0f);
                 if (playCamera.has_last && start_time != current_time) {
                     const float dx = camera->position.vector.x - playCamera.last_position.x;
                     const float dy = camera->position.vector.y - playCamera.last_position.y;
@@ -275,10 +295,19 @@ void x1_PLAY_ctrl(void) {
                     const float moved = __builtin_sqrtf(dx * dx + dy * dy + dz * dz);
                     const float turned = __builtin_sqrtf(rx * rx + ry * ry + rz * rz);
                     const float fov_step = __builtin_fabsf(camera->fov - playCamera.last_fov);
-
-                    if ((moved > PLAY_CAMERA_CUT_DISTANCE && moved > playCamera.last_moved * PLAY_CAMERA_CUT_RATIO) ||
+                    const int large_cut =
+                        (moved > PLAY_CAMERA_CUT_DISTANCE && moved > playCamera.last_moved * PLAY_CAMERA_CUT_RATIO) ||
                         (turned > PLAY_CAMERA_CUT_TURN && turned > playCamera.last_turned * PLAY_CAMERA_CUT_RATIO) ||
-                        (fov_step > PLAY_CAMERA_CUT_FOV && fov_step > playCamera.last_fov_step * PLAY_CAMERA_CUT_RATIO)) {
+                        (fov_step > PLAY_CAMERA_CUT_FOV && fov_step > playCamera.last_fov_step * PLAY_CAMERA_CUT_RATIO);
+                    const int snap_cut =
+                        (playCamera.last_moved < PLAY_CAMERA_SNAP_REST_DISTANCE && moved > PLAY_CAMERA_SNAP_DISTANCE &&
+                         moved > playCamera.last_moved * PLAY_CAMERA_SNAP_RATIO) ||
+                        (playCamera.last_turned < PLAY_CAMERA_SNAP_REST_TURN && turned > PLAY_CAMERA_SNAP_TURN &&
+                         turned > playCamera.last_turned * PLAY_CAMERA_SNAP_RATIO) ||
+                        (playCamera.last_fov_step < PLAY_CAMERA_SNAP_REST_FOV && fov_step > PLAY_CAMERA_SNAP_FOV &&
+                         fov_step > playCamera.last_fov_step * PLAY_CAMERA_SNAP_RATIO);
+
+                    if (large_cut || snap_cut) {
                         playCamera.cut = 1;
                         playCamera.last_moved = 0.0f;
                         playCamera.last_turned = 0.0f;
@@ -295,13 +324,15 @@ void x1_PLAY_ctrl(void) {
                 playCamera.last_fov = camera->fov;
                 playCamera.has_last = 1;
                 if (phase < 1.0f && start_time != current_time && !playCamera.cut) {
-                    PlayCameraSample(play, camera, start_time + (current_time - start_time) * phase, 1);
+                    PlayCameraSample(play, camera, start_time + (current_time - start_time) * phase, 1, start_time,
+                                     current_time, phase);
                 }
             } else {
                 playCamera.has_last = 0;
             }
         } else {
             playCamera.play = 0;
+            playCamera.source = 0;
             playCamera.has_last = 0;
             playCamera.cut = 0;
         }

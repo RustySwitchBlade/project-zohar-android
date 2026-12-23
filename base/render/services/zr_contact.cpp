@@ -178,7 +178,48 @@ bool camera_to_world(const ZrViewCamera &camera, float rows[12]) {
     return true;
 }
 
+void ensure_programs(ZrGpuDevice *gpu, State *s, int target_fmt, bool packed) {
+    const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    if (packed) {
+        if (!s->packed_tried) {
+            s->packed_tried = true;
+            s->trace_packed = make_program(gpu, "contact_trace_packed", ZR_GPU_FORMAT_RG16F, ZR_GPU_IMAGE_REPLACE,
+                                           {ZR_GPU_IMAGE_DEPTH, ZR_GPU_IMAGE_UINT}, false);
+        }
+        if (!s->apply_packed_tried[fmt_idx]) {
+            s->apply_packed_tried[fmt_idx] = true;
+            s->apply_packed[fmt_idx] =
+                make_program(gpu, "contact_apply_packed", target_fmt, ZR_GPU_IMAGE_MULTIPLY,
+                             {ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_DEPTH, ZR_GPU_IMAGE_UINT, ZR_GPU_IMAGE_UNFILTERED,
+                              ZR_GPU_IMAGE_UNFILTERED},
+                             true);
+        }
+    } else {
+        if (!s->tried) {
+            s->tried = true;
+            s->trace = make_program(gpu, "contact_trace", ZR_GPU_FORMAT_RG16F, ZR_GPU_IMAGE_REPLACE,
+                                    {ZR_GPU_IMAGE_DEPTH, ZR_GPU_IMAGE_UINT, ZR_GPU_IMAGE_UINT}, false);
+        }
+        if (!s->apply_tried[fmt_idx]) {
+            s->apply_tried[fmt_idx] = true;
+            s->apply[fmt_idx] =
+                make_program(gpu, "contact_apply", target_fmt, ZR_GPU_IMAGE_MULTIPLY,
+                             {ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_DEPTH, ZR_GPU_IMAGE_UINT, ZR_GPU_IMAGE_UINT,
+                              ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_UNFILTERED},
+                             true);
+        }
+    }
+}
+
 } // namespace
+
+int prepare(ZrGpuDevice *gpu, State *s, int target_format, bool packed) {
+    if (!gpu || !s)
+        return 0;
+    const int before = zr_gpu_image_program_count(gpu);
+    ensure_programs(gpu, s, target_format, packed);
+    return zr_gpu_image_program_count(gpu) - before;
+}
 
 void release(ZrGpuDevice *gpu, State *s) {
     if (!s)
@@ -215,36 +256,11 @@ bool run(ZrGpuDevice *gpu, State *s, const Inputs &in) {
         return false;
     const int target_fmt = zr_gpu_texture_format(in.target);
     const int fmt_idx = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    ensure_programs(gpu, s, target_fmt, packed);
     if (packed) {
-        if (!s->packed_tried) {
-            s->packed_tried = true;
-            s->trace_packed = make_program(gpu, "contact_trace_packed", ZR_GPU_FORMAT_RG16F, ZR_GPU_IMAGE_REPLACE,
-                                           {ZR_GPU_IMAGE_DEPTH, ZR_GPU_IMAGE_UINT}, false);
-        }
-        if (!s->apply_packed_tried[fmt_idx]) {
-            s->apply_packed_tried[fmt_idx] = true;
-            s->apply_packed[fmt_idx] =
-                make_program(gpu, "contact_apply_packed", target_fmt, ZR_GPU_IMAGE_MULTIPLY,
-                             {ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_DEPTH, ZR_GPU_IMAGE_UINT, ZR_GPU_IMAGE_UNFILTERED,
-                              ZR_GPU_IMAGE_UNFILTERED},
-                             true);
-        }
         if (!s->trace_packed || !s->apply_packed[fmt_idx])
             return false;
     } else {
-        if (!s->tried) {
-            s->tried = true;
-            s->trace = make_program(gpu, "contact_trace", ZR_GPU_FORMAT_RG16F, ZR_GPU_IMAGE_REPLACE,
-                                    {ZR_GPU_IMAGE_DEPTH, ZR_GPU_IMAGE_UINT, ZR_GPU_IMAGE_UINT}, false);
-        }
-        if (!s->apply_tried[fmt_idx]) {
-            s->apply_tried[fmt_idx] = true;
-            s->apply[fmt_idx] =
-                make_program(gpu, "contact_apply", target_fmt, ZR_GPU_IMAGE_MULTIPLY,
-                             {ZR_GPU_IMAGE_FLOAT, ZR_GPU_IMAGE_DEPTH, ZR_GPU_IMAGE_UINT, ZR_GPU_IMAGE_UINT,
-                              ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_UNFILTERED},
-                             true);
-        }
         if (!s->trace || !s->apply[fmt_idx])
             return false;
     }
@@ -285,7 +301,7 @@ bool run(ZrGpuDevice *gpu, State *s, const Inputs &in) {
      * scissor. */
     const float to_x = static_cast<float>(in.width) / static_cast<float>(in.space_width);
     const float to_y = static_cast<float>(in.height) / static_cast<float>(ZR_GAME_HEIGHT);
-    const float half_x = std::fabs(view.screen_scale[0]) / camera.guard * to_x;
+    const float half_x = std::fabs(view.screen_scale[0]) / zr_view_guard(&camera, 0) * to_x;
     const float half_y = std::fabs(view.screen_scale[1]) / camera.guard * to_y;
     if (!(half_x > 0.0f && half_y > 0.0f))
         return false;

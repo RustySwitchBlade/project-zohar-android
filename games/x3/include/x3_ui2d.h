@@ -27,6 +27,8 @@ void x3_ui2d_test(int alpha_on, int alpha_method, int alpha_ref, int alpha_fail,
 void x3_ui2d_depth_write(int on);
 /* The scissor in pixels, corners inclusive. */
 void x3_ui2d_scissor(int x0, int y0, int x1, int y1);
+/* Returns 1 and writes the active half-open scissor [x0, x1) x [y0, y1) in pixels, or 0 when un-scissored. */
+int x3_ui2d_get_scissor(int *x0, int *y0, int *x1, int *y1);
 /* The texture at a place of texture memory: base and palette in blocks, buffer width in units of 64 texels, pixel
  * format, whether its alpha takes part and the texture function. The picture is looked up when a textured primitive
  * is drawn. */

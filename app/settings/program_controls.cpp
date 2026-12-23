@@ -14,7 +14,8 @@ namespace {
 
 /* The sources are the platform's: F1, Escape, F5 to F9, F11 by scancode name. See the header for how to add one. */
 const ProgramControlDef kProgramControls[] = {
-    {"overlay", "key:F1", PROGRAM_CONTROL_ALWAYS},
+    /* The combination beside F1, mirroring settings' rightshoulder&start for handhelds and controllers. */
+    {"overlay", "key:F1 pad:leftshoulder&pad:back", PROGRAM_CONTROL_ALWAYS | PROGRAM_CONTROL_YIELDS},
     /* The combination beside the guide button, which the system or Steam may keep for itself. */
     {"settings", "key:Escape pad:guide pad:rightshoulder&pad:start", PROGRAM_CONTROL_ALWAYS | PROGRAM_CONTROL_YIELDS},
     {"window_mode", "key:F11", PROGRAM_CONTROL_ALWAYS},
@@ -243,11 +244,16 @@ bool program_controls_event(ProgramControls *pc, const ZpEvent *event, bool over
         break;
     }
     case ZP_EVENT_FOCUS_LOST:
-        /* What was released while another window had the focus never says so. */
+        /* What was released while another window had the focus never says so, except gamepad
+         * controls when background gamepad events are enabled. */
         pc->keys.clear();
         pc->mouse.clear();
-        for (auto &p : pc->pads)
-            p.second.buttons.clear();
+        if (!zp_gamepad_background_events()) {
+            for (auto &p : pc->pads) {
+                p.second.buttons.clear();
+                std::memset(p.second.axes, 0, sizeof(p.second.axes));
+            }
+        }
         break;
     default: return false;
     }
@@ -270,9 +276,12 @@ bool program_controls_event(ProgramControls *pc, const ZpEvent *event, bool over
                 device = holder(*pc, b);
                 now = device != -2;
             }
+            const bool suppressed = overlay_used && !(e->def->flags & PROGRAM_CONTROL_ALWAYS);
             bool was = e->down[i];
-            if (b.source != ZI_SOURCE_MOUSE_WHEEL)
+            if (b.source != ZI_SOURCE_MOUSE_WHEEL && (!suppressed || !now))
                 e->down[i] = now;
+            if (suppressed)
+                continue;
             if (now && !was && press_event && (e->def->flags & PROGRAM_CONTROL_YIELDS) && device >= 0 && b.source2 &&
                 b.source2 == ZI_SOURCE_PAD_BUTTON && !completes_alone(*pc, b, *event))
                 continue;

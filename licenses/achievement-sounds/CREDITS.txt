@@ -1,0 +1,8 @@
+The sounds of the achievements, in ui/sounds/ beside the program.
+
+achievement_unlock.wav
+    "Level Up 01" by rhodesmas
+    https://freesound.org/s/320655/
+    Licensed under Creative Commons Attribution 4.0 International (CC BY 4.0)
+    https://creativecommons.org/licenses/by/4.0/
+    Used unchanged, renamed. Taken from the freesound page above.

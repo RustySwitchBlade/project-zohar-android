@@ -8,8 +8,9 @@
  * Loops. Every looping song marks its loop with control change 99: value 0 where the loop starts
  * and value 1 where it ends, next to the texts "loop start" and "loop end". A repeating player
  * keeps the place of every track at the start mark and goes back there at the end mark, releasing
- * the notes it holds. The two values do not reach the channel as parameter numbers. A song without
- * marks plays once. */
+ * held non-one-shot notes with their normal release envelope while letting one-shot voices ring
+ * out. The two values do not reach the channel as parameter numbers. A song without marks plays
+ * once. */
 #include "x2_sound_internal.h"
 
 #include "zohar/zlog.h"
@@ -184,7 +185,7 @@ static void track_event(int index, int track) {
             p->loop_tempo = p->tempo;
             p->has_loop = true;
         } else if (p->has_loop && p->loop_tick != p->tick) {
-            x2_snd_release_player(index);
+            x2_snd_release_player_looping(index);
             memcpy(p->tracks, p->loop_tracks, sizeof(p->tracks));
             p->tick = p->loop_tick;
             p->tempo = p->loop_tempo;
@@ -211,7 +212,10 @@ static void player_events(int index) {
                 next = track;
         }
         if (next < 0) {
-            player_end(index);
+            /* Natural end of track: release any held looping notes gently while letting
+             * one-shots and already-releasing tails decay naturally. */
+            x2_snd_release_player_looping(index);
+            p->active = false;
             return;
         }
         if (p->tracks[next].next_tick > p->tick)

@@ -230,4 +230,6 @@ extern "C" const ZGameModding x3_game_modding = {
     x3::glyph_patch,
     x3::table_export,
     x3::table_import,
+    nullptr,
+    nullptr,
 };

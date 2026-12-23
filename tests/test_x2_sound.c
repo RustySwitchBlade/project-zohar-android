@@ -127,6 +127,34 @@ static int active_voices(void) {
     return count;
 }
 
+static int active_voices_in_core(int core) {
+    int count = 0;
+    int first = core * ZA_VOICES_PER_CORE;
+    int voice;
+
+    for (voice = first; voice < first + ZA_VOICES_PER_CORE; voice++) {
+        ZaVoiceInfo info;
+
+        za_voice_info(bank, voice, &info);
+        if (info.active)
+            count++;
+    }
+    return count;
+}
+
+static int find_first_active_voice(void) {
+    int voice;
+
+    for (voice = 0; voice < X2_SND_VOICES; voice++) {
+        ZaVoiceInfo info;
+
+        za_voice_info(bank, voice, &info);
+        if (info.active)
+            return voice;
+    }
+    return -1;
+}
+
 /* A MIDI message word in the game's layout. */
 static uint32_t message(int status, int data1, int data2) {
     return ((uint32_t)status << 8) | ((uint32_t)data1 << 16) | ((uint32_t)data2 << 24);
@@ -336,9 +364,9 @@ static void adx_encode_frame(const int16_t *x, const int16_t coefficient[2], int
             largest = abs(error);
     }
     scale = largest / 7 + 1;
-    if (scale > 0x1FFF)
-        scale = 0x1FFF;
-    put16be(out, (unsigned)scale);
+    if (scale > 0x2000)
+        scale = 0x2000;
+    put16be(out, (unsigned)(scale - 1));
     memset(out + 2, 0, 16);
     for (i = 0; i < 32; i++) {
         int prediction = (coefficient[0] * last + coefficient[1] * before) >> 12;
@@ -580,6 +608,29 @@ static void test_adx(void) {
                       0);
     }
     {
+        /* CRI ADX standard type 3 stores (scale - 1) in the 13-bit scale field: raw 0 -> scale 1. */
+        uint8_t unit_frame[18];
+        int16_t zero_coeff[2] = {0, 0};
+        int16_t unit_history[2] = {0, 0};
+        int16_t unit_out[32];
+
+        memset(unit_frame, 0, sizeof(unit_frame));
+        put16be(unit_frame, 0x0000); /* raw scale 0 -> effective scale 1 */
+        unit_frame[2] = 0x79;        /* high nibble +7, low nibble -7 */
+        CHECK_INT(x2_adx_decode_frame(unit_frame, 18, zero_coeff, unit_history, unit_out), 0);
+        CHECK_INT(unit_out[0], 7);
+        CHECK_INT(unit_out[1], -7);
+        CHECK_INT(unit_out[2], 0);
+
+        /* High bits 13..14 are masked; bit 15 is the end mark. */
+        unit_history[0] = 0;
+        unit_history[1] = 0;
+        put16be(unit_frame, 0x6001); /* (0x6001 & 0x1FFF) + 1 == 2 */
+        CHECK_INT(x2_adx_decode_frame(unit_frame, 18, zero_coeff, unit_history, unit_out), 0);
+        CHECK_INT(unit_out[0], 14);
+        CHECK_INT(unit_out[1], -14);
+    }
+    {
         /* After the last frame comes the end mark. */
         int16_t spare_history[2] = {history[0][0], history[0][1]};
         int16_t spare[32];
@@ -645,8 +696,10 @@ static void test_adx(void) {
     CHECK_INT(x2_snd_stream_status(stream), X2_SND_STREAM_STOP);
     CHECK(render_peak(2400) <= SILENT);
 
-    /* Data that is not ADX. */
+    /* Data that is not ADX, and a truncated ADX header shorter than ADX_MIN_HEADER. */
     CHECK(x2_snd_stream_start_memory(stream, "not a stream at all", 20) < 0);
+    CHECK_INT(x2_snd_stream_status(stream), X2_SND_STREAM_ERROR);
+    CHECK(x2_snd_stream_start_memory(stream, adx, 10) < 0);
     CHECK_INT(x2_snd_stream_status(stream), X2_SND_STREAM_ERROR);
     x2_snd_stream_destroy(stream);
 }
@@ -780,14 +833,504 @@ static void test_fed(void) {
     x2_snd_stream_feed_end(stream);
     render_peak(48000);
     CHECK_INT(x2_snd_stream_status(stream), X2_SND_STREAM_PLAYEND);
+
+    /* A truncated fed stream whose header never completes promotes to ERROR on feed_end. */
+    CHECK_INT(x2_snd_stream_start_fed(stream), 0);
+    CHECK_INT(x2_snd_stream_feed(stream, adx, 10), 0);
+    CHECK_INT(x2_snd_stream_status(stream), X2_SND_STREAM_DECINFO);
+    x2_snd_stream_feed_end(stream);
+    CHECK_INT(x2_snd_stream_status(stream), X2_SND_STREAM_ERROR);
+    x2_snd_stream_destroy(stream);
+}
+
+/* ---- Additional driver tests (KORGIVAG / CRI_ADXI fidelity) ---- */
+
+#define EXTRA_BANK_SLOT 4
+#define EXTRA_KEYS 6
+#define EXTRA_PROGRAMS 2
+
+static void layer_full(uint8_t *p, int sample, int pan, int fine_tune, int key_follow, int group, int one_shot,
+                       int mode) {
+    put16(p + 0x00, (unsigned)sample);
+    put16(p + 0x02, 0x808F);
+    put16(p + 0x04, 0xDFE6);
+    p[0x06] = 127;
+    p[0x07] = (uint8_t)pan;
+    p[0x08] = 0;
+    p[0x09] = (uint8_t)(int8_t)fine_tune;
+    p[0x0A] = (uint8_t)key_follow;
+    p[0x0B] = (uint8_t)group;
+    p[0x0C] = (uint8_t)one_shot;
+    p[0x0D] = (uint8_t)mode;
+}
+
+/* Builds a .prj in EXTRA_BANK_SLOT:
+ *   key 0: Core 0 (mode 2), looping, key_follow, group 0
+ *   key 1: Core 1 (mode 1), looping, key_follow, group 0
+ *   key 2: Core 0 (mode 2), looping, one_shot=0xFF, group 1 (choke group 1)
+ *   key 3: Core 0 (mode 2), looping, one_shot=0, group 1 (chokes key 2)
+ *   key 4: Core 0 (mode 2), two layers, looping, key_follow, group 0
+ *   key 5: Core 0 (mode 2), looping, key_follow=0, group 0
+ * Program 0: lfo_wave = 0x84 (parabolic/sine + key sync), maps notes 0..5 -> keys 0..5, 60..72 -> key 0.
+ * Program 1: lfo_wave = 0x84, maps all notes -> key 1 (Core 1). */
+static size_t build_extra_prj(uint8_t *out) {
+    size_t keys = 0x30;
+    size_t programs = keys + EXTRA_KEYS * 0x30;
+    size_t end = programs + 16 + EXTRA_PROGRAMS * 0x180;
+    int note;
+
+    memset(out, 0, end);
+    memcpy(out, "PRJp", 4);
+    put32(out + 4, 0x18);
+    put32(out + 8, EXTRA_KEYS);
+    put32(out + 0x0C, EXTRA_PROGRAMS);
+    strcpy((char *)out + 0x10, "extra");
+    memcpy(out + 0x20, "KEYp", 4);
+    put32(out + 0x24, 8 + EXTRA_KEYS * 0x30);
+    put32(out + 0x28, EXTRA_KEYS);
+    put32(out + 0x2C, 0x30);
+
+    layer_full(out + keys + 0 * 0x30, 1, 64, 0, 0xFF, 0, 0x00, 2);
+    layer_full(out + keys + 0 * 0x30 + 0x10, 0, 64, 0, 0, 0, 0xFF, 2);
+    layer_full(out + keys + 1 * 0x30, 1, 64, 0, 0xFF, 0, 0x00, 1);
+    layer_full(out + keys + 1 * 0x30 + 0x10, 0, 64, 0, 0, 0, 0xFF, 1);
+    layer_full(out + keys + 2 * 0x30, 1, 64, 0, 0x00, 1, 0xFF, 2);
+    layer_full(out + keys + 2 * 0x30 + 0x10, 0, 64, 0, 0, 0, 0xFF, 2);
+    layer_full(out + keys + 3 * 0x30, 1, 64, 0, 0x00, 1, 0x00, 2);
+    layer_full(out + keys + 3 * 0x30 + 0x10, 0, 64, 0, 0, 0, 0xFF, 2);
+    layer_full(out + keys + 4 * 0x30, 1, 0, 0, 0xFF, 0, 0x00, 2);
+    layer_full(out + keys + 4 * 0x30 + 0x10, 1, 127, 0, 0xFF, 0, 0x00, 2);
+    layer_full(out + keys + 5 * 0x30, 1, 64, 0, 0x00, 0, 0x00, 2);
+    layer_full(out + keys + 5 * 0x30 + 0x10, 0, 64, 0, 0, 0, 0xFF, 2);
+
+    memcpy(out + programs, "PRGp", 4);
+    put32(out + programs + 4, 8 + EXTRA_PROGRAMS * 0x180);
+    put32(out + programs + 8, EXTRA_PROGRAMS);
+    put32(out + programs + 12, 0x180);
+    for (note = 0; note < 128; note++) {
+        uint8_t *p0 = out + programs + 16;
+        uint8_t *p1 = p0 + 0x180;
+        unsigned k0 = note < EXTRA_KEYS ? (unsigned)note : (note >= 60 && note <= 72) ? 0u : 0xFFFFu;
+
+        p0[0x13] = 127;
+        p0[0x18] = 0x84; /* parabolic/sine + key sync */
+        p1[0x13] = 127;
+        p1[0x18] = 0x84;
+        put16(p0 + 0x40 + note * 2, k0);
+        put16(p1 + 0x40 + note * 2, 1);
+    }
+    return end;
+}
+
+static void reset_channel_for_extra(int unit, int channel, int program) {
+    x2_snd_channel_reset(unit, channel);
+    x2_snd_midi(unit, message(0xB0 | channel, 0, EXTRA_BANK_SLOT));
+    x2_snd_midi(unit, message(0xC0 | channel, program, 0));
+}
+
+static void test_reverb_unified_and_core_split(void) {
+    int peak;
+
+    /* Simulate x2_seBgmPlay: sets FX 1 volume to 0, then the song sends NRPN 2/16 (Hall) and 3/16 (127).
+     * Because both write the same unified volume register, reverb MUST be audible on Core 1. */
+    x2_snd_set_effect_type(0, ZA_REVERB_OFF);
+    x2_snd_set_effect_volume(0, 0);
+    x2_snd_set_effect_type(1, ZA_REVERB_OFF);
+    x2_snd_set_effect_volume(1, 0);
+
+    reset_channel_for_extra(MUSIC_UNIT, 0, 1); /* program 1 -> key 1 (Core 1) */
+    x2_snd_midi(MUSIC_UNIT, message(0xB0, 99, 2));
+    x2_snd_midi(MUSIC_UNIT, message(0xB0, 98, 16));
+    x2_snd_midi(MUSIC_UNIT, message(0xB0, 6, ZA_REVERB_STUDIO_A));
+    x2_snd_midi(MUSIC_UNIT, message(0xB0, 99, 3));
+    x2_snd_midi(MUSIC_UNIT, message(0xB0, 98, 16));
+    x2_snd_midi(MUSIC_UNIT, message(0xB0, 6, 127));
+    x2_snd_midi(MUSIC_UNIT, message(0xB0, 91, 127)); /* reverb send on */
+    x2_snd_midi(MUSIC_UNIT, message(0x90, 60, 127));
+    CHECK(render_peak(12000) > AUDIBLE);
+    CHECK_INT(active_voices_in_core(1), 1);
+    CHECK_INT(active_voices_in_core(0), 0);
+
+    /* Silence dry voice; Core 1 reverb tail must remain audible. */
+    x2_snd_all_sound_off();
+    render_peak(480);
+    peak = render_peak(12000);
+    printf("reverb tail on Core 1 after NRPN 3/16: peak %d\n", peak);
+    CHECK(peak > 50);
+
+    /* Setting FX 1 volume to 0 mutes the reverb return immediately. */
+    x2_snd_set_effect_volume(1, 0);
+    render_peak(480);
+    CHECK(render_peak(2400) <= SILENT);
+
+    /* FX 1 applies ONLY to Core 1, NOT Core 0: clear Core 1 reverb, re-enable FX 1, play on Core 0. */
+    x2_snd_set_effect_type(1, ZA_REVERB_OFF);
+    x2_snd_set_effect_type(1, ZA_REVERB_STUDIO_A);
+    x2_snd_set_effect_volume(1, 127);
+    reset_channel_for_extra(SE_UNIT, 0, 0); /* program 0, note 60 -> key 0 (Core 0) */
+    x2_snd_midi(SE_UNIT, message(0xB0, 91, 127));
+    x2_snd_midi(SE_UNIT, message(0x90, 60, 127));
+    CHECK(render_peak(12000) > AUDIBLE);
+    CHECK_INT(active_voices_in_core(0), 1);
+    CHECK_INT(active_voices_in_core(1), 0);
+    x2_snd_all_sound_off();
+    render_peak(480);
+    CHECK(render_peak(12000) <= SILENT);
+
+    x2_snd_set_effect_type(1, ZA_REVERB_OFF);
+    x2_snd_set_effect_volume(1, 0);
+    render_peak(4800);
+    CHECK_INT(active_voices(), 0);
+}
+
+static void test_pitch_bend_vibrato_tune_porta(void) {
+    ZaVoiceInfo info;
+    int voice;
+    int step;
+    int min_pitch = 0x7FFF;
+    int max_pitch = 0;
+    int frozen_pitch;
+
+    /* RPN 0/0 clamped to 24 semitones: half bend up (+0.5 * 24 = +12 semitones = 2x pitch). */
+    reset_channel_for_extra(SE_UNIT, 0, 0);
+    x2_snd_midi(SE_UNIT, message(0xB0, 101, 0));
+    x2_snd_midi(SE_UNIT, message(0xB0, 100, 0));
+    x2_snd_midi(SE_UNIT, message(0xB0, 6, 127)); /* unclamped would saturate to 0x3FFF */
+    x2_snd_midi(SE_UNIT, message(0xE0, 0, 0x60)); /* 0x3000 = +0.5 full bend */
+    x2_snd_midi(SE_UNIT, message(0x90, 60, 127));
+    voice = find_first_active_voice();
+    CHECK(voice >= 0);
+    za_voice_info(bank, voice, &info);
+    CHECK_INT(info.pitch, 2 * ZA_PITCH_UNITY);
+    x2_snd_all_sound_off();
+    render_peak(4800);
+
+    /* Vibrato: CC 27 = 0 freezes LFO; CC 27 = 63 + CC 1 = 127 reaches ~±2 semitones. */
+    reset_channel_for_extra(SE_UNIT, 0, 0);
+    x2_snd_midi(SE_UNIT, message(0xB0, 27, 0));   /* freeze LFO */
+    x2_snd_midi(SE_UNIT, message(0xB0, 1, 127));  /* full modulation */
+    x2_snd_midi(SE_UNIT, message(0x90, 60, 127)); /* key-sync phase = 0 -> wave = 0 */
+    voice = find_first_active_voice();
+    CHECK(voice >= 0);
+    za_voice_info(bank, voice, &info);
+    CHECK_INT(info.pitch, ZA_PITCH_UNITY);
+    render_peak(12000); /* 250 ms: must stay frozen */
+    za_voice_info(bank, voice, &info);
+    CHECK_INT(info.pitch, ZA_PITCH_UNITY);
+
+    /* Unfreeze LFO at default frequency 63 (~5.05 Hz) and check ±2 semitone excursion. */
+    x2_snd_midi(SE_UNIT, message(0xB0, 27, 63));
+    for (step = 0; step < 50; step++) {
+        render_peak(240); /* 5 ms */
+        za_voice_info(bank, voice, &info);
+        if ((int)info.pitch < min_pitch)
+            min_pitch = info.pitch;
+        if ((int)info.pitch > max_pitch)
+            max_pitch = info.pitch;
+    }
+    printf("vibrato CC1=127 CC27=63: pitch range %d..%d\n", min_pitch, max_pitch);
+    CHECK(max_pitch > 4500 && max_pitch < 4650);
+    CHECK(min_pitch < 3750 && min_pitch > 3600);
+
+    /* Freezing mid-cycle holds the current pitch steady. */
+    x2_snd_midi(SE_UNIT, message(0xB0, 27, 0));
+    za_voice_info(bank, voice, &info);
+    frozen_pitch = info.pitch;
+    render_peak(4800);
+    za_voice_info(bank, voice, &info);
+    CHECK_INT(info.pitch, frozen_pitch);
+    x2_snd_all_sound_off();
+    render_peak(4800);
+
+    /* Fine tune (CC 19 and RPN 0/1) in 1/64-semitone units. */
+    reset_channel_for_extra(SE_UNIT, 0, 0);
+    x2_snd_midi(SE_UNIT, message(0x90, 60, 127));
+    voice = find_first_active_voice();
+    CHECK(voice >= 0);
+    x2_snd_midi(SE_UNIT, message(0xB0, 19, 96)); /* +32/64 = +0.5 semitone (~4216) */
+    za_voice_info(bank, voice, &info);
+    CHECK(abs((int)info.pitch - 4216) <= 2);
+    x2_snd_midi(SE_UNIT, message(0xB0, 101, 0));
+    x2_snd_midi(SE_UNIT, message(0xB0, 100, 1));
+    x2_snd_midi(SE_UNIT, message(0xB0, 6, 32)); /* -32/64 = -0.5 semitone (~3979) */
+    za_voice_info(bank, voice, &info);
+    CHECK(abs((int)info.pitch - 3979) <= 2);
+    x2_snd_all_sound_off();
+    render_peak(4800);
+
+    /* Portamento (CC 5 > 0) glides smoothly from previous note to new note. */
+    reset_channel_for_extra(SE_UNIT, 0, 0);
+    x2_snd_midi(SE_UNIT, message(0xB0, 5, 32));
+    x2_snd_midi(SE_UNIT, message(0x90, 60, 127));
+    x2_snd_midi(SE_UNIT, message(0x80, 60, 0));
+    render_peak(48000);
+    CHECK_INT(active_voices(), 0);
+    x2_snd_midi(SE_UNIT, message(0x90, 72, 127));
+    voice = find_first_active_voice();
+    CHECK(voice >= 0);
+    za_voice_info(bank, voice, &info);
+    CHECK_INT(info.pitch, ZA_PITCH_UNITY); /* starts at previous note 60 */
+    render_peak(4800);                     /* 100 ms: mid-glide */
+    za_voice_info(bank, voice, &info);
+    CHECK(info.pitch > ZA_PITCH_UNITY && info.pitch < 2 * ZA_PITCH_UNITY);
+    render_peak(24000); /* 500 ms: glide complete */
+    za_voice_info(bank, voice, &info);
+    CHECK_INT(info.pitch, 2 * ZA_PITCH_UNITY);
+    x2_snd_all_sound_off();
+    render_peak(4800);
+    CHECK_INT(active_voices(), 0);
+}
+
+static void test_choke_and_polyphony(void) {
+    /* Same-note polyphony when group == 0: two strikes produce two voices, each note_off releases one. */
+    reset_channel_for_extra(SE_UNIT, 0, 0);
+    x2_snd_midi(SE_UNIT, message(0x90, 60, 127));
+    x2_snd_midi(SE_UNIT, message(0x90, 60, 127));
+    render_peak(480);
+    CHECK_INT(active_voices(), 2);
+    x2_snd_midi(SE_UNIT, message(0x80, 60, 0));
+    render_peak(48000);
+    CHECK_INT(active_voices(), 1);
+    x2_snd_midi(SE_UNIT, message(0x80, 60, 0));
+    render_peak(48000);
+    CHECK_INT(active_voices(), 0);
+
+    /* Two-layer same-note polyphony: first note_off releases only the first stereo pair. */
+    x2_snd_midi(SE_UNIT, message(0x90, 4, 127)); /* key 4 = 2 layers */
+    x2_snd_midi(SE_UNIT, message(0x90, 4, 127));
+    render_peak(480);
+    CHECK_INT(active_voices(), 4);
+    x2_snd_midi(SE_UNIT, message(0x80, 4, 0));
+    render_peak(48000);
+    CHECK_INT(active_voices(), 2);
+    x2_snd_midi(SE_UNIT, message(0x80, 4, 0));
+    render_peak(48000);
+    CHECK_INT(active_voices(), 0);
+
+    /* Exclusive choke group (KEYp +0x0B = 1): note 3 chokes one-shot note 2 on the same channel. */
+    x2_snd_midi(SE_UNIT, message(0x90, 2, 127)); /* key 2: group 1, one-shot looping */
+    x2_snd_midi(SE_UNIT, message(0x80, 2, 0));   /* one-shot ignores note_off */
+    render_peak(4800);
+    CHECK_INT(active_voices(), 1);
+    x2_snd_midi(SE_UNIT, message(0x90, 3, 127)); /* key 3: group 1 -> chokes note 2 */
+    x2_snd_midi(SE_UNIT, message(0x80, 3, 0));
+    render_peak(48000);
+    CHECK_INT(active_voices(), 0);
+}
+
+static void test_cores_and_priority(void) {
+    int i;
+    int found_high_pitch;
+
+    /* Core 0 (voices 0..23) vs Core 1 (voices 24..47) routing by (layer->mode & 1). */
+    reset_channel_for_extra(SE_UNIT, 0, 0); /* key 0 -> Core 0 */
+    reset_channel_for_extra(SE_UNIT, 1, 1); /* key 1 -> Core 1 */
+    x2_snd_midi(SE_UNIT, message(0x90 | 0, 60, 127));
+    CHECK_INT(active_voices_in_core(0), 1);
+    CHECK_INT(active_voices_in_core(1), 0);
+    x2_snd_midi(SE_UNIT, message(0x90 | 1, 60, 127));
+    CHECK_INT(active_voices_in_core(0), 1);
+    CHECK_INT(active_voices_in_core(1), 1);
+    x2_snd_all_sound_off();
+    render_peak(4800);
+    CHECK_INT(active_voices(), 0);
+
+    /* Priority polarity: 0 = highest, 127 = lowest. Fill Core 0 with 23 prio-0 voices and 1 prio-127
+     * voice (at note 72 = 2x pitch). A prio-64 note must steal the prio-127 voice. */
+    reset_channel_for_extra(SE_UNIT, 0, 0);
+    reset_channel_for_extra(SE_UNIT, 1, 0);
+    reset_channel_for_extra(SE_UNIT, 2, 0);
+    x2_snd_set_channel_priority(SE_UNIT, 0, 0);
+    x2_snd_set_channel_priority(SE_UNIT, 1, 127);
+    x2_snd_set_channel_priority(SE_UNIT, 2, 64);
+    for (i = 0; i < 23; i++)
+        x2_snd_midi(SE_UNIT, message(0x90 | 0, 60, 127));
+    x2_snd_midi(SE_UNIT, message(0x90 | 1, 72, 127)); /* unique pitch 2 * ZA_PITCH_UNITY */
+    CHECK_INT(active_voices_in_core(0), 24);
+    CHECK_INT(active_voices_in_core(1), 0);
+
+    x2_snd_midi(SE_UNIT, message(0x90 | 2, 60, 127)); /* steals prio-127 voice */
+    CHECK_INT(active_voices_in_core(0), 24);
+    found_high_pitch = 0;
+    for (i = 0; i < ZA_VOICES_PER_CORE; i++) {
+        ZaVoiceInfo info;
+
+        za_voice_info(bank, i, &info);
+        if (info.active && info.pitch == 2 * ZA_PITCH_UNITY)
+            found_high_pitch++;
+    }
+    CHECK_INT(found_high_pitch, 0);
+
+    /* Always steal even when every voice in the core has higher priority (0) than the new note (127). */
+    x2_snd_all_sound_off();
+    render_peak(4800);
+    for (i = 0; i < ZA_VOICES_PER_CORE; i++)
+        x2_snd_midi(SE_UNIT, message(0x90 | 0, 60, 127));
+    CHECK_INT(active_voices_in_core(0), 24);
+    x2_snd_midi(SE_UNIT, message(0x90 | 1, 72, 127)); /* prio 127 still steals oldest prio-0 voice */
+    found_high_pitch = 0;
+    for (i = 0; i < ZA_VOICES_PER_CORE; i++) {
+        ZaVoiceInfo info;
+
+        za_voice_info(bank, i, &info);
+        if (info.active && info.pitch == 2 * ZA_PITCH_UNITY)
+            found_high_pitch++;
+    }
+    CHECK_INT(found_high_pitch, 1);
+
+    x2_snd_set_channel_priority(SE_UNIT, 0, 0);
+    x2_snd_set_channel_priority(SE_UNIT, 1, 0);
+    x2_snd_set_channel_priority(SE_UNIT, 2, 0);
+    x2_snd_all_sound_off();
+    render_peak(4800);
+    CHECK_INT(active_voices(), 0);
+}
+
+static void test_sequence_loop_sustain_and_fast_stop(void) {
+    /* A looping song starts two looping notes before loop_start without note_off:
+     *   - note 60 (key 0: !one_shot): must be released normally at loop_end (CC 99 = 1) so it
+     *     does not stick and drone across loops.
+     *   - note 2  (key 2: one_shot):  must survive loop_end so percussion/one-shots ring out,
+     *     while x2_snd_sequence_stop must fast-release even one-shots. */
+    static const uint8_t track[] = {
+        0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20, /* tempo 500,000 us */
+        0x00, 0xB0, 0x00, EXTRA_BANK_SLOT,        /* bank select */
+        0x00, 0xC0, 0x00,                         /* program 0 */
+        0x00, 0x90, 0x3C, 0x7F,                   /* note 60 (looping, !one_shot) */
+        0x00, 0x90, 0x02, 0x7F,                   /* note 2  (looping, one_shot) */
+        0x00, 0xB0, 0x63, 0x00,                   /* loop start */
+        0x81, 0x70, 0xB0, 0x63, 0x01,             /* 240 ticks later: loop end */
+        0x00, 0xFF, 0x2F, 0x00,
+    };
+    uint8_t smf[128];
+    size_t smf_size;
+
+    memcpy(smf, "MThd", 4);
+    put32be(smf + 4, 6);
+    put16be(smf + 8, 0);
+    put16be(smf + 10, 1);
+    put16be(smf + 12, 480);
+    memcpy(smf + 14, "MTrk", 4);
+    put32be(smf + 18, sizeof(track));
+    memcpy(smf + 22, track, sizeof(track));
+    smf_size = 22 + sizeof(track);
+
+    CHECK_INT(x2_snd_sequence_load(0x202, smf, smf_size), 0);
+    CHECK_INT(x2_snd_sequence_play(MUSIC_UNIT, 0x202, MUSIC_PLAYER, 1), 0);
+    render_peak(6000); /* 120 ticks: before first loop jump */
+    CHECK_INT(x2_snd_sequence_loops(MUSIC_PLAYER), 0);
+    CHECK_INT(active_voices(), 2); /* both !one_shot and one_shot playing */
+
+    render_peak(SONG_LOOP_FRAMES * 2); /* crosses multiple loop jumps */
+    CHECK(x2_snd_sequence_loops(MUSIC_PLAYER) >= 2);
+    CHECK_INT(active_voices(), 1); /* !one_shot released on loop jump; one_shot survived */
+
+    /* Stop releases with fast exponential release rate (0x26): decays even one-shots within ~25 ms. */
+    x2_snd_sequence_stop(MUSIC_UNIT, MUSIC_PLAYER);
+    render_peak(4800);
+    CHECK_INT(active_voices(), 0);
+    x2_snd_sequence_free(0x202);
+}
+
+static size_t build_adx_custom(uint8_t *out, int channels, uint32_t rate, int frames, int16_t (*signal_fn)(int, int)) {
+    int16_t coefficient[2];
+    int16_t history[2][2] = {{0, 0}, {0, 0}};
+    size_t position = ADX_DATA;
+    int frame;
+
+    memset(out, 0, ADX_DATA);
+    put16be(out + 0x00, 0x8000);
+    put16be(out + 0x02, ADX_DATA - 4);
+    out[0x04] = 3;
+    out[0x05] = 18;
+    out[0x06] = 4;
+    out[0x07] = (uint8_t)channels;
+    put32be(out + 0x08, rate);
+    put32be(out + 0x0C, (uint32_t)(frames * 32));
+    put16be(out + 0x10, 500);
+    out[0x12] = 4;
+    memcpy(out + 0x22, "(c)CRI", 6);
+    x2_adx_coefficients(500, rate, coefficient);
+    for (frame = 0; frame < frames; frame++) {
+        int ch;
+
+        for (ch = 0; ch < channels; ch++) {
+            int16_t x[32];
+            int i;
+
+            for (i = 0; i < 32; i++)
+                x[i] = signal_fn(ch, frame * 32 + i);
+            adx_encode_frame(x, coefficient, history[ch], out + position);
+            position += 18;
+        }
+    }
+    put16be(out + position, 0x8001);
+    put16be(out + position + 2, 14);
+    memset(out + position + 4, 0, 14);
+    return position + 18;
+}
+
+static int16_t adx_ramp_signal(int channel, int n) {
+    (void)channel;
+    return (int16_t)(1000 + n * 200);
+}
+
+static void test_adx_mono_and_resample(void) {
+    static uint8_t mono_adx[ADX_DATA + 16 * 18 + 18];
+    static uint8_t half_rate_adx[ADX_DATA + 4 * 36 + 18];
+    static int16_t out_buf[480 * 2];
+    size_t mono_size = build_adx_custom(mono_adx, 1, 48000, 16, adx_signal);
+    size_t half_size = build_adx_custom(half_rate_adx, 2, 24000, 4, adx_ramp_signal);
+    X2SndStream *stream;
+    ZaPcmStreamInfo pinfo;
+    int first_nz = -1;
+    int i;
+
+    stream = x2_snd_stream_create();
+    CHECK(stream != NULL);
+    if (stream == NULL)
+        return;
+
+    /* Mono ADX stream gets CRI constant-power center pan (180 / 255). */
+    x2_snd_stream_set_volume(stream, 0);
+    CHECK_INT(x2_snd_stream_start_memory(stream, mono_adx, mono_size), 0);
+    za_pcm_stream_info(bank, 0, &pinfo);
+    CHECK_INT(pinfo.volume_left, (ZA_PCM_VOLUME_UNITY * 180) / 255);
+    CHECK_INT(pinfo.volume_right, (ZA_PCM_VOLUME_UNITY * 180) / 255);
+    x2_snd_stream_stop(stream);
+
+    /* 24 kHz linear resampler first-frame startup: output[1] must interpolate between x[0] and x[1],
+     * NOT repeat x[0] multiple times. */
+    CHECK_INT(x2_snd_stream_start_memory(stream, half_rate_adx, half_size), 0);
+    za_pcm_stream_info(bank, 0, &pinfo);
+    CHECK_INT(pinfo.volume_left, ZA_PCM_VOLUME_UNITY);
+    za_bank_render(bank, out_buf, 480);
+    for (i = 0; i < 480; i++) {
+        if (out_buf[i * 2] != 0) {
+            first_nz = i;
+            break;
+        }
+    }
+    CHECK(first_nz >= 0 && first_nz + 3 < 480);
+    if (first_nz >= 0 && first_nz + 3 < 480) {
+        int s0 = out_buf[first_nz * 2];
+        int s1 = out_buf[(first_nz + 1) * 2];
+        int s2 = out_buf[(first_nz + 2) * 2];
+
+        /* x[0] ~= 1000, x[1] ~= 1200, so s0 ~= 1000, s1 ~= 1100 (interpolated!), s2 ~= 1200. */
+        CHECK(s1 > s0 + 40);
+        CHECK(s2 > s1 + 40);
+    }
     x2_snd_stream_destroy(stream);
 }
 
 int main(void) {
     static uint8_t vsf[4096];
     static uint8_t prj[2048];
+    static uint8_t extra_prj[2048];
     size_t vsf_size;
     size_t prj_size;
+    size_t extra_prj_size;
 
     CHECK_INT(zmem_reserve((size_t)64 << 20), Z_OK);
     bank = za_bank_create(ZA_SOUND_MEMORY_SIZE, X2_SND_VOICES);
@@ -800,10 +1343,14 @@ int main(void) {
 
     vsf_size = build_vsf(vsf);
     prj_size = build_prj(prj);
+    extra_prj_size = build_extra_prj(extra_prj);
     CHECK(vsf_size <= sizeof(vsf));
     CHECK(prj_size <= sizeof(prj));
+    CHECK(extra_prj_size <= sizeof(extra_prj));
     CHECK_INT(x2_snd_bank_load_vsf(BANK_SLOT, vsf, vsf_size, BANK_ADDRESS), 0);
     CHECK_INT(x2_snd_bank_load_prj(BANK_SLOT, prj, prj_size), 0);
+    CHECK_INT(x2_snd_bank_load_vsf(EXTRA_BANK_SLOT, vsf, vsf_size, 0), 0);
+    CHECK_INT(x2_snd_bank_load_prj(EXTRA_BANK_SLOT, extra_prj, extra_prj_size), 0);
     /* A bank without an address goes where no loaded bank is. */
     CHECK_INT(x2_snd_bank_load_vsf(2, vsf, 0, 0), 0);
     CHECK_INT(x2_snd_bank_load_prj(2, prj, 0), 0);
@@ -813,6 +1360,12 @@ int main(void) {
     test_sequence();
     test_adx();
     test_fed();
+    test_reverb_unified_and_core_split();
+    test_pitch_bend_vibrato_tune_porta();
+    test_choke_and_polyphony();
+    test_cores_and_priority();
+    test_sequence_loop_sustain_and_fast_stop();
+    test_adx_mono_and_resample();
 
     x2_snd_shutdown();
     CHECK(x2_snd_bank() == NULL);

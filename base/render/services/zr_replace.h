@@ -12,8 +12,8 @@
 #include <memory>
 #include <vector>
 
-/* Companion PBR data maps probed beside NN.png (NN_n.png, NN_r.png, NN_m.png, NN_h.png, plus
- * NN_orm.png as a packed occlusion/roughness/metallic shorthand). */
+/* Companion PBR data maps probed beside NN.png / NN.dds (NN_n, NN_r, NN_m, NN_h, plus
+ * NN_orm as a packed occlusion/roughness/metallic shorthand, each as .png or .dds). */
 enum ZrPbrMapKind {
     ZR_PBR_NORMAL = 0,
     ZR_PBR_ROUGHNESS = 1,
@@ -33,19 +33,33 @@ enum ZrPbrRmhFlag : uint8_t {
 
 namespace zr_replace {
 
-/* A replacement read from its PNG: the stored picture, the original's size times scale on each side,
- * RGBA with alpha on the original's scale (128 opaque). When a mod provides only companion PBR maps
- * over an original texture, rgba is empty (width = height = 0) and normal and/or pbr_rmh are set. */
+/* A replacement read from its PNG or DDS: the stored picture, the original's size times scale on
+ * each side. For uncompressed RGBA8 replacements (gpu_format == ZR_GPU_FORMAT_RGBA8), rgba holds
+ * the pixel bytes (level 0, or mip_levels levels tightly packed when mip_levels > 1) with diffuse
+ * alpha on the original's scale (128 opaque). For GPU block-compressed DDS replacements
+ * (gpu_format == ZR_GPU_FORMAT_BC1..BC7), compressed holds mip_levels levels of raw 4x4 BC blocks
+ * and alpha_norm is true when diffuse alpha 1.0 maps to the original's 128. When a mod provides
+ * only companion PBR maps over an original texture, rgba and compressed are empty (width = height = 0)
+ * and normal and/or pbr_rmh are set. */
 struct Picture {
     int width = 0, height = 0;
     int scale = 1;
+    int gpu_format = ZR_GPU_FORMAT_RGBA8;
+    int mip_levels = 1;
+    int channels = 4; /* 4 for RGBA8, 2 for RG8 RMH, or 1 for transient single-channel scalar maps (_r/_m/_h) */
+    uint8_t rmh_flags = 0; /* ZrPbrRmhFlag mask for packed RMH maps (allows BC5 / RG8 without alpha channel) */
+    bool alpha_norm = false;
     std::vector<uint8_t> rgba;
+    std::vector<uint8_t> compressed;
     /* Optional linear PBR companion maps (null when absent).
-     * normal: tangent-space normal map (_n.png), linear RGBA8 without PS2 0..128 alpha remapping.
+     * normal: tangent-space normal map (_n.png / _n.dds), linear RGBA8 or GPU-compressed BC
+     *         without PS2 0..128 alpha remapping.
      * pbr_rmh: packed linear RGBA8 map (R = roughness, G = metallic, B = height,
      *          A = ZrPbrRmhFlag bitmask) packed from _r/_m/_orm/_h. */
     std::shared_ptr<const Picture> normal;
     std::shared_ptr<const Picture> pbr_rmh;
+
+    bool has_pixels() const { return !rgba.empty() || !compressed.empty(); }
 };
 
 /* The replacements and the dump of one context. */
@@ -53,13 +67,14 @@ struct State;
 State *create();
 void destroy(State *s);
 /* Where the replacements are looked up. Asks the file system once whether a mount above the game's
- * packs holds a .png file; without one no picture is ever looked up. */
+ * packs holds a .png or .dds file; without one no picture is ever looked up. */
 void set_files(State *s, ZfsSystem *files);
 /* Where every picture given to find is written once, in the folder of its twin's path, null to stop. */
 void set_dump(State *s, const char *folder);
 /* Whether find has anything to do: replacements to look up or a dump to write. Safe from any thread. */
 bool active(const State *s);
-/* Whether any mount above the game's packs holds a PBR companion PNG (_n, _r, _m, _orm, _h). Safe from any thread. */
+/* Whether any mount above the game's packs holds a PBR companion map (_n, _r, _m, _orm, _h as .png or .dds).
+ * Safe from any thread. */
 bool has_pbr_maps(const State *s);
 /* Packs optional linear RGBA8 companion maps into one linear RGBA8 texture:
  * R = roughness (from roughness's R, or orm's G when roughness is null),

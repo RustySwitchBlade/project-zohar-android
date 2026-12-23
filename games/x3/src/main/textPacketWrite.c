@@ -323,7 +323,7 @@ char *x3_packetSpanUpdate(char *position, char *textEnd, TextReveal *window, s32
     startPosition = position;
     window->requestedRows = 0;
     limit = packetSpanAdvance(position, textEnd, window, advance);
-    if (window->speed == 0) {
+    if (window->speed == 0 || advance == 3) {
         memset(windowStart, 0, 7);
     } else if (startPosition < limit) {
         spanLength = (s32)(limit - startPosition);
@@ -495,10 +495,10 @@ static char *packetSpanAdvance(char *cursor, char *textEnd, TextReveal *window, 
         return textEnd;
     }
     window->budget -= (unsigned short)gPacketSpanStepTable[advance];
-    if (advance == 2 && window->budget > 0) {
+    if ((advance == 2 || advance == 3) && window->budget > 0) {
         window->budget = 0;
     }
-    if (window->speed != 0 && window->budget > 0) {
+    if (advance != 3 && window->speed != 0 && window->budget > 0) {
         return cursor;
     }
     if (*cursor == 0) {
@@ -517,12 +517,13 @@ static char *packetSpanAdvance(char *cursor, char *textEnd, TextReveal *window, 
             window->budget += packetTableGet(window->speed);
         }
         cursor = textScanTags(cursor, textEnd, window, advance);
-        if (cursor >= textEnd) {
+        if (cursor >= textEnd || *cursor == 0) {
             window->budget = 0;
-            return textEnd;
+            return cursor >= textEnd ? textEnd : cursor;
         }
-    } while (window->speed == 0 || (window->budget <= 0 && window->stopped == 0));
-    if (advance == 2 && window->budget > 0) {
+    } while ((advance == 3 && window->stopped == 0) || window->speed == 0 ||
+             (window->budget <= 0 && window->stopped == 0));
+    if ((advance == 2 || advance == 3) && window->budget > 0) {
         window->budget = 0;
     }
     return cursor;

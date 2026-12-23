@@ -5,12 +5,16 @@
 #include "zohar/zlog.h"
 #include "zohar/zr.h"
 #include "zohar/zr_gpu.h"
+#include "zohar/zr_scene.h"
 #include "zr_reflect.h"
+#include "zr_views_internal.h"
+#include "zr_vstage.h"
 #include "ztest.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -550,6 +554,286 @@ void test_frame_asks() {
     zr_context_destroy(c);
 }
 
+/* A view the passes take: the camera of test_view_projection with a perspective whose stored depth
+ * gives a distance (near 1, far 100, the near plane at the largest depth). */
+ZrViewParams pass_view() {
+    ZrViewParams view = {};
+    view.camera.flags = ZR_VIEW_CAMERA_VALID;
+    view.camera.guard = 1.0f;
+    view.camera.tan_half_fov = 0.5f;
+    view.camera.aspect = 4.0f / 3.0f;
+    view.screen_scale[0] = 256.0f;
+    view.screen_scale[1] = -224.0f;
+    view.screen_scale[2] = -8388607.5f;
+    view.screen_offset[0] = 2048.0f + 256.0f;
+    view.screen_offset[1] = 2048.0f + 224.0f;
+    view.screen_offset[2] = 8388607.5f;
+    view.draw_origin[0] = view.draw_origin[1] = 2048.0f;
+    view.clip_matrix[0] = view.clip_matrix[5] = 1.0f;
+    view.clip_matrix[10] = -101.0f / 99.0f;
+    view.clip_matrix[11] = -1.0f;
+    view.clip_matrix[14] = -200.0f / 99.0f;
+    return view;
+}
+
+/* zr_reflect::prepare builds the programs the passes need, once: the rays, their filter and the last
+ * pass for the target's format, and the pass over the sky where the device builds it. The passes
+ * recorded after it on such a target build nothing more, and neither does a second call. The copy
+ * of the last pass that reads the shadow map is built only when it is asked for, and only where the
+ * device draws shadow maps. Another target format or the occlusion's factor each add only their own
+ * last pass, with its copy when that is asked for. */
+void test_prepare() {
+    const uint64_t errors_before = zr_gpu_error_count(dev);
+    zr_reflect::State *state = zr_reflect::create();
+    auto prepared = [&](int format, bool occlusion, bool shadowed) {
+        const int before = zr_gpu_image_program_count(dev);
+        ZTEST_CHECK(zr_reflect::prepare(dev, state, format, occlusion, shadowed));
+        return zr_gpu_image_program_count(dev) - before;
+    };
+    const int first = prepared(ZR_GPU_FORMAT_RGBA16F, false, false);
+    std::printf("reflect: prepare built %d programs\n", first);
+    ZTEST_CHECK(first == 3 || first == 4);
+    ZTEST_CHECK_EQ(prepared(ZR_GPU_FORMAT_RGBA16F, false, false), 0);
+    const int usage = ZR_GPU_USAGE_TARGET | ZR_GPU_USAGE_SAMPLED | ZR_GPU_USAGE_COPY_SOURCE | ZR_GPU_USAGE_COPY_DEST;
+    zr_reflect::Inputs in;
+    in.target = zr_gpu_texture_create(dev, 256, 224, ZR_GPU_FORMAT_RGBA16F, usage);
+    in.depth = zr_gpu_texture_create(dev, 256, 224, ZR_GPU_FORMAT_DEPTH24_STENCIL8,
+                                     ZR_GPU_USAGE_TARGET | ZR_GPU_USAGE_SAMPLED);
+    in.reflect = zr_gpu_texture_create(dev, 256, 224, zr_gpu_output_format(ZR_GPU_OUTPUT_REFLECT), usage);
+    in.normal = zr_gpu_texture_create(dev, 256, 224, zr_gpu_output_format(ZR_GPU_OUTPUT_NORMAL), usage);
+    in.view = pass_view();
+    in.width = 256;
+    in.height = 224;
+    ZTEST_CHECK(in.target && in.depth && in.reflect && in.normal);
+    if (in.target && in.depth && in.reflect && in.normal) {
+        const int before = zr_gpu_image_program_count(dev);
+        ZTEST_CHECK(zr_reflect::reflect(dev, state, in));
+        zr_gpu_flush(dev);
+        ZTEST_CHECK_EQ(zr_gpu_image_program_count(dev) - before, 0);
+    }
+    /* Asked only now: the calls above must not need the answer. */
+    const int copy_count = zr_gpu_shadows_supported(dev) ? 1 : 0;
+    ZTEST_CHECK_EQ(prepared(ZR_GPU_FORMAT_RGBA16F, false, true), copy_count);
+    ZTEST_CHECK_EQ(prepared(ZR_GPU_FORMAT_RGBA16F, false, true), 0);
+    ZTEST_CHECK_EQ(prepared(ZR_GPU_FORMAT_RGBA16F, true, false), 1);
+    ZTEST_CHECK_EQ(prepared(ZR_GPU_FORMAT_RGBA16F, true, true), copy_count);
+    ZTEST_CHECK_EQ(prepared(ZR_GPU_FORMAT_RGBA8, false, true), 1 + copy_count);
+    ZTEST_CHECK_EQ(prepared(ZR_GPU_FORMAT_RGBA8, false, true), 0);
+    ZTEST_CHECK_EQ(prepared(ZR_GPU_FORMAT_RGBA8, false, false), 0);
+    ZTEST_CHECK_EQ(prepared(ZR_GPU_FORMAT_RGBA8, true, false), 1);
+    ZTEST_CHECK_EQ(prepared(ZR_GPU_FORMAT_RGBA8, true, true), copy_count);
+    ZTEST_CHECK_EQ(prepared(ZR_GPU_FORMAT_RGBA8, true, true), 0);
+    ZTEST_CHECK_EQ(prepared(ZR_GPU_FORMAT_RGBA16F, true, true), 0);
+    ZTEST_CHECK_EQ(zr_gpu_error_count(dev), errors_before);
+    for (ZrGpuTexture *x : {in.target, in.depth, in.reflect, in.normal})
+        zr_gpu_texture_destroy(dev, x);
+    zr_reflect::destroy(dev, state);
+}
+
+/* The image programs that a frame which draws nothing that reflects makes its context build, with
+ * or without the game's asking for the reflections. */
+int frame_builds(ZrContext *c, bool ask = true) {
+    const int before = zr_gpu_image_program_count(zr_context_gpu(c));
+    ZrFrame *f = zr_frame_begin(c);
+    if (ask)
+        zr_frame_reflections(f);
+    zr_clear(f, true, true, 0xff000000u);
+    zr_frame_submit(f);
+    zr_context_finish(c);
+    return zr_gpu_image_program_count(zr_context_gpu(c)) - before;
+}
+
+/* How many image programs a frame that draws one surface over the whole picture makes its context
+ * build. The same surface with and without its reflection strip tells the programs of the
+ * reflections from whatever else a first scene builds: with the strip (reflective) the frame asks
+ * for the reflections and their passes run; without it the frame does not ask, so that it gives
+ * the context no occasion to build them ahead. */
+int scene_frame_builds(ZrContext *c, bool reflective) {
+    const int before = zr_gpu_image_program_count(zr_context_gpu(c));
+    ZrFrame *f = zr_frame_begin(c);
+    if (reflective)
+        zr_frame_reflections(f);
+    zr_clear(f, true, true, 0xff000000u);
+    const ZrViewParams view = pass_view();
+    zr_frame_note_view(f, &view);
+    ZrState state;
+    zr_state_default(&state);
+    state.depth_test = ZR_DEPTH_GEQUAL;
+    state.depth_write = 1;
+    state.color_mask = ZR_WRITE_RGB | ZR_WRITE_A;
+    zr_frame_scene_state(f, &state);
+    zr_frame_scene_surface_outputs(f, true);
+    zr_frame_scene_reflect(f, reflective ? 255 : 0);
+    /* 10 units in front of the camera, as the view stores that depth. */
+    const float distance = 10.0f;
+    const float ndc = (view.clip_matrix[14] - view.clip_matrix[10] * distance) / distance;
+    const uint32_t z = static_cast<uint32_t>(std::lround(view.screen_scale[2] * ndc + view.screen_offset[2]));
+    const int w = ZR_GAME_WIDTH * 16, h = ZR_GAME_HEIGHT * 16;
+    const Zr2dVertex v[4] = {{0, 0, z, 0x80c0c0c0u, 0, 0, 1.0f, 255},
+                             {w, 0, z, 0x80c0c0c0u, 1, 0, 1.0f, 255},
+                             {0, h, z, 0x80c0c0c0u, 0, 1, 1.0f, 255},
+                             {w, h, z, 0x80c0c0c0u, 1, 1, 1.0f, 255}};
+    ZrGpuSurface surface[4] = {};
+    for (ZrGpuSurface &sv : surface) {
+        sv.normal[2] = 32767;
+        sv.normal[3] = ZR_GPU_NORMAL_VERTEX;
+        sv.base_color[0] = sv.base_color[1] = sv.base_color[2] = 192;
+        sv.base_color[3] = 128;
+    }
+    const uint32_t indices[6] = {0, 1, 2, 2, 1, 3};
+    zr_frame_scene_indexed(f, v, 4, indices, 6, nullptr, surface);
+    zr_frame_scene_reflect(f, 0);
+    zr_frame_scene_surface_outputs(f, false);
+    zr_frame_submit(f);
+    zr_context_finish(c);
+    return zr_gpu_image_program_count(zr_context_gpu(c)) - before;
+}
+
+/* A context that builds the programs of the reflections ahead (Direct3D 12, ZOHAR_GPU_WARM=1, or
+ * ZOHAR_REFLECT_WARM=1) builds them in the first frame that asks for the reflections, before any
+ * reflective surface is drawn, and nothing in the frames after it; with the option off, or in a
+ * frame that does not ask, it builds nothing. It builds the form of the last pass for the occlusion
+ * as it is, and the copy of that form that reads the shadow map only with dynamic shadows. The
+ * first frame that draws a reflective surface then builds nothing: what was built ahead is what
+ * its passes ask for. When the occlusion or the shadows change after that, the next frame builds
+ * what is missing for them and only that, and a change back builds nothing. A context that does
+ * not build ahead (the other backends, ZOHAR_GPU_WARM=0, or ZOHAR_REFLECT_WARM=0, with
+ * ZOHAR_REFLECT_WARM taking precedence over ZOHAR_GPU_WARM) builds nothing until a surface
+ * reflects, and builds the programs in that frame. */
+void test_frame_builds_ahead() {
+    const char *set_reflect = std::getenv("ZOHAR_REFLECT_WARM");
+    const bool reflect_was_set = set_reflect != nullptr;
+    const std::string reflect_was = set_reflect ? set_reflect : "";
+    const char *set_gpu = std::getenv("ZOHAR_GPU_WARM");
+    const bool gpu_was_set = set_gpu != nullptr;
+    const std::string gpu_was = set_gpu ? set_gpu : "";
+    /* Both unset (the backend decides), ZOHAR_GPU_WARM=1/0, ZOHAR_REFLECT_WARM overriding
+     * ZOHAR_GPU_WARM in both directions, and reflection warm-up with occlusion on and with dynamic
+     * shadows. */
+    const struct {
+        const char *gpu_warm;
+        const char *reflect_warm;
+        int occlusion, shadows;
+    } cases[7] = {{nullptr, nullptr, 0, 0}, {"1", nullptr, 0, 0}, {"0", nullptr, 0, 0},
+                  {"0", "1", 0, 0},         {"1", "0", 0, 0},     {nullptr, "1", 1, 0},
+                  {nullptr, "1", 0, 1}};
+    /* What a context that builds ahead built without the copy, once one did: a context that does
+     * not must build as many in its first reflective frame. */
+    int without_copy = 0;
+    for (const auto &k : cases) {
+        if (k.gpu_warm)
+            ztest_setenv("ZOHAR_GPU_WARM", k.gpu_warm);
+        else
+            ztest_unsetenv("ZOHAR_GPU_WARM");
+        if (k.reflect_warm)
+            ztest_setenv("ZOHAR_REFLECT_WARM", k.reflect_warm);
+        else
+            ztest_unsetenv("ZOHAR_REFLECT_WARM");
+        ZrContextDesc desc = {};
+        ZrContext *c = zr_context_create(&desc);
+        ZTEST_CHECK(c != nullptr);
+        if (!c)
+            continue;
+        ZrGpuDevice *gpu = zr_context_gpu(c);
+        ZrGpuInfo info = {};
+        zr_gpu_get_info(gpu, &info);
+        const bool ahead = k.reflect_warm ? k.reflect_warm[0] == '1'
+                                          : k.gpu_warm ? k.gpu_warm[0] == '1'
+                                                       : true;
+        const uint64_t errors_before = zr_gpu_error_count(gpu);
+        const bool occlusion_possible = (zr_context_outputs_ask(c, 0) & (1 << ZR_GPU_OUTPUT_BASE_COLOR)) != 0;
+        ZrPictureOptions options = {};
+        options.reflection_strength = 0.3f;
+        options.occlusion = k.occlusion && occlusion_possible;
+        zr_context_set_picture_options(c, &options);
+        /* The forms of the last pass that the context should build in the next asking frame: the
+         * one for the occlusion as it is, and with dynamic shadows its copy, each once. */
+        bool dynamic = false, form_built[2] = {}, copy_built[2] = {};
+        auto missing = [&] {
+            const int o = options.occlusion ? 1 : 0;
+            const int n = (form_built[o] ? 0 : 1) + (dynamic && !copy_built[o] ? 1 : 0);
+            form_built[o] = true;
+            copy_built[o] = copy_built[o] || dynamic;
+            return ahead ? n : 0;
+        };
+        auto toggle_occlusion = [&] {
+            options.occlusion = !options.occlusion;
+            zr_context_set_picture_options(c, &options);
+        };
+        ZTEST_CHECK_EQ(frame_builds(c), 0);
+        options.reflections = 1;
+        zr_context_set_picture_options(c, &options);
+        ZTEST_CHECK_EQ(frame_builds(c, false), 0);
+        if (k.shadows)
+            dynamic = zr_scene_set_shadows(c, ZR_SHADOWS_DYNAMIC) == ZR_SHADOWS_DYNAMIC;
+        /* The rays and their filter, the pass over the sky where the device builds it, and the
+         * last pass: without dynamic shadows one program, with them two. */
+        const int first = frame_builds(c);
+        const int last = missing();
+        std::printf("reflect: on %s with ZOHAR_GPU_WARM %s, ZOHAR_REFLECT_WARM %s and %s shadows the first asking "
+                    "frame built %d programs\n",
+                    info.backend, k.gpu_warm ? k.gpu_warm : "unset", k.reflect_warm ? k.reflect_warm : "unset",
+                    dynamic ? "dynamic" : "the original's", first);
+        if (ahead)
+            ZTEST_CHECK(first == 2 + last || first == 3 + last);
+        else
+            ZTEST_CHECK_EQ(first, 0);
+        if (ahead && !dynamic)
+            without_copy = first;
+        ZTEST_CHECK_EQ(frame_builds(c), 0);
+        /* The first reflective surface. A frame with the same surface without its strip comes
+         * first and builds whatever else a first scene needs (the occlusion's programs). The
+         * reflective one then builds nothing where the programs were built ahead, so they are the
+         * forms its passes ask for (the target's format, the occlusion's factor), and builds them
+         * itself anywhere else: the rays, their filter, the pass over the sky where the device
+         * builds it and the last pass, without the copy that reads the shadow map, because these
+         * frames have none. */
+        scene_frame_builds(c, false);
+        const int reflective = scene_frame_builds(c, true);
+        std::printf("reflect: the first reflective frame built %d programs\n", reflective);
+        if (ahead)
+            ZTEST_CHECK_EQ(reflective, 0);
+        else if (without_copy)
+            ZTEST_CHECK_EQ(reflective, without_copy);
+        else
+            ZTEST_CHECK(reflective == 3 || reflective == 4);
+        ZTEST_CHECK_EQ(scene_frame_builds(c, true), 0);
+        /* The occlusion (which reads the base color output) builds its own programs with its first
+         * pass, in a frame with a scene: the frames below have none, so all that is built is the
+         * reflections' last pass with or without the occlusion's factor. */
+        if (occlusion_possible) {
+            toggle_occlusion();
+            ZTEST_CHECK_EQ(frame_builds(c), missing());
+            ZTEST_CHECK_EQ(frame_builds(c), 0);
+            toggle_occlusion();
+            ZTEST_CHECK_EQ(frame_builds(c), 0);
+        }
+        /* Dynamic shadows, where the device draws shadow maps: the copies that read the map, each
+         * in the first frame that has its occlusion. */
+        dynamic = zr_scene_set_shadows(c, ZR_SHADOWS_DYNAMIC) == ZR_SHADOWS_DYNAMIC;
+        ZTEST_CHECK_EQ(frame_builds(c), missing());
+        ZTEST_CHECK_EQ(frame_builds(c), 0);
+        if (occlusion_possible) {
+            toggle_occlusion();
+            ZTEST_CHECK_EQ(frame_builds(c), missing());
+        }
+        zr_scene_set_shadows(c, ZR_SHADOWS_ORIGINAL);
+        ZTEST_CHECK_EQ(frame_builds(c), 0);
+        zr_scene_set_shadows(c, ZR_SHADOWS_DYNAMIC);
+        ZTEST_CHECK_EQ(frame_builds(c), 0);
+        ZTEST_CHECK_EQ(zr_gpu_error_count(gpu), errors_before);
+        zr_context_destroy(c);
+    }
+    if (reflect_was_set)
+        ztest_setenv("ZOHAR_REFLECT_WARM", reflect_was.c_str());
+    else
+        ztest_unsetenv("ZOHAR_REFLECT_WARM");
+    if (gpu_was_set)
+        ztest_setenv("ZOHAR_GPU_WARM", gpu_was.c_str());
+    else
+        ztest_unsetenv("ZOHAR_GPU_WARM");
+}
+
 } // namespace
 
 int main() {
@@ -563,7 +847,9 @@ int main() {
     }
     test_trace_and_apply();
     test_env_fallback_and_spec_occ();
+    test_prepare();
     zr_gpu_destroy(dev);
     test_frame_asks();
+    test_frame_builds_ahead();
     ZTEST_END();
 }

@@ -11,12 +11,34 @@
 #include "x1_frame.h"
 #include "zohar/zi.h"
 
-int x1_buttons_xbox(void) {
+static int buttons_xbox_set(void) {
     return zi_button_symbols() == ZI_SYMBOLS_XBOX;
+}
+
+static int buttons_swap(void) {
+    return zi_swap_confirm() ? 1 : 0;
+}
+
+static int buttons_original_swap_only(void) {
+    return !buttons_xbox_set() && buttons_swap();
+}
+
+int x1_buttons_xbox(void) {
+    return (buttons_xbox_set() ? 1 : 0) | (buttons_swap() ? 2 : 0);
 }
 
 /* The Xbox buttons, in the order of their glyph cells. */
 enum { BUTTON_A, BUTTON_B, BUTTON_X, BUTTON_Y };
+
+static int swap_button(int button, int swap) {
+    if (!swap)
+        return button;
+    if (button == BUTTON_A)
+        return BUTTON_B;
+    if (button == BUTTON_B)
+        return BUTTON_A;
+    return button;
+}
 
 /* Two-byte codes of the font: the shapes of the face buttons and the full-width space. */
 #define CODE_CROSS 0xA1DFu
@@ -236,6 +258,29 @@ static void button_colour(int button, unsigned char *rgb) {
     rgb[2] = button == BUTTON_X ? high : low;
 }
 
+/* The colour of an original PS2 face button after swapping Cross and Circle: Circle red, Cross
+ * blue, keeping the brightness and saturation of the original colour code. */
+static void original_button_colour(unsigned int code, unsigned char *rgb) {
+    unsigned char high = rgb[0], low = rgb[0];
+    int i;
+
+    for (i = 1; i < 3; i++) {
+        if (rgb[i] > high)
+            high = rgb[i];
+        if (rgb[i] < low)
+            low = rgb[i];
+    }
+    if (code == CODE_CIRCLE) {
+        rgb[0] = high;
+        rgb[1] = low;
+        rgb[2] = low;
+    } else if (code == CODE_CROSS) {
+        rgb[0] = low;
+        rgb[1] = low;
+        rgb[2] = high;
+    }
+}
+
 /* Writes the given word in the case pattern of the word of count characters at model: all
  * capitals, a capital first, or all small letters. A model stored as two-byte codes gives the word
  * in them. */
@@ -278,7 +323,7 @@ static size_t cased_bytes(const char *word, const unsigned char *model) {
     return strlen(word) * (code_at(model) != 0 ? 2 : 1);
 }
 
-const char *x1_buttons_text_xbox(const char *text, char *buffer, size_t size) {
+static const char *rewrite_text(const char *text, char *buffer, size_t size, int xbox, int swap) {
     const unsigned char *p = (const unsigned char *)text;
     unsigned char *out = (unsigned char *)buffer;
     unsigned char *end;
@@ -291,7 +336,7 @@ const char *x1_buttons_text_xbox(const char *text, char *buffer, size_t size) {
     int run = 0;
     int changed = 0;
 
-    if (!text || !buffer || size < 2)
+    if (!text || !buffer || size < 2 || (!xbox && !swap))
         return text;
     end = out + size - 1;
     while (*p != 0) {
@@ -333,13 +378,22 @@ const char *x1_buttons_text_xbox(const char *text, char *buffer, size_t size) {
                 button = -1;
             if (run > 0)
                 run--;
-            if (button >= 0) {
-                const unsigned int code = X1_BUTTONS_GLYPH_FIRST + (unsigned int)button;
+            if (button >= 0 && xbox) {
+                const int target = swap_button(button, swap);
+                const unsigned int code = X1_BUTTONS_GLYPH_FIRST + (unsigned int)target;
 
                 out[0] = (unsigned char)(code >> 8);
                 out[1] = (unsigned char)code;
                 if (colour)
-                    button_colour(button, colour);
+                    button_colour(target, colour);
+                changed = 1;
+            } else if (button >= 0 && swap && (button == BUTTON_A || button == BUTTON_B)) {
+                const unsigned int code = button == BUTTON_A ? CODE_CIRCLE : CODE_CROSS;
+
+                out[0] = (unsigned char)(code >> 8);
+                out[1] = (unsigned char)code;
+                if (colour)
+                    original_button_colour(code, colour);
                 changed = 1;
             } else {
                 out[0] = p[0];
@@ -358,33 +412,38 @@ const char *x1_buttons_text_xbox(const char *text, char *buffer, size_t size) {
             size_t count;
             const size_t length = word_bytes(p, &count);
             const unsigned char *next = p + length;
-            const int shoulder = shoulder_word(word);
+            const int shoulder = xbox ? shoulder_word(word) : -1;
             size_t space = 0;
             const int spaced = *next == '\n' || char_at(next, &space) == ' ';
             const unsigned char *second = spaced ? next + (*next == '\n' ? 1 : space) : next;
 
             if ((size_t)(end - out) < length)
                 return text;
-            if (shoulder >= 0 && button_list_follows(next) != FOLLOWS_NOTHING) {
+            if (xbox && shoulder >= 0 && button_list_follows(next) != FOLLOWS_NOTHING) {
                 out = put_cased(out, shoulder_words[shoulder][1], word, count);
                 changed = 1;
             } else if (word_is(word, "x") && button_follows(next)) {
                 /* The cross, which one line writes as the full-width letter X. */
-                out[0] = (unsigned char)((X1_BUTTONS_GLYPH_FIRST + BUTTON_A) >> 8);
-                out[1] = (unsigned char)(X1_BUTTONS_GLYPH_FIRST + BUTTON_A);
+                const unsigned int code =
+                    xbox ? X1_BUTTONS_GLYPH_FIRST + (unsigned int)swap_button(BUTTON_A, swap) : CODE_CIRCLE;
+
+                if ((size_t)(end - out) < 2)
+                    return text;
+                out[0] = (unsigned char)(code >> 8);
+                out[1] = (unsigned char)code;
                 out += 2;
                 changed = 1;
-            } else if (word_is(word, "select") && button_follows(next)) {
+            } else if (xbox && word_is(word, "select") && button_follows(next)) {
                 out = put_cased(out, "back", word, count);
                 changed = 1;
-            } else if (word_is(word, "analog") &&
+            } else if (xbox && word_is(word, "analog") &&
                        (*next == 0 || (spaced && (*second == 0 || word_is(second, "stick") ||
                                                   word_is(second, "sticks") || word_begun(second, "sticks"))))) {
                 /* "Left Analog Stick": the Xbox controller's sticks are just sticks. While a
                  * message window types the words, the stick is taken as coming. */
                 next = second;
                 changed = 1;
-            } else if (word_is(word, "directional") && spaced &&
+            } else if (xbox && word_is(word, "directional") && spaced &&
                        (word_is(second, "button") || word_is(second, "buttons") || word_begun(second, "buttons"))) {
                 /* "Directional Buttons", which the help pages may break between the two words. */
                 size_t second_count;
@@ -417,10 +476,14 @@ const char *x1_buttons_text_xbox(const char *text, char *buffer, size_t size) {
     return changed ? buffer : text;
 }
 
+const char *x1_buttons_text_xbox(const char *text, char *buffer, size_t size) {
+    return rewrite_text(text, buffer, size, 1, buttons_swap());
+}
+
 const char *x1_buttons_text(const char *text, char *buffer, size_t size) {
     if (!text || !x1_buttons_xbox())
         return text;
-    return x1_buttons_text_xbox(text, buffer, size);
+    return rewrite_text(text, buffer, size, buttons_xbox_set(), buttons_swap());
 }
 
 /* ---- The glyphs of the font ----------------------------------------------------------------- */
@@ -506,6 +569,28 @@ static float letter_distance(int button, const Box *box, float x, float y) {
             distance = d;
     }
     return distance;
+}
+
+/* Distance from the nearest line of a PS2 Circle (draw_circle != 0) or PS2 Cross (draw_circle == 0)
+ * inscribed in a square centered inside `box`. */
+static float original_shape_distance(int draw_circle, const Box *box, float x, float y) {
+    const float cx = 0.5f * (box->left + box->right);
+    const float cy = 0.5f * (box->top + box->bottom);
+    const float bw = box->right - box->left;
+    const float bh = box->bottom - box->top;
+    const float half = 0.5f * (bw < bh ? bw : bh);
+
+    if (draw_circle)
+        return fabsf(hypotf(x - cx, y - cy) - half);
+    {
+        const float r = half * 0.88f;
+        const Segment s0 = {cx - r, cy - r, cx + r, cy + r};
+        const Segment s1 = {cx + r, cy - r, cx - r, cy + r};
+        const float d0 = segment_distance(&s0, x, y);
+        const float d1 = segment_distance(&s1, x, y);
+
+        return d0 < d1 ? d0 : d1;
+    }
 }
 
 /* Distance from the ring's line: how far the point lies from the ellipse in its scaled radius,
@@ -940,11 +1025,50 @@ static int rectangles_meet(int u0, int v0, int u1, int v1, int left, int top, in
     return low_u < left + width && high_u > left && low_v < top + height && high_v > top;
 }
 
-int x1_buttons_picture_part(const char *game_path, unsigned int base_block, unsigned int palette_block, int u0, int v0,
-                            int u1, int v1) {
+int x1_buttons_picture_has_rules(const char *game_path, unsigned int base_block, unsigned int palette_block) {
+    const int swap_only = buttons_original_swap_only();
     size_t i;
 
-    if (!game_path)
+    if (!game_path || base_block != 0)
+        return 0;
+    for (i = 0; i < FACE_PARTS; i++) {
+        const FacePart *p = &face_parts[i];
+
+        if (!part_applies(game_path, base_block, palette_block, p->file, p->palette_rule, p->palette_block))
+            continue;
+        if (!swap_only || !p->cells)
+            return 1;
+        {
+            int c;
+
+            for (c = 0; c < p->cell_count; c++)
+                if (p->cells[c].button == BUTTON_A || p->cells[c].button == BUTTON_B)
+                    return 1;
+        }
+    }
+    if (swap_only)
+        return 0;
+    for (i = 0; i < LABEL_PARTS; i++)
+        if (part_applies(game_path, base_block, palette_block, label_parts[i].file, label_parts[i].palette_rule,
+                         label_parts[i].palette_block))
+            return 1;
+    for (i = 0; i < SPLICE_PARTS; i++)
+        if (part_applies(game_path, base_block, palette_block, splice_parts[i].file, splice_parts[i].palette_rule,
+                         splice_parts[i].palette_block))
+            return 1;
+    for (i = 0; i < WORD_PARTS; i++)
+        if (part_applies(game_path, base_block, palette_block, word_parts[i].file, word_parts[i].palette_rule,
+                         word_parts[i].palette_block))
+            return 1;
+    return 0;
+}
+
+int x1_buttons_picture_part(const char *game_path, unsigned int base_block, unsigned int palette_block, int u0, int v0,
+                            int u1, int v1) {
+    const int swap_only = buttons_original_swap_only();
+    size_t i;
+
+    if (!game_path || base_block != 0)
         return 0;
     for (i = 0; i < FACE_PARTS; i++) {
         const FacePart *p = &face_parts[i];
@@ -955,13 +1079,22 @@ int x1_buttons_picture_part(const char *game_path, unsigned int base_block, unsi
             /* A page drawn whole or in parts: any part that shows one of the cells. */
             int c;
 
-            for (c = 0; c < p->cell_count; c++)
+            for (c = 0; c < p->cell_count; c++) {
+                if (swap_only && p->cells[c].button != BUTTON_A && p->cells[c].button != BUTTON_B)
+                    continue;
                 if (rectangles_meet(u0, v0, u1, v1, p->cells[c].left, p->cells[c].top, p->cell_width, p->cell_height))
                     return 1;
+            }
+        } else if (swap_only) {
+            if (rectangles_meet(u0, v0, u1, v1, p->left, p->top, p->cell_width, p->cell_height) ||
+                rectangles_meet(u0, v0, u1, v1, p->left + 3 * p->cell_width, p->top, p->cell_width, p->cell_height))
+                return 1;
         } else if (rectangle_inside(u0, v0, u1, v1, p->left, p->top, p->cell_width * FACE_CELLS, p->cell_height)) {
             return 1;
         }
     }
+    if (swap_only)
+        return 0;
     for (i = 0; i < LABEL_PARTS; i++) {
         const LabelPart *p = &label_parts[i];
 
@@ -1106,7 +1239,7 @@ static int load_cells(const Picture *picture, int count, const int *lefts, const
  * neighbours where all four shapes do. The letter is drawn over the bare button in the colour of
  * the shape, turned to the hue of the Xbox button. 1 when painted, 0 when the cells are not
  * buttons. */
-static int paint_faces(const Picture *picture, const FacePart *part) {
+static int paint_faces(const Picture *picture, const FacePart *part, int swap_only, int swap) {
     const int w = part->cell_width, h = part->cell_height;
     static float cells[FACE_CELLS_MAX][CELL_MAX * CELL_MAX][4];
     static float bare[FACE_CELLS_MAX][CELL_MAX * CELL_MAX][4];
@@ -1420,6 +1553,21 @@ static int paint_faces(const Picture *picture, const FacePart *part) {
             }
         }
     }
+    if (swap_only && !part->cells) {
+        /* Standard 4-button row (circle, square, triangle, cross): swap the original Circle and
+         * Cross cells directly so the pixel-exact PS2 artwork is preserved. */
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++) {
+                unsigned char *a = texel(picture, lefts[0] + x, tops[0] + y);
+                unsigned char *b = texel(picture, lefts[3] + x, tops[3] + y);
+                unsigned char tmp[4];
+
+                memcpy(tmp, a, 4);
+                memcpy(a, b, 4);
+                memcpy(b, tmp, 4);
+            }
+        return 1;
+    }
     for (c = 0; c < count; c++) {
         /* The colour of the shape: the middle colour of the half of its texels farthest from the
          * bare button, its core without the edges blended into the button. */
@@ -1462,9 +1610,14 @@ static int paint_faces(const Picture *picture, const FacePart *part) {
                 coloured = 1;
         }
     for (c = 0; c < count; c++) {
-        const int button = buttons[c];
+        const int orig_button = buttons[c];
+        const int button = swap_button(orig_button, swap);
+        const int draw_circle = orig_button == BUTTON_A;
+        const float hue = swap_only ? (draw_circle ? 0.0f : 220.0f) : button_hues[button];
         float ink[3] = {inks[c][0], inks[c][1], inks[c][2]};
 
+        if (swap_only && orig_button != BUTTON_A && orig_button != BUTTON_B)
+            continue;
         if (coloured && part->vivid) {
             float high = 0.0f, low = 1.0f, under[3] = {0.0f, 0.0f, 0.0f}, apart;
             int n = 0;
@@ -1482,14 +1635,14 @@ static int paint_faces(const Picture *picture, const FacePart *part) {
                 }
             for (k = 0; k < 3; k++)
                 under[k] /= (float)(n > 0 ? n : 1);
-            apart = fabsf(hue_of(under, 0.0f) - button_hues[button]);
+            apart = fabsf(hue_of(under, 0.0f) - hue);
             apart = apart > 180.0f ? 360.0f - apart : apart;
             if (apart < FACE_HUES_APART)
                 low = (high + low) / 2.0f;
             ink[0] = high, ink[1] = low, ink[2] = low;
         }
         if (coloured)
-            set_hue(ink, button_hues[button]);
+            set_hue(ink, hue);
         for (y = 0; y < h; y++)
             for (x = 0; x < w; x++) {
                 unsigned char *p = texel(picture, lefts[c] + x, tops[c] + y);
@@ -1503,8 +1656,10 @@ static int paint_faces(const Picture *picture, const FacePart *part) {
                     for (sx = 0; sx < SAMPLES; sx++) {
                         const float px = (float)x + ((float)sx + 0.5f) / SAMPLES;
                         const float py = (float)y + ((float)sy + 0.5f) / SAMPLES;
+                        const float d = swap_only ? original_shape_distance(draw_circle, &part->letter_box, px, py)
+                                                  : letter_distance(button, &part->letter_box, px, py);
 
-                        inside += letter_distance(button, &part->letter_box, px, py) <= line;
+                        inside += d <= line;
                     }
                 share = (float)inside / (SAMPLES * SAMPLES);
                 for (k = 0; k < 3; k++)
@@ -2029,6 +2184,8 @@ static int paint_splice(const Picture *picture, const SplicePart *part) {
 int x1_buttons_paint(const char *game_path, unsigned int base_block, unsigned int palette_block, int left, int top,
                      int width, int height, unsigned char *rgba) {
     const Picture picture = {rgba, left, top, width, height};
+    const int swap_only = buttons_original_swap_only();
+    const int swap = buttons_swap();
     int painted = 0;
     size_t i;
 
@@ -2037,7 +2194,9 @@ int x1_buttons_paint(const char *game_path, unsigned int base_block, unsigned in
     for (i = 0; i < FACE_PARTS; i++)
         if (part_applies(game_path, base_block, palette_block, face_parts[i].file, face_parts[i].palette_rule,
                          face_parts[i].palette_block))
-            painted += paint_faces(&picture, &face_parts[i]);
+            painted += paint_faces(&picture, &face_parts[i], swap_only, swap);
+    if (swap_only)
+        return painted;
     for (i = 0; i < LABEL_PARTS; i++)
         if (part_applies(game_path, base_block, palette_block, label_parts[i].file, label_parts[i].palette_rule,
                          label_parts[i].palette_block))

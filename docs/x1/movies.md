@@ -29,7 +29,7 @@ The full-screen player `x1_GameMpeg2Play` stops the field's voice stream and pla
 - SELECT, L1 and R1 held with START set a flag in the game state, and while that flag is set no full-screen movie plays. It is a developers' shortcut.
 - If the movie cannot be decoded, a seek error screen offers to try again.
 
-Captions are read from a file next to the movie (the same name with `.cap`) through the file layer, converted in place and printed when their picture comes. When there is no such file the movie plays without captions (see [text](text.md)).
+Captions are read from a file next to the movie (the same name with `.cap`) through the file layer, converted into timed entries and printed when their picture comes. Neither retail disc ships `.cap` files, so retail movies play without captions unless a mod supplies them (see [cutscene captions](#cutscene-captions) and [text](text.md)).
 
 ## The movie module
 
@@ -92,6 +92,18 @@ A replacement plays as the movie it replaces, with these differences:
 - **Sound.** When the cutscene player asks for the sound (`x1_movie_sound_info`), the module opens the form's sound track (`zv_sound_open`), and the movie counts as the program stream movie that is open. The track, 48 kHz stereo, is encoded into the sound driver's blocks (`za_adpcm_encode_block`, [audio](../base/audio.md#adpcm-blocks)) in the layout of the game's movies, 1024 bytes of the left channel and then 1024 of the right, and `x1_movie_sound_read` hands those bytes out. The player feeds them to the stream voices exactly as it feeds a program stream's, so the sound plays at the movie volume, pauses with the pause screen, ends as the game's movies end (the last piece of 4 KiB or less is not heard either), and the frame clock follows it. A replacement without a sound track plays silent and the clock does not follow it. A picture stream's players never ask for sound.
 
 The export of the game's movies (`games/x1/convert/x1_movie_form.cpp`, through `ZGameModding.export_forms`) writes a cutscene as Matroska with its MPEG-2 video stream copied and its sound decoded from the driver's blocks (`za_adpcm_decode_block`) into FLAC, and a picture stream with its pictures decoded and written again without loss in FFV1 at 30000 / 1001 pictures a second, the rate the players show them. Both state a 4:3 picture. `zmod extract` writes it as `<path>.edit/movie.mkv` ([modding: movies](../modding/movies.md)); played back unedited, a cutscene's export gives the same picture as the movie at the frames compared, the same end and a sound that `zaudcmp` passes against the game's ([movies in the base](../base/video.md#how-it-is-checked)).
+
+### Cutscene captions
+
+Although neither retail disc ships `.cap` files, `x1_GameMpeg2Play` probes `data\movie\mpeg2\<name>.cap` beside each `data\movie\mpeg2\<name>.pss` through the file layer. A mod can supply cutscene subtitles by placing the file at `files/data/movie/mpeg2/<name>.cap` (in a mod folder or packed `.zpk`).
+
+`zmod check` and `zmod diff` accept `files/data/movie/mpeg2/<name>.cap` as a whole file whenever `data\movie\mpeg2\<name>.pss` exists in the game's packs, and `zmod check` validates the caption script:
+
+- Lines starting with `;` and blank lines are skipped.
+- Every other line must start with a timestamp (`MM:SS:FF`, `MM:SS`, or a frame count) followed by whitespace and the caption text (or nothing to clear the caption). Timestamps must be non-decreasing and strictly below 65,535 frames (the 16-bit end sentinel).
+- `\n` splits a caption across multiple lines; each line is centered horizontally and should measure under 510 pixels in the game's font. Embedded NUL bytes are rejected.
+- Captions use Episode I's native font encoding (`#00`–`#3f` / `#86` glyph escapes for accented Latin letters and em-dash, and two-byte EUC-JP for JIS X 0208 rows `0xa1`–`0xcf`, see [translations](translations.md#tags-of-episode-i)). If a `.cap` file is saved in raw UTF-8 (or with a UTF-8 BOM), `zmod check` automatically converts the supported characters to `#xx` / EUC-JP (updating the file in a mod folder and printing a warning note) and rejects characters absent from the font.
+- North American `.pss` cutscenes have English subtitles burnt into the video (`y = 345..396`). Adding `caption_background = true` (default 85% opacity) or an integer percentage `caption_background = 1..100` to `mod.toml` draws a centered dark band with soft gradients on all four sides over that region whenever a `.cap` caption is active and vertically centers the caption inside it, covering the burnt-in English lines cleanly without re-encoding the movies.
 
 ### Reports
 

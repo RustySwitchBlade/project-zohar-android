@@ -17,28 +17,48 @@ uint32_t u32_at(const uint8_t *p) {
 class Output {
   public:
     Output(std::vector<uint8_t> &out, size_t limit) : out_(out), limit_(limit) {
-        out_.clear();
-        out_.reserve(limit);
+        out_.resize(limit);
+        dst_ = out_.data();
     }
-    bool literal(uint8_t byte) {
-        if (out_.size() >= limit_)
+    inline bool literal(uint8_t byte) {
+        if (pos_ >= limit_)
             return false;
-        out_.push_back(byte);
+        dst_[pos_++] = byte;
         return true;
     }
-    bool copy(size_t distance, size_t length) {
-        if (distance == 0 || distance > out_.size() || length > limit_ - out_.size())
+    inline bool copy(size_t distance, size_t length) {
+        if (distance == 0 || distance > pos_ || length > limit_ - pos_)
             return false;
-        /* Byte by byte: a copy may overlap what it writes. */
-        size_t from = out_.size() - distance;
-        for (size_t i = 0; i < length; i++)
-            out_.push_back(out_[from + i]);
+        uint8_t *dst = dst_ + pos_;
+        const uint8_t *src = dst - distance;
+        if (distance >= length) {
+            std::memcpy(dst, src, length);
+        } else if (distance == 1) {
+            std::memset(dst, src[0], length);
+        } else if (distance >= 8) {
+            size_t rem = length;
+            while (rem >= 8) {
+                std::memcpy(dst, src, 8);
+                dst += 8;
+                src += 8;
+                rem -= 8;
+            }
+            if (rem)
+                std::memcpy(dst, src, rem);
+        } else {
+            for (size_t i = 0; i < length; i++)
+                dst[i] = src[i];
+        }
+        pos_ += length;
         return true;
     }
-    size_t size() const { return out_.size(); }
+    size_t size() const { return pos_; }
+    void truncate_to_pos() { out_.resize(pos_); }
 
   private:
     std::vector<uint8_t> &out_;
+    uint8_t *dst_ = nullptr;
+    size_t pos_ = 0;
     size_t limit_;
 };
 
@@ -113,19 +133,22 @@ size_t xc_length(const uint8_t *data, size_t size) {
 
 bool xc_decode_stream(uint16_t version, const uint8_t *stream, size_t size, size_t unpacked_size,
                       std::vector<uint8_t> &out, size_t &consumed, std::string &why) {
+    const bool twelve = version == kXcLz12 || version == kXcLz12B;
+    const bool two_forms = version == kXcLzTwoForms;
+    if (!twelve && !two_forms && version != kXcLz16) {
+        out.clear();
+        consumed = 0;
+        why = "not an LZ version";
+        return false;
+    }
     Output output(out, unpacked_size);
     size_t at = 0;
     auto fail = [&](const char *text) {
+        output.truncate_to_pos();
         why = std::string(text) + " at stream byte " + std::to_string(at) + ", output byte " +
               std::to_string(output.size());
         return false;
     };
-    const bool twelve = version == kXcLz12 || version == kXcLz12B;
-    const bool two_forms = version == kXcLzTwoForms;
-    if (!twelve && !two_forms && version != kXcLz16) {
-        why = "not an LZ version";
-        return false;
-    }
     bool done = false;
     consumed = 0;
     while (!done) {
@@ -190,6 +213,7 @@ bool xc_decode_stream(uint16_t version, const uint8_t *stream, size_t size, size
     }
     consumed = at;
     if (output.size() != unpacked_size) {
+        output.truncate_to_pos();
         why = "the stream ends after " + std::to_string(output.size()) + " bytes, the header states " +
               std::to_string(unpacked_size);
         return false;

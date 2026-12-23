@@ -24,7 +24,7 @@ void x1_SsdInitLfoWork(SsdLfoWork *work) {
 
 /*
  * Loads the LFO parameter entries. An entry without flags is cleared, and active
- * takes the bit of the last enabled entry.
+ * gets a bit set for each enabled entry.
  */
 void x1_SsdInitLfoParam(SsdLfoWork *work, const SsdLfoParam *params) {
     int i;
@@ -35,7 +35,7 @@ void x1_SsdInitLfoParam(SsdLfoWork *work, const SsdLfoParam *params) {
         if (params->flags) {
             work->states[i].param = *params;
             work->states[i].process = x1_WaveformTable[params->waveform];
-            active = 1 << i;
+            active |= 1 << i;
         } else {
             work->states[i].param.flags = 0;
         }

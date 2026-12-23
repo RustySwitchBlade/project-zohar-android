@@ -95,6 +95,33 @@ int main() {
     wait_ms(150);
     ZTEST_CHECK(za_dev_played_ns(device) > frozen);
 
+    /* za_dev_rendered_ns stays monotonic and closely tracks real playback without overshooting
+     * across rapid speed-scale drops (4x -> 1x -> 2x -> 1x). */
+    {
+        za_dev_set_speed_scale(1.0);
+        wait_ms(40);
+        uint64_t prev = za_dev_rendered_ns();
+        ZTEST_CHECK(prev > 0);
+        const double scales[] = {4.0, 1.0, 2.0, 1.0};
+        for (double s : scales) {
+            za_dev_set_speed_scale(s);
+            for (int step = 0; step < 8; step++) {
+                wait_ms(5);
+                const uint64_t cur = za_dev_rendered_ns();
+                ZTEST_CHECK(cur >= prev);
+                prev = cur;
+            }
+        }
+        /* After dropping back to 1.0x, rendered_ns must keep advancing (not stall behind an overshoot). */
+        const uint64_t before_1x = za_dev_rendered_ns();
+        wait_ms(120);
+        const uint64_t after_1x = za_dev_rendered_ns();
+        const double advance_ms = static_cast<double>(after_1x - before_1x) / 1e6;
+        printf("rendered_ns after 4x->1x drop: advanced %.1f ms in 120 ms wall\n", advance_ms);
+        ZTEST_CHECK(advance_ms >= 60.0 && advance_ms <= 200.0);
+        za_dev_set_speed_scale(1.0);
+    }
+
     za_dev_close(device);
     za_bank_destroy(bank);
     zp_shutdown();

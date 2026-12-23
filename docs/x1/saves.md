@@ -14,6 +14,10 @@ The screen is a state machine with one state per step a player sees: choose the 
 
 The save symbol, the main menu's Save row (the setting `saves.save_anywhere`) and the debug tools open the screen through `x1_GameSaveScreenOpen` in `game.c`, which keeps the controlled actor's state first (`x1_GameStateSave`). A save made away from a save symbol therefore holds the actor's position and loads there. The facing after a load is the place's default, as for every save.
 
+A load builds the scene again, with every breakable part of the scenery whole, so such a save can load behind a part that the player had broken to get there. The game lets the player aim at a part only within 0.3 of its height, which some parts meet from one side only (Episode I's Encephalon, map MC_KAS16). On the console no save could be made behind them. After a load away from a save or event symbol, `x1_AimHeightCheck` in `init_uwamono_sys.c` therefore takes breakable parts within 1.0, until the scene changes. Likewise, Gaignun's Private Beach (`cf2020`, `ST2020.evt`) has no save point on the console and originally gated both its entry scene (`BAYBAY`, flag 7123) and the NPCs of its exit scene (flag 7153) on flag 7123 being clear; `fixBeachExitNpcs` in `init_class_db.c` splits the guard so reloading a save made on the beach still creates the exit-scene NPCs until flag 7153 is set.
+
+The two place lines of a slot are not stored in the save. The slot list looks them up from the block's map number in the game's table of save places (`data\endou\savemap.bin`, `x1_MenuSaveMapNameGet` in `menu_1.c`). The table has a row for the map of every save and event symbol and for the intermission and end prompts, the only places where the console saves. For a map without a row, the original showed the table's first row (Woglinde, Lab). The game module shows the area line of the first row whose map lies in the same area instead, with an empty second line. Maps of one area share the map file name before the number: MC_KUK for the Kukai Foundation. The rows of the prompts lend no area, because maptbl gives their numbers to test maps. A map of an area without a row gets two empty lines. Such saves come from the automatic save and the Save row, and existing ones get the new lines the next time the list is drawn. A save at a save point shows its row as before.
+
 At save time, `GameUserSave` in `game.c` copies the live game state into the block: the current event, the actor's position and rotation, script parameters and a few words the game keeps for jumps into minigames. Much of the block is not copied at all because the game keeps it there all the time: the story flags, the party state, the mail and the minigame records live in the block while the game runs. The [save block](save-block.md) page marks which is which.
 
 ## The card is the save store
@@ -96,7 +100,7 @@ The debug panels (the code calls them the overlay, `zdbg_overlay`, opened with F
 
 ## How it is checked
 
-Tests run the memory card module and the save screen against a temporary store with scripted input, check the block layout and the checksum, and convert a synthetic block through slot, `.psu` file and card image and back. See [Automated checks](../guide/checks.md).
+Tests run the memory card module and the save screen against a temporary store with scripted input, check the block layout and the checksum, and convert a synthetic block through slot, `.psu` file and card image and back. `test_x1_save_places` checks the place lines of a slot on a table of save places it builds: a map with a row keeps that row, a map without one gets its area and an empty second line, and the lines of three panels stay apart. See [Automated checks](../guide/checks.md).
 
 ## Where the code is
 

@@ -19,6 +19,7 @@
 #include "ov01/m_ef.h"
 #include "ov01/m_gs.h"
 #include "x2_draw.h"
+#include "x2_effect.h"
 #include "x2_frame.h"
 
 #include <stdint.h>
@@ -143,29 +144,40 @@ static inline void mefDrawClose(MEfDraw *draw) {
 /*
  * One textured square of four corners in strip order (the corners MEfMake4Vertex or MEfMake4Vertex2 projected, as
  * the Vector4 that holds their words), each with its texture position s, t (0.0 or 1.0 of the texture, Q 1.0), all
- * in the colour rgba, drawn as a blended strip with the texture tex0 names. The texture is looked up among the
- * texture sets uploaded (x2_draw_texture_word); when none lies at its place the square is drawn untextured in its
- * colour with the same blend, and the lookup logs the place once.
+ * in the colour rgba, drawn as a blended strip with the effect picture tex0 names (x2_effect_texture). When no
+ * picture lies at its place the square is skipped rather than drawn untextured.
  */
 static inline void mefDrawTexturedSquare(MEfDraw *draw, u64 tex0, const Vector4 corners[4], const float st[4][2],
                                          const unsigned int rgba[4]) {
-    ZrState saved = draw->state;
-    X2DrawVertex square[4];
-    int width = 0, height = 0;
+    ZrFrame *frame = x2_frame_current();
+    ZrState state = draw->state;
+    Zr2dVertex square[4];
+    float stScale[2];
     int words[4];
     int i;
 
-    if (tex0 != 0) {
-        x2_draw_texture_word(&draw->state, tex0, &width, &height);
+    if (!frame || tex0 == 0 || !x2_effect_texture(&state, tex0, stScale)) {
+        return;
     }
     for (i = 0; i < 4; i++) {
+        X2DrawVertex vertex;
+
         memcpy(words, &corners[i], sizeof(words));
-        mefDrawVertex(draw, &square[i], words, rgba);
-        square[i].u = (int32_t)(st[i][0] * (float)(width * 16));
-        square[i].v = (int32_t)(st[i][1] * (float)(height * 16));
+        mefDrawVertex(draw, &vertex, words, rgba);
+        memset(&square[i], 0, sizeof(square[i]));
+        square[i].x = vertex.x;
+        square[i].y = vertex.y;
+        square[i].z = vertex.z & MEF_DRAW_DEPTH_MAX;
+        square[i].rgba = vertex.rgba;
+        square[i].s = st[i][0] * stScale[0];
+        square[i].t = st[i][1] * stScale[1];
+        square[i].q = 1.0f;
+        square[i].fog = 255;
     }
-    mefDrawList(draw, X2_DRAW_TRIANGLE_STRIP, square, 4, 1, width, height);
-    draw->state = saved;
+    x2_frame_layer_begin(ZR_LAYER_EFFECTS);
+    zr_2d_set_state(frame, &state);
+    zr_2d_strip(frame, square, 4);
+    x2_frame_layer_end();
 }
 
 /* The S and T of a quadword of the original's ST table (S in word 0, T in word 1, Q 1.0 in word 2). */

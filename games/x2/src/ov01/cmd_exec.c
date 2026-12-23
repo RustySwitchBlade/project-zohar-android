@@ -2,6 +2,7 @@
 #include "main/text_marker.h"
 #include "main/sef.h"
 #include "x2_battle_report.h"
+#include "x2_cheats.h"
 #include "main/xenoActor.h"
 #include "ov01/mons_slot_run.h"
 #include "ov01/obj_slot.h"
@@ -1675,7 +1676,8 @@ void x2_specNusumuProc(BattleUnit *unit, int percent) {
     int id;
 
     record = x2_enemyRewardRecordGet(unit->stats->key);
-    if (x2_ov01RollPercent(percent) != 0 && record->firstId != 0 && !(unit->flags & UNIT_FLAG_DROP_FIRST)) {
+    if ((x2_cheat_guaranteed_rare_steal() || x2_ov01RollPercent(percent) != 0) && record->firstId != 0 &&
+        !(unit->flags & UNIT_FLAG_DROP_FIRST)) {
         category = record->firstCategory;
         id = record->firstId;
         unit->flags |= UNIT_FLAG_DROP_FIRST;
@@ -2560,6 +2562,24 @@ int x2_stat1Proc(BattleUnit *unit, int commandKind, int hitDamage, int hitMode) 
     }
     if (x2_calcStatGet(unit, STAT_ROW_2, STAT2_CURRENT_DRAIN)) {
         current += unit->stats->esEnergyMax / 2;
+    }
+    /* PORT: Cheats — suppress HP DoT, EP drain, and E.S. current drain on party units while preserving regen. */
+    {
+        const int unitIdx = x2_unitNoGet(unit);
+        const int isParty =
+            unitIdx >= 0 ? (unitIdx < 3) : (unit != 0 && unit->stats != 0 && unit->stats->key >= 1 && unit->stats->key < 16);
+
+        if (isParty) {
+            if (x2_cheat_no_damage() && hp > 0) {
+                hp = 0;
+            }
+            if (x2_cheat_infinite_ep() && x2_calcStatGet(unit, STAT_ROW_1, STAT1_EP_DRAIN)) {
+                ep -= STATUS_EP_DRAIN;
+            }
+            if (x2_cheat_max_stock() && current > 0) {
+                current = 0;
+            }
+        }
     }
     if (hp != 0) {
         if (hp > 0) {

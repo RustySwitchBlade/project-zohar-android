@@ -110,10 +110,11 @@ void multiply(const double a[16], const double b[16], double out[16]) {
 }
 
 /* The inverse of an affine matrix; the identity when it has none. */
-void invert_affine(const double m[16], double out[16]) {
+bool invert_affine_checked(const double m[16], double out[16]) {
     const double a = m[0], b = m[4], c = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], i = m[10];
     const double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
     double r[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    bool ok = false;
     if (std::fabs(det) > 1e-30 && std::isfinite(det)) {
         const double inv[9] = {(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det,
                                (f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det,
@@ -124,13 +125,128 @@ void invert_affine(const double m[16], double out[16]) {
                 r[col * 4 + row] = inv[row * 3 + col];
         for (int row = 0; row < 3; row++)
             r[12 + row] = -(r[row] * m[12] + r[4 + row] * m[13] + r[8 + row] * m[14]);
+        ok = true;
     }
     std::memcpy(out, r, sizeof(r));
+    return ok;
+}
+
+void invert_affine(const double m[16], double out[16]) {
+    invert_affine_checked(m, out);
 }
 
 void identity(double m[16]) {
     for (int i = 0; i < 16; i++)
         m[i] = (i % 5 == 0) ? 1.0 : 0.0;
+}
+
+/* Decomposes a column-major affine 4x4 matrix into translation, unit quaternion (x, y, z, w) and
+ * scale. Returns true when composing the result matches m within 1e-4 (no significant shear). */
+bool decompose_trs(const double m[16], double t[3], double q[4], double s[3]) {
+    t[0] = m[12];
+    t[1] = m[13];
+    t[2] = m[14];
+    double c0[3] = {m[0], m[1], m[2]};
+    double c1[3] = {m[4], m[5], m[6]};
+    double c2[3] = {m[8], m[9], m[10]};
+    s[0] = std::sqrt(c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]);
+    s[1] = std::sqrt(c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]);
+    s[2] = std::sqrt(c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]);
+    const double det = c0[0] * (c1[1] * c2[2] - c1[2] * c2[1]) - c1[0] * (c0[1] * c2[2] - c0[2] * c2[1]) +
+                       c2[0] * (c0[1] * c1[2] - c0[2] * c1[1]);
+    if (det < 0.0)
+        s[0] = -s[0];
+    if (std::fabs(s[0]) < 1e-12 || std::fabs(s[1]) < 1e-12 || std::fabs(s[2]) < 1e-12) {
+        q[0] = q[1] = q[2] = 0.0;
+        q[3] = 1.0;
+        return false;
+    }
+    const double m00 = c0[0] / s[0], m10 = c0[1] / s[0], m20 = c0[2] / s[0];
+    const double m01 = c1[0] / s[1], m11 = c1[1] / s[1], m21 = c1[2] / s[1];
+    const double m02 = c2[0] / s[2], m12 = c2[1] / s[2], m22 = c2[2] / s[2];
+    const double tr = m00 + m11 + m22;
+    double x = 0.0, y = 0.0, z = 0.0, w = 1.0;
+    if (tr > 0.0) {
+        const double k = 2.0 * std::sqrt(std::max(0.0, 1.0 + tr));
+        w = 0.25 * k;
+        x = (m21 - m12) / k;
+        y = (m02 - m20) / k;
+        z = (m10 - m01) / k;
+    } else if (m00 > m11 && m00 > m22) {
+        const double k = 2.0 * std::sqrt(std::max(0.0, 1.0 + m00 - m11 - m22));
+        w = (m21 - m12) / k;
+        x = 0.25 * k;
+        y = (m01 + m10) / k;
+        z = (m02 + m20) / k;
+    } else if (m11 > m22) {
+        const double k = 2.0 * std::sqrt(std::max(0.0, 1.0 + m11 - m00 - m22));
+        w = (m02 - m20) / k;
+        x = (m01 + m10) / k;
+        y = 0.25 * k;
+        z = (m12 + m21) / k;
+    } else {
+        const double k = 2.0 * std::sqrt(std::max(0.0, 1.0 + m22 - m00 - m11));
+        w = (m10 - m01) / k;
+        x = (m02 + m20) / k;
+        y = (m12 + m21) / k;
+        z = 0.25 * k;
+    }
+    const double len = std::sqrt(x * x + y * y + z * z + w * w);
+    if (len > 0.0 && std::isfinite(len)) {
+        x /= len;
+        y /= len;
+        z /= len;
+        w /= len;
+    } else {
+        x = y = z = 0.0;
+        w = 1.0;
+    }
+    if (w < 0.0) {
+        x = -x;
+        y = -y;
+        z = -z;
+        w = -w;
+    }
+    q[0] = x;
+    q[1] = y;
+    q[2] = z;
+    q[3] = w;
+    /* Check whether the upper 3x3 is orthogonal (no shear). */
+    const double r[9] = {1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),
+                         2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+                         2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y)};
+    for (int c = 0; c < 3; c++)
+        for (int row = 0; row < 3; row++) {
+            const double got = r[c * 3 + row] * s[c];
+            const double want = m[c * 4 + row];
+            if (std::fabs(got - want) > 1e-3 * std::max(1.0, std::fabs(want)))
+                return false;
+        }
+    return true;
+}
+
+/* Validated parent index per joint: out-of-range, self-parent or cyclic links become -1. */
+std::vector<int32_t> sanitize_parents(const std::vector<GltfJoint> &joints) {
+    const size_t n = joints.size();
+    std::vector<int32_t> parent(n, -1);
+    for (size_t j = 0; j < n; j++) {
+        const int32_t p = joints[j].parent;
+        if (p >= 0 && static_cast<size_t>(p) < n && static_cast<size_t>(p) != j)
+            parent[j] = p;
+    }
+    for (size_t j = 0; j < n; j++) {
+        int32_t cur = parent[j];
+        for (size_t step = 0; cur >= 0 && step < n; step++) {
+            if (static_cast<size_t>(cur) == j) {
+                parent[j] = -1;
+                break;
+            }
+            cur = parent[static_cast<size_t>(cur)];
+        }
+        if (cur >= 0)
+            parent[j] = -1;
+    }
+    return parent;
 }
 
 /* The placement of a rigid block, the identity for a skinned one or one without a joint. */
@@ -246,13 +362,14 @@ class BinWriter {
     std::string views, accessors;
     int view_count = 0, accessor_count = 0;
 
-    int floats(const std::vector<float> &values, int components, const char *type, bool bounds) {
+    int floats(const std::vector<float> &values, int components, const char *type, bool bounds,
+               int target = kArrayBuffer) {
         const size_t count = values.size() / static_cast<size_t>(components);
         const size_t offset = align();
         bytes.resize(offset + values.size() * 4);
         if (!values.empty())
             std::memcpy(bytes.data() + offset, values.data(), values.size() * 4);
-        const int view = add_view(offset, values.size() * 4, kArrayBuffer);
+        const int view = add_view(offset, values.size() * 4, target);
         std::string extra;
         if (bounds && count) {
             std::string lo = "[", hi = "[";
@@ -399,7 +516,8 @@ std::string material_name(uint32_t m) {
 std::string gltf_uri(const std::string &path) {
     std::string out;
     for (unsigned char c : path) {
-        if (c == '%' || c == '#' || c == '?' || c == ' ' || c < 0x20) {
+        if (c == '%' || c == '#' || c == '?' || c == ' ' || c == '|' || c == '"' || c == '<' || c == '>' ||
+            c == '\\' || c == '^' || c == '`' || c == '{' || c == '}' || c < 0x20 || c >= 0x7F) {
             char text[4];
             std::snprintf(text, sizeof(text), "%%%02X", c);
             out += text;
@@ -408,6 +526,136 @@ std::string gltf_uri(const std::string &path) {
         }
     }
     return out;
+}
+
+bool invert_affine_matrix(const float in[16], float out[16]) {
+    double m[16], inv[16];
+    node_matrix(in, m);
+    const bool ok = invert_affine_checked(m, inv);
+    for (int i = 0; i < 16; i++)
+        out[i] = static_cast<float>(inv[i]);
+    return ok;
+}
+
+bool build_gltf_animation(const std::string &name, const std::vector<GltfJoint> &joints,
+                          const std::vector<int32_t> &joint_indices, const std::vector<float> &times,
+                          const std::vector<float> &global_poses, GltfAnimation &out) {
+    out = GltfAnimation();
+    const size_t frames = times.size();
+    const size_t count = joint_indices.size();
+    if (frames == 0 || count == 0 || global_poses.size() < frames * count * 16)
+        return false;
+    const size_t joint_count = joints.size();
+    const std::vector<int32_t> parents = sanitize_parents(joints);
+    /* Map joint index -> slot inside joint_indices (-1 when not driven by this pose array). */
+    std::vector<int32_t> slot_of(joint_count, -1);
+    for (size_t s = 0; s < count; s++) {
+        const int32_t j = joint_indices[s];
+        if (j >= 0 && static_cast<size_t>(j) < joint_count)
+            slot_of[static_cast<size_t>(j)] = static_cast<int32_t>(s);
+    }
+    /* Rest global and local TRS per joint. */
+    std::vector<double> rest_global(joint_count * 16);
+    for (size_t j = 0; j < joint_count; j++)
+        node_matrix(joints[j].matrix, &rest_global[j * 16]);
+    std::vector<double> rest_t(joint_count * 3), rest_q(joint_count * 4), rest_s(joint_count * 3);
+    for (size_t j = 0; j < joint_count; j++) {
+        double local[16];
+        if (parents[j] >= 0) {
+            double inv_p[16];
+            invert_affine(&rest_global[static_cast<size_t>(parents[j]) * 16], inv_p);
+            multiply(inv_p, &rest_global[j * 16], local);
+        } else {
+            std::memcpy(local, &rest_global[j * 16], sizeof(local));
+        }
+        decompose_trs(local, &rest_t[j * 3], &rest_q[j * 4], &rest_s[j * 3]);
+    }
+    out.name = name;
+    out.times = times;
+    for (size_t s = 0; s < count; s++) {
+        const int32_t j = joint_indices[s];
+        if (j < 0 || static_cast<size_t>(j) >= joint_count)
+            continue;
+        const size_t ju = static_cast<size_t>(j);
+        const int32_t p = parents[ju];
+        const int32_t p_slot = p >= 0 ? slot_of[static_cast<size_t>(p)] : -1;
+        std::vector<float> tr(frames * 3), rot(frames * 4), sc(frames * 3);
+        double prev_q[4] = {rest_q[ju * 4], rest_q[ju * 4 + 1], rest_q[ju * 4 + 2], rest_q[ju * 4 + 3]};
+        bool t_diff_rest = false, r_diff_rest = false, s_diff_rest = false;
+        bool t_varies = false, r_varies = false, s_varies = false;
+        for (size_t f = 0; f < frames; f++) {
+            double g[16], local[16];
+            node_matrix(&global_poses[(f * count + s) * 16], g);
+            if (p >= 0) {
+                double pg[16], inv_p[16];
+                if (p_slot >= 0)
+                    node_matrix(&global_poses[(f * count + static_cast<size_t>(p_slot)) * 16], pg);
+                else
+                    std::memcpy(pg, &rest_global[static_cast<size_t>(p) * 16], sizeof(pg));
+                invert_affine(pg, inv_p);
+                multiply(inv_p, g, local);
+            } else {
+                std::memcpy(local, g, sizeof(local));
+            }
+            double t[3], q[4], scv[3];
+            decompose_trs(local, t, q, scv);
+            /* Keep shortest quaternion path across consecutive frames (and from rest on frame 0). */
+            const double dot = prev_q[0] * q[0] + prev_q[1] * q[1] + prev_q[2] * q[2] + prev_q[3] * q[3];
+            if (dot < 0.0) {
+                for (int k = 0; k < 4; k++)
+                    q[k] = -q[k];
+            }
+            for (int k = 0; k < 4; k++)
+                prev_q[k] = q[k];
+            for (int k = 0; k < 3; k++) {
+                tr[f * 3 + static_cast<size_t>(k)] = static_cast<float>(t[k]);
+                sc[f * 3 + static_cast<size_t>(k)] = static_cast<float>(scv[k]);
+                if (std::fabs(t[k] - rest_t[ju * 3 + static_cast<size_t>(k)]) > 1e-4)
+                    t_diff_rest = true;
+                if (std::fabs(scv[k] - rest_s[ju * 3 + static_cast<size_t>(k)]) > 1e-4)
+                    s_diff_rest = true;
+                if (f > 0) {
+                    if (std::fabs(tr[f * 3 + static_cast<size_t>(k)] - tr[static_cast<size_t>(k)]) > 1e-4f)
+                        t_varies = true;
+                    if (std::fabs(sc[f * 3 + static_cast<size_t>(k)] - sc[static_cast<size_t>(k)]) > 1e-4f)
+                        s_varies = true;
+                }
+            }
+            for (int k = 0; k < 4; k++)
+                rot[f * 4 + static_cast<size_t>(k)] = static_cast<float>(q[k]);
+            const double rdot = std::fabs(q[0] * rest_q[ju * 4] + q[1] * rest_q[ju * 4 + 1] +
+                                          q[2] * rest_q[ju * 4 + 2] + q[3] * rest_q[ju * 4 + 3]);
+            if (1.0 - rdot > 1e-6)
+                r_diff_rest = true;
+            if (f > 0) {
+                const double fdot = std::fabs(rot[f * 4] * rot[0] + rot[f * 4 + 1] * rot[1] + rot[f * 4 + 2] * rot[2] +
+                                              rot[f * 4 + 3] * rot[3]);
+                if (1.0 - fdot > 1e-6)
+                    r_varies = true;
+            }
+        }
+        if (!t_diff_rest && !r_diff_rest && !s_diff_rest)
+            continue;
+        GltfAnimationChannel ch;
+        ch.joint = j;
+        if (t_diff_rest) {
+            if (!t_varies)
+                tr.resize(3);
+            ch.translation = std::move(tr);
+        }
+        if (r_diff_rest) {
+            if (!r_varies)
+                rot.resize(4);
+            ch.rotation = std::move(rot);
+        }
+        if (s_diff_rest) {
+            if (!s_varies)
+                sc.resize(3);
+            ch.scale = std::move(sc);
+        }
+        out.channels.push_back(std::move(ch));
+    }
+    return !out.channels.empty();
 }
 
 bool write_model_gltf(const ModelTwin &twin, const ModelGltfDescription &d, const std::string &bin_uri,
@@ -424,18 +672,68 @@ bool write_model_gltf(const ModelTwin &twin, const ModelGltfDescription &d, cons
         error = "the model has more than 65536 joints";
         return false;
     }
+    const std::vector<int32_t> parents = sanitize_parents(d.joints);
+    std::vector<std::vector<uint32_t>> joint_children(joint_count);
+    for (uint32_t j = 0; j < joint_count; j++)
+        if (parents[j] >= 0)
+            joint_children[static_cast<size_t>(parents[j])].push_back(j);
+    std::vector<bool> animated_joint(joint_count, false);
+    for (const GltfAnimation &anim : d.animations)
+        for (const GltfAnimationChannel &ch : anim.channels)
+            if (ch.joint >= 0 && static_cast<uint32_t>(ch.joint) < joint_count)
+                animated_joint[static_cast<size_t>(ch.joint)] = true;
+    std::vector<double> global_rest(static_cast<size_t>(joint_count) * 16);
+    for (uint32_t j = 0; j < joint_count; j++)
+        node_matrix(d.joints[j].matrix, &global_rest[static_cast<size_t>(j) * 16]);
+
     BinWriter w;
     std::string nodes, meshes;
     int node_count = 1, mesh_count = 0;
     std::string children;
     for (uint32_t j = 0; j < joint_count; j++) {
-        double m[16];
-        node_matrix(d.joints[j].matrix, m);
-        float f[16];
-        for (int k = 0; k < 16; k++)
-            f[k] = static_cast<float>(m[k]);
-        nodes += ",{\"name\":" + json_quote(d.joints[j].name) + ",\"matrix\":" + float_list(f, 16) + "}";
-        children += (children.empty() ? "" : ",") + std::to_string(node_count++);
+        double local[16];
+        if (parents[j] >= 0) {
+            double inv_p[16];
+            invert_affine(&global_rest[static_cast<size_t>(parents[j]) * 16], inv_p);
+            multiply(inv_p, &global_rest[static_cast<size_t>(j) * 16], local);
+        } else {
+            std::memcpy(local, &global_rest[static_cast<size_t>(j) * 16], sizeof(local));
+        }
+        std::string node = ",{\"name\":" + json_quote(d.joints[j].name);
+        double t[3], q[4], s[3];
+        const bool clean_trs = decompose_trs(local, t, q, s);
+        if (animated_joint[j] || clean_trs) {
+            if (std::fabs(t[0]) > 1e-7 || std::fabs(t[1]) > 1e-7 || std::fabs(t[2]) > 1e-7) {
+                float tf[3] = {static_cast<float>(t[0]), static_cast<float>(t[1]), static_cast<float>(t[2])};
+                node += ",\"translation\":" + float_list(tf, 3);
+            }
+            if (1.0 - std::fabs(q[3]) > 1e-7 || std::fabs(q[0]) > 1e-7 || std::fabs(q[1]) > 1e-7 ||
+                std::fabs(q[2]) > 1e-7) {
+                float qf[4] = {static_cast<float>(q[0]), static_cast<float>(q[1]), static_cast<float>(q[2]),
+                               static_cast<float>(q[3])};
+                node += ",\"rotation\":" + float_list(qf, 4);
+            }
+            if (std::fabs(s[0] - 1.0) > 1e-6 || std::fabs(s[1] - 1.0) > 1e-6 || std::fabs(s[2] - 1.0) > 1e-6) {
+                float sf[3] = {static_cast<float>(s[0]), static_cast<float>(s[1]), static_cast<float>(s[2])};
+                node += ",\"scale\":" + float_list(sf, 3);
+            }
+        } else {
+            float f[16];
+            for (int k = 0; k < 16; k++)
+                f[k] = static_cast<float>(local[k]);
+            node += ",\"matrix\":" + float_list(f, 16);
+        }
+        if (!joint_children[j].empty()) {
+            node += ",\"children\":[";
+            for (size_t c = 0; c < joint_children[j].size(); c++)
+                node += (c ? "," : "") + std::to_string(joint_children[j][c] + 1);
+            node += "]";
+        }
+        node += "}";
+        nodes += node;
+        if (parents[j] < 0)
+            children += (children.empty() ? "" : ",") + std::to_string(node_count);
+        node_count++;
     }
     /* The materials that blocks drawing both sides use. */
     std::vector<bool> both_sides(twin.materials.size(), false);
@@ -504,14 +802,63 @@ bool write_model_gltf(const ModelTwin &twin, const ModelGltfDescription &d, cons
         std::vector<double> inverse;
         std::string joints;
         for (uint32_t j = 0; j < joint_count; j++) {
-            double m[16], inv[16];
-            node_matrix(d.joints[j].matrix, m);
-            invert_affine(m, inv);
+            double inv[16];
+            if (d.joints[j].has_inverse_bind) {
+                node_matrix(d.joints[j].inverse_bind, inv);
+            } else {
+                invert_affine(&global_rest[static_cast<size_t>(j) * 16], inv);
+            }
             inverse.insert(inverse.end(), inv, inv + 16);
             joints += (j ? "," : "") + std::to_string(j + 1);
         }
         skins = ",\"skins\":[{\"name\":\"skeleton\",\"inverseBindMatrices\":" + std::to_string(w.matrices(inverse)) +
                 ",\"joints\":[" + joints + "]}]";
+    }
+    std::string animations;
+    for (const GltfAnimation &anim : d.animations) {
+        if (anim.times.empty() || anim.channels.empty())
+            continue;
+        int full_time_acc = -1;
+        int single_time_acc = -1;
+        auto time_accessor = [&](size_t count) -> int {
+            if (count == 1 && anim.times.size() > 1) {
+                if (single_time_acc < 0)
+                    single_time_acc = w.floats({anim.times[0]}, 1, "SCALAR", true, 0);
+                return single_time_acc;
+            }
+            if (full_time_acc < 0)
+                full_time_acc = w.floats(anim.times, 1, "SCALAR", true, 0);
+            return full_time_acc;
+        };
+        std::string channels, samplers;
+        int sampler_count = 0;
+        auto add_track = [&](uint32_t node_index, const char *path, const std::vector<float> &values, int components,
+                             const char *type) {
+            if (values.empty())
+                return;
+            const size_t count = values.size() / static_cast<size_t>(components);
+            if (count != 1 && count != anim.times.size())
+                return;
+            const int in_acc = time_accessor(count);
+            const int out_acc = w.floats(values, components, type, false, 0);
+            samplers += (sampler_count ? "," : "") + std::string("{\"input\":") + std::to_string(in_acc) +
+                        ",\"interpolation\":\"LINEAR\",\"output\":" + std::to_string(out_acc) + "}";
+            channels += (sampler_count ? "," : "") + std::string("{\"sampler\":") + std::to_string(sampler_count) +
+                        ",\"target\":{\"node\":" + std::to_string(node_index) + ",\"path\":\"" + path + "\"}}";
+            sampler_count++;
+        };
+        for (const GltfAnimationChannel &ch : anim.channels) {
+            if (ch.joint < 0 || static_cast<uint32_t>(ch.joint) >= joint_count)
+                continue;
+            const uint32_t node_index = static_cast<uint32_t>(ch.joint) + 1;
+            add_track(node_index, "translation", ch.translation, 3, "VEC3");
+            add_track(node_index, "rotation", ch.rotation, 4, "VEC4");
+            add_track(node_index, "scale", ch.scale, 3, "VEC3");
+        }
+        if (sampler_count > 0) {
+            animations += (animations.empty() ? "" : ",") + std::string("{\"name\":") + json_quote(anim.name) +
+                          ",\"channels\":[" + channels + "],\"samplers\":[" + samplers + "]}";
+        }
     }
 
     /* Materials, their pictures and the samplers of their windows. */
@@ -522,8 +869,8 @@ bool write_model_gltf(const ModelTwin &twin, const ModelGltfDescription &d, cons
     for (uint32_t m = 0; m < twin.materials.size(); m++) {
         const ModelTwinMaterial &material = twin.materials[m];
         float color[4];
-        for (int k = 0; k < 4; k++)
-            color[k] = std::min(1.0f, std::max(0.0f, material.color[k] / 128.0f));
+        for (int k = 0; k < 3; k++)
+            color[k] = std::min(1.0f, std::max(0.0f, material.color[k]));
         color[3] = 1.0f;
         std::string pbr = "\"baseColorFactor\":" + float_list(color, 4) + ",\"metallicFactor\":0,\"roughnessFactor\":1";
         const std::string uri = m * 2 < d.images.size() ? d.images[m * 2] : std::string();
@@ -555,8 +902,9 @@ bool write_model_gltf(const ModelTwin &twin, const ModelGltfDescription &d, cons
             pbr += ",\"baseColorTexture\":{\"index\":" + std::to_string(texture->second) + "}";
         }
         std::string reflection = m * 2 + 1 < d.images.size() ? d.images[m * 2 + 1] : std::string();
-        std::string alpha =
-            material.texture.mode != 0 && material.texture.alpha_from_texture ? ",\"alphaMode\":\"MASK\"" : "";
+        std::string alpha = material.texture.mode != 0 && material.texture.alpha_from_texture
+                                ? ",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.25"
+                                : "";
         materials += (m ? "," : "") + std::string("{\"name\":\"") + material_name(m) + "\",\"pbrMetallicRoughness\":{" +
                      pbr + "}" + alpha + (both_sides[m] ? ",\"doubleSided\":true" : "") +
                      ",\"extras\":{\"zohar_material\":" + material_extras(material, m) +
@@ -579,6 +927,8 @@ bool write_model_gltf(const ModelTwin &twin, const ModelGltfDescription &d, cons
     if (mesh_count)
         json += ",\"meshes\":[" + meshes + "]";
     json += skins;
+    if (!animations.empty())
+        json += ",\"animations\":[" + animations + "]";
     if (!twin.materials.empty())
         json += ",\"materials\":[" + materials + "]";
     if (!images.empty())

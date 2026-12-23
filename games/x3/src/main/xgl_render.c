@@ -208,7 +208,7 @@ static void xglRenderSyncWait(void) {
 
     x3_gRenderStateBlock.frame_delta = 0;
     x3_gRenderStateBlock.syncBacklogFull = 0;
-    if (span.num == span.den) {
+    if (span.num == span.den && span.den != 1000000u) {
         zrt_clock_wait_frame(fields, &late);
         if (late > 0)
             x3_gRenderStateBlock.frame_delta = 1;
@@ -836,14 +836,6 @@ static void xglRenderBrightnessDraw(void) {
     x3_frame_layer_end();
 }
 
-/* The finished picture is the picture shown until the next one (X3_FRAME_CAPTURE_SHOWN). */
-static void xglRenderCaptureShown(void) {
-    ZrFrame *frame = x3_frame_current();
-
-    if (frame != 0)
-        zr_target_capture(frame, X3_FRAME_CAPTURE_SHOWN);
-}
-
 /*
  * The render step, in the original's order: the 3D effect records, the models, the glow callback of the screen
  * effects, the final packet callbacks, the models flagged dirty, the text, the global fade, the line blend and the
@@ -895,13 +887,11 @@ static void xglRenderMove(void) {
     if (x3_gRenderStateBlock.scaledDisplayMode != 0) {
         x3_pageKeepLast();
         x3_gsPageKeepLast();
-        xglRenderCaptureShown();
         xglRenderBrightnessDraw();
     } else {
         xglRenderBrightnessDraw();
         x3_pageKeepLast();
         x3_gsPageKeepLast();
-        xglRenderCaptureShown();
     }
     xglRenderSyncWait();
     if (x3_StepDrawTick) {

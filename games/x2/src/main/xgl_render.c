@@ -252,7 +252,7 @@ static void xglRenderSyncMove(void) {
      * Without the wait they would follow the display's refresh or the frame limiter, and run four
      * times too fast at 240 pictures a second. */
     const bool counts = kind != X2_RENDER_PACE_FIELD && span.ticks != 0;
-    if (span.num == span.den) {
+    if (span.num == span.den && span.den != 1000000u) {
         if (kind == X2_RENDER_PACE_FIELD) {
             zrt_clock_wait_span(1, 1, 1, false, &late);
             return;

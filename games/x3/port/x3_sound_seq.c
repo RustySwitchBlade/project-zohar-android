@@ -7,12 +7,14 @@
  * kind, group and item index (seBankRegister numbers the entries from the last one down). No bank of
  * the discs has two entries of the same kind and group.
  *
- * A tone cue item (kind 9): c0, then layers "df TT LL XX" (key record TT of T4 at level LL), or
- * "a0 00 80" for a silent item, and ff at the end. Other bytes between the layers are passed over.
+ * A tone cue item (kind 9): c0, then layers "df TT LL XX" (key record ((XX & 0x0F) << 7) | (TT & 0x7F)
+ * of T4 at level LL & 0x7F on MIDI channel 15, followed by a VLQ wait in ms when (XX & 0x80) == 0),
+ * or "a0 00 80" for a silent item, and ff at the end.
  *
  * A sequence cue item (kind 8) is a program of four-byte words after its head (40 00 01 00, the
  * first byte read as the priority of the cue):
- *   0x80A0xxxx  a parameter word, without an effect that is known
+ *   0x80A00012  stop other running sequence cues on the same bank slot and key-off its sequence voices
+ *   0x80A01900  reset per-MIDI-channel pitch bend to 64 (and apply T0 defaults if not yet initialized)
  *   0x00oooooo  play the event stream at item + o, then go on with the next word
  *   0x91oooooo  play the event stream at item + o, then end (o = 0 ends at once)
  *   0x90oooooo  go on with the word at item + o (the loops of ambient sounds)
@@ -30,7 +32,6 @@
 #include <string.h>
 
 #define ITEM_TONE_START 0xC0
-#define ITEM_TONE_LAYER 0xDF
 #define ITEM_TONE_SILENT 0xA0
 #define ITEM_END 0xFF
 #define KIND_SEQUENCE 8
@@ -42,11 +43,12 @@
 #define WORD_PLAY_END 0x91
 #define WORD_GOTO 0x90
 #define WORD_PARAMETER 0x80
+#define PARAM_STOP_SLOT_SEQ 0x80A00012u
+#define PARAM_RESET_BEND 0x80A01900u
 
 #define CC_DATA_ENTRY 6
 #define CC_VOLUME 7
 #define CC_PAN 10
-#define CC_EXPRESSION 11
 #define CC_RPN_LSB 100
 #define CC_RPN_MSB 101
 #define CC_ALL_SOUND_OFF 120
@@ -83,6 +85,25 @@ void x3_snd_midi_defaults(X3SndChannel *ch) {
     }
 }
 
+static void apply_t0_defaults(X3SndChannel *ch) {
+    const X3SndBankSlot *s;
+    int m;
+
+    if (ch->t0_applied || ch->slot >= X3_SND_BANK_SLOTS)
+        return;
+    s = &x3_snd.slots[ch->slot];
+    if (!s->loaded)
+        return;
+    for (m = 0; m < X3_SND_MIDI_CHANNELS; m++) {
+        uint8_t prog = s->midi_program[m];
+        int sample_slot;
+
+        if (prog != 0xFF && x3_snd_bank_program(ch->slot, prog, &sample_slot) != NULL)
+            ch->midi[m].program = prog;
+    }
+    ch->t0_applied = true;
+}
+
 bool x3_snd_cue_prepare(int channel) {
     X3SndChannel *ch = &x3_snd.channels[channel];
     const X3SndBankSlot *s = &x3_snd.slots[ch->slot];
@@ -113,34 +134,6 @@ bool x3_snd_cue_prepare(int channel) {
     return ch->item < s->table_size;
 }
 
-/* ---- Tone cues ---- */
-
-static void tone_cue_start(int channel) {
-    X3SndChannel *ch = &x3_snd.channels[channel];
-    const X3SndBankSlot *s = &x3_snd.slots[ch->slot];
-    const uint8_t *b = s->table;
-    uint32_t at = ch->item;
-    uint32_t end = s->table_size;
-
-    if (at >= end || b[at] != ITEM_TONE_START)
-        return;
-    at++;
-    while (at < end && b[at] != ITEM_END) {
-        if (b[at] == ITEM_TONE_LAYER && at + 4 <= end) {
-            int key = b[at + 1];
-
-            if (key < s->key_count)
-                x3_snd_voice_start(channel, 0, X3_SND_REFERENCE_NOTE, b[at + 2] & 0x7F, ch->slot, ch->slot,
-                                   &s->keys[key], false);
-            at += 4;
-        } else if (b[at] == ITEM_TONE_SILENT) {
-            break;
-        } else {
-            at++;
-        }
-    }
-}
-
 /* ---- Event streams ---- */
 
 static bool read_wait(const uint8_t *b, uint32_t end, uint32_t *at, uint32_t *value) {
@@ -160,6 +153,97 @@ static bool read_wait(const uint8_t *b, uint32_t end, uint32_t *at, uint32_t *va
         }
     }
     return false;
+}
+
+/* Plays one event of a kind-9 tone cue stream (0xDF TT LL XX, 0xA0 silent/delay, 0xFF end).
+ * Returns false at the end of the item. */
+static bool tone_stream_event(int channel) {
+    X3SndChannel *ch = &x3_snd.channels[channel];
+    const X3SndBankSlot *s = &x3_snd.slots[ch->slot];
+    const uint8_t *b = s->table;
+    uint32_t end = s->table_size;
+    uint8_t status;
+
+    if (ch->stream >= end)
+        return false;
+    status = b[ch->stream];
+    if (status & 0x80) {
+        ch->stream++;
+    } else {
+        status = ch->running_status;
+        if (!(status & 0x80))
+            return false;
+    }
+    if (status == ITEM_END)
+        return false;
+    ch->running_status = status;
+    if ((status & 0xF0) == 0xD0) {
+        uint8_t tt;
+        uint8_t ll;
+        uint8_t xx;
+        int key;
+        int level;
+
+        if (ch->stream + 3 > end)
+            return false;
+        tt = b[ch->stream++];
+        ll = b[ch->stream++];
+        xx = b[ch->stream++];
+        key = ((xx & 0x0F) << 7) | (tt & 0x7F);
+        level = ll & 0x7F;
+        if (key < s->key_count)
+            x3_snd_voice_start(channel, 15, X3_SND_REFERENCE_NOTE, level, ch->slot, ch->slot, &s->keys[key], false,
+                               key);
+        if ((xx & 0x80) == 0) {
+            uint32_t ms;
+
+            if (!read_wait(b, end, &ch->stream, &ms))
+                return false;
+            ch->event_ms += ms;
+        }
+        return true;
+    }
+    if (status == ITEM_TONE_SILENT) {
+        uint8_t d1;
+
+        if (ch->stream + 2 > end || (b[ch->stream] & 0x80) != 0)
+            return false;
+        ch->stream++;
+        d1 = b[ch->stream++];
+        if ((d1 & 0x80) == 0) {
+            uint32_t ms;
+
+            if (!read_wait(b, end, &ch->stream, &ms))
+                return false;
+            ch->event_ms += ms;
+        }
+        return true;
+    }
+    {
+        int count = (status & 0xF0) == 0xC0 || (status & 0xF0) == 0xE0 ? 1 : 2;
+        bool wait = true;
+        int i;
+
+        for (i = 0; i < count; i++) {
+            uint8_t d;
+
+            if (ch->stream >= end)
+                return false;
+            d = b[ch->stream++];
+            if (d & 0x80) {
+                wait = false;
+                break;
+            }
+        }
+        if (wait) {
+            uint32_t ms;
+
+            if (!read_wait(b, end, &ch->stream, &ms))
+                return false;
+            ch->event_ms += ms;
+        }
+    }
+    return true;
 }
 
 /* Silences a voice at once: its volume goes to 0 and it is released. */
@@ -183,10 +267,6 @@ static void control_change(int channel, int midi, int controller, int value) {
         break;
     case CC_PAN:
         m->pan = (uint8_t)value;
-        x3_snd_channel_levels(channel, midi);
-        break;
-    case CC_EXPRESSION:
-        m->expression = (uint8_t)value;
         x3_snd_channel_levels(channel, midi);
         break;
     case CC_RPN_LSB: m->parameter_lsb = (uint8_t)value; break;
@@ -224,13 +304,15 @@ static void note_on(int channel, int midi, int note, int velocity) {
     const X3SndTone *tone;
     int sample_slot;
 
-    /* A new note cuts the same note of the same stream channel. */
-    x3_snd_voice_note_off(channel, midi, note);
-    if (velocity == 0)
+    /* SNDFI.IRX 0x6844..0x6888: velocity 0 is Note Off; velocity > 0 starts a new voice without
+     * cutting existing voices of the same note. */
+    if (velocity == 0) {
+        x3_snd_voice_note_off(channel, midi, note);
         return;
+    }
     tone = x3_snd_bank_program(ch->slot, ch->midi[midi].program, &sample_slot);
     if (tone != NULL)
-        x3_snd_voice_start(channel, midi, note, velocity, ch->slot, sample_slot, tone, true);
+        x3_snd_voice_start(channel, midi, note, velocity, ch->slot, sample_slot, tone, true, 0);
 }
 
 /* Plays one event. Returns false at the end of the stream. */
@@ -274,7 +356,14 @@ static bool stream_event(int channel) {
     case 0x80: x3_snd_voice_note_off(channel, midi, data[0]); break;
     case 0x90: note_on(channel, midi, data[0], data[1]); break;
     case 0xB0: control_change(channel, midi, data[0], data[1]); break;
-    case 0xC0: ch->midi[midi].program = (uint8_t)data[0]; break;
+    case 0xC0: {
+        int sample_slot;
+
+        /* SNDFI.IRX 0x7ac8..0x7ad4: ignore out-of-range / unused program changes. */
+        if (x3_snd_bank_program(ch->slot, data[0], &sample_slot) != NULL)
+            ch->midi[midi].program = (uint8_t)data[0];
+        break;
+    }
     case 0xE0:
         ch->midi[midi].bend = (uint8_t)data[0];
         x3_snd_channel_pitch(channel, midi);
@@ -311,9 +400,12 @@ static void program_run(int channel) {
         uint32_t word;
 
         if (ch->stream_active) {
+            bool ok;
+
             if (ch->event_ms > ch->clock_ms)
                 return;
-            if (stream_event(channel))
+            ok = ch->kind == KIND_TONE ? tone_stream_event(channel) : stream_event(channel);
+            if (ok)
                 continue;
             ch->stream_active = false;
             if (ch->end_after_stream)
@@ -338,7 +430,29 @@ static void program_run(int channel) {
                 stream_begin(ch, ch->item + WORD_OFFSET(word), true);
             break;
         case WORD_GOTO: ch->word = ch->item + WORD_OFFSET(word); break;
-        case WORD_PARAMETER: break;
+        case WORD_PARAMETER:
+            if (word == PARAM_STOP_SLOT_SEQ) {
+                int other;
+
+                for (other = 1; other < X3_SND_CHANNELS; other++) {
+                    X3SndChannel *c = &x3_snd.channels[other];
+
+                    if (other != channel && c->running && c->kind == KIND_SEQUENCE && c->slot == ch->slot) {
+                        c->running = false;
+                        c->stream_active = false;
+                    }
+                }
+                x3_snd_slot_seq_key_off(ch->slot);
+            } else if (word == PARAM_RESET_BEND) {
+                int m;
+
+                for (m = 0; m < X3_SND_MIDI_CHANNELS; m++) {
+                    ch->midi[m].bend = 64;
+                    x3_snd_channel_pitch(channel, m);
+                }
+                apply_t0_defaults(ch);
+            }
+            break;
         default: ch->running = false; break;
         }
     }
@@ -350,14 +464,20 @@ void x3_snd_cue_start(int channel) {
 
     ch->running = false;
     ch->stream_active = false;
+    ch->t0_applied = false;
     x3_snd_midi_defaults(ch);
     if (ch->kind == KIND_TONE) {
+        if (ch->item >= bank_size(ch) || b[ch->item] != ITEM_TONE_START)
+            return;
         ch->priority = 64;
-        tone_cue_start(channel);
+        ch->running = true;
+        stream_begin(ch, ch->item + 1, true);
+        program_run(channel);
         return;
     }
     if (ch->kind != KIND_SEQUENCE || ch->item + 4 > bank_size(ch))
         return;
+    apply_t0_defaults(ch);
     /* The first byte of the head as the priority of the cue: 0x40 in every item. Assumption until
      * compared with the original's sound. */
     ch->priority = b[ch->item] & 0x7F;

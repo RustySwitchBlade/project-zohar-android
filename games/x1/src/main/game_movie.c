@@ -27,6 +27,9 @@
 #include "x1_movie.h"
 #include "x1_text.h"
 
+#include <stdlib.h>
+#include <string.h>
+
 #define MOVIE_FLAG_SKIP_ALL 0x10000000
 #define PAD_BUTTON_SKIP PAD_TRIANGLE
 #define PAD_BUTTON_REPLAY PAD_CIRCLE
@@ -84,7 +87,7 @@ extern void x1_xglRenderClearDepth(void);
 extern void x1_PartyTimePauseStart(void);
 static char *caption_nextline(char *x1_cursor);
 static char *caption_getparam(char *x1_cursor, int *time, char *out);
-static void caption_convert(char *text);
+static void caption_convert(char *text, int size);
 
 const char x1_movieCaptionControl[] =
     /* Text: {effect 3}{style 3}{line height 13}{char width 8}{spacing 0,0} */
@@ -163,32 +166,27 @@ static void movie_skip(int *mode) {
     }
 }
 
-/* Skips line breaks and ';' markers after a caption entry and returns the start of the next line. */
+/* Skips line breaks and ';' comment lines and returns the start of the next line. */
 static char *caption_nextline(char *x1_cursor) {
-    char character;
-
-    do {
-        if (*x1_cursor != '\r' && *x1_cursor != '\n') {
-            if (*x1_cursor != ';') {
-                break;
-            }
+    for (;;) {
+        if (*x1_cursor == '\r' || *x1_cursor == '\n') {
             x1_cursor++;
+            continue;
         }
-        for (;;) {
-            character = *x1_cursor++;
-            if (character == '\r' || character == '\n') {
-                if (*x1_cursor != '\r' && *x1_cursor != '\n' && *x1_cursor != ';') {
-                    break;
-                }
+        if (*x1_cursor == ';') {
+            while (*x1_cursor != 0 && *x1_cursor != '\r' && *x1_cursor != '\n') {
+                x1_cursor++;
             }
+            continue;
         }
-    } while (0);
+        break;
+    }
     return x1_cursor;
 }
 
 /*
- * Reads one caption entry: an optional time stamp (minutes:seconds:frames, or minutes and
- * seconds), then the text up to CR, LF or a backslash, which starts a further line.
+ * Reads one caption entry: an optional time stamp (minutes:seconds:frames, minutes and seconds,
+ * or frames), then the text up to CR, LF or a backslash, which starts a further line.
  * The text goes to out after a two-byte header; *time gets the stamp in frames, or -1.
  * Returns the start of the next entry.
  */
@@ -198,6 +196,7 @@ static char *caption_getparam(char *x1_cursor, int *time, char *out) {
     int value;
     int scaled;
     int width;
+    int half;
     char ch;
     char *text;
 
@@ -207,21 +206,38 @@ static char *caption_getparam(char *x1_cursor, int *time, char *out) {
         for (;;) {
             value = 0;
             while ((unsigned)((unsigned char)caption_peek(x1_cursor) - '0') < 10) {
-                value = value * 10 + *x1_cursor++ - '0';
-            }
-            frames += value;
-            if (*x1_cursor == ':') {
-                colons++;
-                scaled = frames * 15;
-                frames = scaled * 2;
-                if (colons == 1) {
-                    frames = scaled * 4;
+                if (value < 65535) {
+                    value = value * 10 + *x1_cursor - '0';
                 }
                 x1_cursor++;
             }
-            if (*x1_cursor == ' ' || *x1_cursor == '\t') {
+            if (frames < 65535) {
+                frames += value;
+                if (frames > 65535) {
+                    frames = 65535;
+                }
+            }
+            if (*x1_cursor == ':') {
+                colons++;
+                if (frames < 65535) {
+                    scaled = frames * 15;
+                    frames = scaled * 2;
+                    if (colons == 1) {
+                        frames = scaled * 4;
+                    }
+                    if (frames > 65535) {
+                        frames = 65535;
+                    }
+                }
+                x1_cursor++;
+                continue;
+            }
+            if (*x1_cursor == ' ' || *x1_cursor == '\t' || *x1_cursor == '\r' || *x1_cursor == '\n' ||
+                *x1_cursor == 0) {
                 break;
             }
+            /* Skip any unexpected character inside a timestamp so malformed input cannot hang. */
+            x1_cursor++;
         }
         while (*x1_cursor == ' ' || *x1_cursor == '\t') {
             x1_cursor++;
@@ -229,16 +245,28 @@ static char *caption_getparam(char *x1_cursor, int *time, char *out) {
         for (;;) {
             out += 2;
             text = out;
-            ch = *x1_cursor++;
-            while (ch != '\\' && ch != '\r' && ch != '\n') {
-                *out++ = ch;
-                ch = *x1_cursor++;
+            while (*x1_cursor != 0 && *x1_cursor != '\\' && *x1_cursor != '\r' && *x1_cursor != '\n') {
+                *out++ = *x1_cursor++;
             }
             *out = 0;
             width = x1_xglFontGetStringWidth(text);
+            half = width / 2;
+            if (half < 0) {
+                half = 0;
+            } else if (half > 254) {
+                half = 254;
+            }
             text[-2] = 1;
-            text[-1] = ~(width / 2);
+            text[-1] = (char)~half;
+            ch = *x1_cursor;
             if (ch != '\\') {
+                if (ch == '\r' || ch == '\n') {
+                    x1_cursor++;
+                }
+                break;
+            }
+            x1_cursor++;
+            if (*x1_cursor == 0) {
                 break;
             }
             x1_cursor++;
@@ -253,26 +281,160 @@ static char *caption_getparam(char *x1_cursor, int *time, char *out) {
     return caption_nextline(x1_cursor);
 }
 
-/* Converts a caption file in place: each entry gets its time stamp before its text, and the list ends at the first
- * entry without one. */
-static void caption_convert(char *text) {
+/* Converts a caption file into the runtime format in text: each entry gets its time stamp before
+ * its text, and the list ends at the first entry without one. Parses from a NUL-terminated copy
+ * of size bytes so sector-aligned files never overrun and short headers cannot overwrite unread
+ * source bytes. */
+static void caption_convert(char *text, int size) {
+    char *copy;
     char *src;
+    char *dst;
     int time;
 
-    src = text;
-    x1_xglFontGetStringWidth(x1_movieCaptionControl);
-    if (*text == ';') {
-        src = caption_nextline(text);
+    if (size <= 0) {
+        text[0] = 0;
+        text[1] = (char)0xFF;
+        text[2] = (char)0xFF;
+        text[3] = 0;
+        return;
     }
-    *text++ = 0;
+    copy = (char *)malloc((size_t)size + 1);
+    if (copy == 0) {
+        text[0] = 0;
+        text[1] = (char)0xFF;
+        text[2] = (char)0xFF;
+        text[3] = 0;
+        return;
+    }
+    memcpy(copy, text, (size_t)size);
+    copy[size] = 0;
+    x1_xglFontGetStringWidth(x1_movieCaptionControl);
+    src = caption_nextline(copy);
+    dst = text;
+    *dst++ = 0;
     do {
-        src = caption_getparam(src, &time, text + 2);
-        text[0] = time;
-        text[1] = time >> 8;
-        text += 2;
-        while (*text++ != 0) {
+        src = caption_getparam(src, &time, dst + 2);
+        if (time >= 65535) {
+            time = -1;
+            dst[2] = 0;
+        }
+        dst[0] = (char)time;
+        dst[1] = (char)(time >> 8);
+        dst += 2;
+        while (*dst++ != 0) {
         }
     } while (time >= 0);
+    free(copy);
+}
+
+/* Counts visible lines and finds the widest line (in console pixels) in a converted caption entry
+ * ({0x01, ~half} text [\n {0x01, ~half} text ...]). Returns 0 when empty or whitespace-only. */
+static int caption_visible_lines(const char *text, int *max_half_out) {
+    const unsigned char *p = (const unsigned char *)text;
+    int lines = 0;
+    int has_visible = 0;
+    int max_half = 0;
+
+    if (max_half_out != 0)
+        *max_half_out = 0;
+    if (p == 0 || *p == 0)
+        return 0;
+    for (;;) {
+        int half = 0;
+        if (p[0] == 1 && p[1] != 0) {
+            half = (int)(unsigned char)(~p[1]);
+            if (half > max_half)
+                max_half = half;
+            p += 2;
+        }
+        lines++;
+        while (*p != 0 && *p != '\n') {
+            if (*p > ' ')
+                has_visible = 1;
+            p++;
+        }
+        if (*p == 0)
+            break;
+        p++;
+    }
+    if (max_half_out != 0)
+        *max_half_out = max_half;
+    return has_visible ? lines : 0;
+}
+
+extern void x1_nmlModelDirectDraw(int mode, void (*draw)(void *user), void *user);
+
+typedef struct CaptionBandDraw {
+    int left_x;
+    int right_x;
+    int core_top;
+    int core_bottom;
+    int fade_x;
+    int fade_y;
+    int opacity_pct;
+} CaptionBandDraw;
+
+static CaptionBandDraw captionBandDraw;
+
+static void caption_band_emit(void *user) {
+    const CaptionBandDraw *band = (const CaptionBandDraw *)user;
+    x1_movie_draw_caption_band(band->left_x, band->right_x, band->core_top, band->core_bottom, band->fade_x,
+                               band->fade_y, band->opacity_pct);
+}
+
+/* Draws the active cutscene caption; when mod.toml enables caption_background, places a centered
+ * soft-edged dark band over the NTSC-U burnt-in subtitle zone (Y 345..396) and vertically centers
+ * the caption lines inside it. */
+static void caption_draw(const char *text) {
+    int opacity;
+    int lines;
+    int max_half;
+    int half_core;
+    int core_top;
+    int core_bottom;
+    int cap_y;
+
+    if (text == 0)
+        return;
+    opacity = x1_movie_caption_background();
+    if (opacity <= 0) {
+        x1_xglFontPrint(MOVIE_CAPTION_X, MOVIE_CAPTION_Y, MOVIE_TEXT_WHITE, x1_movieCaptionControl);
+        x1_xglFontPrintDirect((char *)text);
+        return;
+    }
+    lines = caption_visible_lines(text, &max_half);
+    if (lines <= 0)
+        return;
+    /* Cover the NTSC-U burnt-in subtitle title-safe span (368 px wide, x = 72..440) and widen if
+     * the replacement caption line itself is wider. */
+    half_core = max_half + 10;
+    if (half_core < 184)
+        half_core = 184;
+    if (half_core > 240)
+        half_core = 240;
+    if (lines == 1) {
+        core_top = 345;
+        core_bottom = 394;
+        cap_y = 358;
+    } else if (lines == 2) {
+        core_top = 345;
+        core_bottom = 394;
+        cap_y = 345;
+    } else {
+        core_top = 326;
+        core_bottom = 402;
+        cap_y = 330;
+    }
+    captionBandDraw.left_x = 256 - half_core;
+    captionBandDraw.right_x = 256 + half_core;
+    captionBandDraw.core_top = core_top;
+    captionBandDraw.core_bottom = core_bottom;
+    captionBandDraw.fade_x = 32;
+    captionBandDraw.fade_y = 12;
+    captionBandDraw.opacity_pct = opacity;
+    x1_nmlModelDirectDraw(5, caption_band_emit, &captionBandDraw);
+    x1_xglFontPrint(MOVIE_CAPTION_X, cap_y, MOVIE_TEXT_WHITE, x1_movieCaptionControl);
+    x1_xglFontPrintDirect((char *)text);
 }
 
 /* Plays the movie name with its caption track. Handles pause (START), skip and replay, and the skip-all combo. */
@@ -329,12 +491,12 @@ void x1_GameMpeg2Play(char *name, int mode) {
                     }
                 }
             }
-            /* Read the caption file into text and convert it in place; a failed read leaves size 0. */
+            /* Read the caption file into text and convert it; a failed or empty read leaves size 0. */
             size = x1_xglCdReadFile(text, text, 0, 0);
-            if (size < 0) {
+            if (size <= 0) {
                 size = 0;
             } else {
-                caption_convert(text);
+                caption_convert(text, size);
             }
             x1_xglMpeg2InfoInit2(&mpeg, text + ((size + 63) & ~63), MOVIE_MPEG_CD_RING_SIZE);
             if (size == 0) {
@@ -356,8 +518,7 @@ void x1_GameMpeg2Play(char *name, int mode) {
                             fraction += pieces[0].dt + (count > 1 ? pieces[1].dt : 0.0f);
                             x1_xglMpeg2Show(&mpeg, fraction);
                             if (text != 0) {
-                                x1_xglFontPrint(MOVIE_CAPTION_X, MOVIE_CAPTION_Y, MOVIE_TEXT_WHITE, x1_movieCaptionControl);
-                                x1_xglFontPrintDirect(text);
+                                caption_draw(text);
                             }
                             x1_xglSleepFrame();
                             continue;
@@ -375,8 +536,7 @@ void x1_GameMpeg2Play(char *name, int mode) {
                         if (time >= 0 && mpeg.mpeg.frameCount >= time) {
                             text = (char *)(x1_cursor + 2);
                         }
-                        x1_xglFontPrint(MOVIE_CAPTION_X, MOVIE_CAPTION_Y, MOVIE_TEXT_WHITE, x1_movieCaptionControl);
-                        x1_xglFontPrintDirect(text);
+                        caption_draw(text);
                     }
                     if (status < 0) {
                         x1_xglRenderCopyDisp2Draw();

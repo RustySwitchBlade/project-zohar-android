@@ -16,7 +16,7 @@
 
 ZOHAR_EXTERN_C_BEGIN
 
-enum { Z_EXIT_QUIT = 0, Z_EXIT_TO_LAUNCHER = 1, Z_EXIT_ERROR = 2 };
+enum { Z_EXIT_QUIT = 0, Z_EXIT_TO_LAUNCHER = 1, Z_EXIT_ERROR = 2, Z_EXIT_TO_DESKTOP = 3 };
 
 typedef struct ZGameDiscSpec {
     const char *label;         /* neutral label, for example "disc 1" */
@@ -95,6 +95,9 @@ typedef struct ZGameConvertJob {
     /* Converts a disc of the game that is not complete (ZGameDiscIdentity.complete) as far as its
      * archives can be read: for an expert's study of a damaged or reworked disc. */
     bool skip_checks;
+    /* The zstd level of the packs written, 0 for the converter's own (3). Higher levels make smaller
+     * packs at the same reading speed and a slower conversion. */
+    int compression_level;
     /* Called on the converting thread, between files. Both may be null. A stop request leaves
      * what was written for the next run to continue from. */
     void (*progress)(void *user, const ZGameConvertProgress *progress);
@@ -338,6 +341,18 @@ typedef struct ZGameModding {
                         void (*file)(void *user, const char *key, const void *data, size_t size),
                         void (*problem)(void *user, int cell, const char *text), void *user, char *error,
                         size_t error_size);
+    /* Optional companion files that the game probes at runtime even when absent from the base
+     * packs (e.g. Episode I movie captions data\movie\mpeg2\<name>.cap beside <name>.pss).
+     * Returns true when path is a valid game file location given the mounted base files. May be null. */
+    bool (*accept_file)(ZfsSystem *files, const char *path);
+    /* Optional content validator for raw whole files in a mod (called by zmod check on accepted
+     * files). When the validator normalizes the content (e.g. raw UTF-8 converted to the game's
+     * font encoding), it writes the converted bytes through replace (if non-null) and puts a
+     * warning message in note (if non-null). Returns Z_OK when valid, or a negative ZError with a
+     * reason in error. May be null. */
+    int (*check_file)(ZfsSystem *files, const char *path, const void *data, size_t size,
+                      void (*replace)(void *user, const void *data, size_t size), void *user, char *note,
+                      size_t note_size, char *error, size_t error_size);
 } ZGameModding;
 
 /* The outcome of a field quick heal (ZGameRunArgs.quick_heal_notice). */
@@ -353,6 +368,52 @@ enum {
     ZGAME_QUICK_HEAL_ITEMS_FIRST = 0,
     ZGAME_QUICK_HEAL_SKILLS_FIRST = 1,
 };
+
+enum {
+    ZGAME_QUICK_HEAL_PREVIEW_MAX_ITEMS = 16,
+    ZGAME_QUICK_HEAL_PREVIEW_MAX_SKILLS = 16,
+    ZGAME_QUICK_HEAL_PREVIEW_MAX_MEMBERS = 16,
+    ZGAME_QUICK_HEAL_NAME_SIZE = 64,
+};
+
+typedef struct ZGameQuickHealItemPreview {
+    char name[ZGAME_QUICK_HEAL_NAME_SIZE];
+    int used;
+    int stock_before;
+    int stock_after;
+} ZGameQuickHealItemPreview;
+
+typedef struct ZGameQuickHealSkillPreview {
+    char caster[ZGAME_QUICK_HEAL_NAME_SIZE];
+    char name[ZGAME_QUICK_HEAL_NAME_SIZE];
+    int casts;
+    int ep_cost;
+    int caster_ep_before;
+    int caster_ep_after;
+} ZGameQuickHealSkillPreview;
+
+typedef struct ZGameQuickHealMemberPreview {
+    char name[ZGAME_QUICK_HEAL_NAME_SIZE];
+    int hp_before;
+    int hp_after;
+    int max_hp;
+} ZGameQuickHealMemberPreview;
+
+/* Dry-run preview of a field quick heal, with game-localized item, skill, and character names. */
+typedef struct ZGameQuickHealPreview {
+    int outcome;  /* ZGAME_QUICK_HEAL_* */
+    int priority; /* ZGAME_QUICK_HEAL_ITEMS_FIRST or ZGAME_QUICK_HEAL_SKILLS_FIRST */
+    int items_used;
+    int skills_used;
+    int ep_spent;
+    int hp_restored;
+    int item_count;
+    ZGameQuickHealItemPreview items[ZGAME_QUICK_HEAL_PREVIEW_MAX_ITEMS];
+    int skill_count;
+    ZGameQuickHealSkillPreview skills[ZGAME_QUICK_HEAL_PREVIEW_MAX_SKILLS];
+    int member_count;
+    ZGameQuickHealMemberPreview members[ZGAME_QUICK_HEAL_PREVIEW_MAX_MEMBERS];
+} ZGameQuickHealPreview;
 
 typedef struct ZGameRunArgs {
     ZfsSystem *files; /* the game's packs are mounted */
@@ -411,6 +472,25 @@ typedef struct ZGameRunArgs {
      * which keys the game's saves, or null when the program could not tell (the game then takes
      * the program its code follows). */
     const char *program;
+    /* Whether quick heal should show a native in-game confirmation dialog before spending items/EP
+     * (the setting field.quick_heal_confirm). Null defaults to false. */
+    bool (*quick_heal_confirm_on)(void *user);
+    /* Reports a detailed quick-heal outcome (including item and skill names) for the top-right
+     * notice when field.quick_heal_notice is on. May be null (falls back to quick_heal_notice). */
+    void (*quick_heal_notice_detail)(void *user, const ZGameQuickHealPreview *preview);
+    /* Whether pressing Confirm while dialogue text is revealing immediately finishes the current
+     * page (the setting field.fast_text). Called with service_user, from the game's threads. Null
+     * defaults to false. */
+    bool (*fast_text_on)(void *user);
+    /* Whether an active mod disabled the games' built-in font shadow and outline passes
+     * (mod.toml: font_shadow = false). False keeps the original shadow and outline passes. */
+    bool disable_font_shadow;
+    /* Extra horizontal margin in console pixels (0..4) added on each side of proportional glyph
+     * quads (clamped to the glyph's cell) without changing cursor advance (mod.toml: font_margin). */
+    int font_margin;
+    /* Opacity percentage (0..100, 0 = off) for a soft-edged dark background band behind Episode I
+     * cutscene .cap captions, centered over the NTSC-U burnt-in subtitle area (mod.toml: caption_background). */
+    int caption_background;
 } ZGameRunArgs;
 
 /* The picture additions of ZGameModule.picture_additions. */
@@ -418,6 +498,36 @@ enum {
     ZGAME_PICTURE_REFLECTIONS = 1u << 0, /* zr_frame_reflections: video.reflections */
     ZGAME_PICTURE_GLOW = 1u << 1,        /* zr_frame_glow: video.glow */
 };
+
+/* An original disc that RetroAchievements knows: the variant of the game's catalog
+ * (ZGameDataIdentity.variant), the disc's place among the game's discs from 0, and the fingerprint
+ * RetroAchievements gives a PlayStation 2 disc (the MD5 of the boot program's name and contents), in
+ * lower-case hex. */
+typedef struct ZGameAchievementDisc {
+    const char *variant;
+    int disc;
+    const char *hash;
+} ZGameAchievementDisc;
+
+/* What the achievements of RetroAchievements need of a game (app/achievements). Their sets were made
+ * for the original console and test values at its addresses, so the game answers for them. */
+typedef struct ZGameAchievements {
+    const ZGameAchievementDisc *discs;
+    int disc_count;
+    /* Copies size bytes from the original console's memory at address, as the original would hold
+     * them there now, and returns how many it copied: fewer than size, or 0, where the game keeps no
+     * such value, which turns off every achievement that reads it. Main thread, at the program's turn,
+     * while the game's threads wait. */
+    uint32_t (*read)(uint32_t address, uint8_t *buffer, uint32_t size);
+    /* The frames so far that the clock counts no logic frame for, or NULL: a screen that runs at
+     * the field rate, which the sets still have to see (Episode II's battle results). */
+    uint64_t (*screen_frames)(void);
+    /* Called before the set reads for a frame, or NULL: for a value that holds for one whole frame. */
+    void (*new_frame)(void);
+    /* Whether the title screen is up, or NULL. Each time it comes up the sets are reset, as with a
+     * reset of the console: what an ended play left in memory earns nothing. */
+    int (*at_title)(void);
+} ZGameAchievements;
 
 typedef struct ZGameModule {
     const char *id;    /* "x1" */
@@ -483,6 +593,8 @@ typedef struct ZGameModule {
     /* The program's picture additions that need calls of the game's own (ZGAME_PICTURE_). While the
      * game runs, the settings lists leave out the options of the others, which would do nothing. */
     unsigned picture_additions;
+    /* RetroAchievements. Null for a game without them. */
+    const ZGameAchievements *achievements;
 } ZGameModule;
 
 ZOHAR_EXTERN_C_END

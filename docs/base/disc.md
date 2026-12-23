@@ -17,10 +17,10 @@ The three games were released on DVD. A DVD is a sequence of 2048-byte sectors (
 | Plain image (`.iso`) | `ISO` | A valid primary volume descriptor at sector 16 | Read as 2048-byte sectors |
 | CSO version 1 | `CSO` | The magic `CISO` | A block-compressed image used by emulators. Blocks are deflate data or stored plain |
 | ZSO | `ZSO` | The magic `ZISO` | The same container as CSO with LZ4 blocks |
-| CHD | `CHD` | The magic `MComprHD` | The compressed format of a widely used emulator family, read with libchdr. Only DVD images with 2048-byte units are accepted |
+| CHD | `CHD` | The magic `MComprHD` | The compressed format of a widely used emulator family, read with libchdr. Accepts DVD CHDs (`createdvd`, 2048-byte units), flat sector-aligned CHDs, and CD-format CHDs (`createcd`, 2448-byte frames with a data track such as `MODE1`, `MODE1_RAW` or `MODE2_RAW`) |
 | A folder | `FOLDER` | The path is a directory | The disc's files copied to the host as they are |
 
-Formats outside this list are refused. A CHD of a CD, whose units are 2448-byte raw frames, and a CSO of version 2, which mixes LZ4 and deflate blocks, are refused with `Z_ERROR_UNSUPPORTED`. A plain image of raw CD frames is not read either: a plain image is always taken as 2048-byte sectors. The module does not mount images in the operating system and does not read optical drives directly. A user with a drive makes an image or copies the files first.
+Formats outside this list are refused. A CD CHD whose first track is not a data track (such as audio) and a CSO of version 2, which mixes LZ4 and deflate blocks, are refused with `Z_ERROR_UNSUPPORTED`. A plain image of raw CD frames is not read either: a plain image is always taken as 2048-byte sectors. The module does not mount images in the operating system and does not read optical drives directly. A user with a drive makes an image or copies the files first.
 
 ## Opening a disc
 
@@ -64,7 +64,7 @@ CSO and ZSO share one container: a 24-byte header (total size, block size, versi
 
 The reader checks the header before it trusts it: a block size that is a multiple of 2048 up to 1 MiB, an alignment shift up to 16, a nonzero total size and at most 2^26 blocks. It keeps the last decoded block in memory. A block that fails to decode gives `Z_ERROR_CORRUPT` instead of wrong data.
 
-CHD images are read through libchdr, which handles the format's own compression. The reader accepts only images whose units are 2048 bytes, which is how DVD images are stored in CHD.
+CHD images are read through libchdr, which handles the format's own compression (including LZMA, Deflate, Huffman, FLAC and Zstandard, and their CD variants). The reader accepts DVD CHDs (`chdman createdvd`, 2048-byte units), flat sector-aligned CHDs (such as 512-byte HD units or older v3/v4 images), and CD-format CHDs (`chdman createcd`, 2448-byte frames) whose first track is a data track (`MODE1`, `MODE2_FORM1`, `MODE1_RAW`, `MODE2_RAW`, `MODE2`, `MODE2_FORM_MIX`), stripping the per-frame header/subcode padding and any verbatim pregap to expose 2048-byte sectors.
 
 ## Things to know before changing it
 

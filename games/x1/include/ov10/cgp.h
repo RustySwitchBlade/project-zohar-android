@@ -670,10 +670,11 @@ extern void x1_xglSoundEffectParamDirect(int sound, int volume, int pan);
  * until ov10/card_view_proc.c passes model pointers instead of addresses (lines 209, 219, 229,
  * 595, 621); every caller must pass the model's data pointer.
  */
-extern void x1_nmlModelEntry();
+struct NmlModel;
+extern void x1_nmlModelEntry(struct NmlModel *model);
 extern void x1_nmlModelSetPlace(Matrix4 *place);
 extern void x1_nmlModelSetTexture(const char *texture);
-extern void x1_nmlModelEntryCard();
+extern void x1_nmlModelEntryCard(struct NmlModel *model);
 
 extern float x1_Player1Color[4][4];
 extern float x1_Player2Color[4][4];

@@ -1,6 +1,6 @@
 # Models
 
-Every 3D model of both games is extracted as a glTF 2.0 file, the common format that Blender and most 3D programs open: the characters, the places, the objects and the models used in effects. You can reshape a model, move its vertices, add or delete triangles and repaint its vertex colours. The skeleton and the animations stay the game's.
+Every 3D model of all three games is extracted as a glTF 2.0 file, the common format that Blender and most 3D programs open: the characters, the places, the objects and the models used in effects. You can reshape a model, move its vertices, add or delete triangles and repaint its vertex colours. Skinned models include their real hierarchical skeleton and, where paired motion packs exist, their animations so you can pose the character and test skin weights in Blender; on import, the skeleton and the animations stay the game's.
 
 [← Back to Modding](README.md)
 
@@ -41,7 +41,7 @@ A model is made of numbered parts called blocks. Each block is one object in the
 | Add a new object, a block the model does not have | No: the game addresses the blocks by their numbers |
 | Add, rename or reorder joints | No: the game's animations drive the joints by their place |
 | Add a material, or change any other value of a material | No |
-| Animations, poses | Not in the file: the game uses its animation data |
+| Animations, poses | Ignored on import: exported read-only for previewing and testing skin weights in Blender; the game uses its own animation data |
 
 A vertex colour of 0.5 (128 of 255) is full brightness on the console, the PlayStation 2. Higher values brighten the texture, lower ones darken it.
 

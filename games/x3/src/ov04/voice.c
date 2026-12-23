@@ -191,23 +191,40 @@ int x3_voicePlay(s16 actorIndex, s16 bank, int track) {
     case 5: voice = track; break;
     }
     if (bank >= 0 && bank < VOICE_LIMITED_BANKS) {
-        if (x3_gVoiceStartCounts[voice - VOICE_START_COUNT_BASE] >= VOICE_START_LIMIT) {
+        s32 countIndex = voice - VOICE_START_COUNT_BASE;
+
+        /* PORT: guard x3_gVoiceStartCounts bounds against out-of-range voice/track values. */
+        if (countIndex < 0 || countIndex >= VOICE_START_COUNTS) {
             return -1;
         }
-        x3_gVoiceStartCounts[voice - VOICE_START_COUNT_BASE]++;
+        if (x3_gVoiceStartCounts[countIndex] >= VOICE_START_LIMIT) {
+            return -1;
+        }
+        x3_gVoiceStartCounts[countIndex]++;
     }
     if (voice == -1) {
         return -1;
     }
-    if (bank == 0) {
-        if (VOICE_CHANNEL_OF_TRACK(track) != 0) {
-            if (x3_gMovingActorSlots.slots[actorIndex].soundHandles[VOICE_CHANNEL_OF_TRACK(track)] > 0) {
-                x3_soundIdVoicesReset(x3_gMovingActorSlots.slots[actorIndex].soundHandles[VOICE_CHANNEL_OF_TRACK(track)]);
+    /* PORT: guard actorIndex and VOICE_CHANNEL_OF_TRACK(track) so Sound Test (actorIndex == -1)
+     * and out-of-range tracks never read or write out of bounds, and clear recycled voice handles
+     * from other actors using the actual voiceChannel (or by handle when not stored on a slot). */
+    if (bank == 0 && actorIndex >= 0 && actorIndex < MOVING_ACTOR_SLOT_COUNT &&
+        track + 1 >= 0 && track + 1 < (s32)(sizeof(x3_gVoiceChannelTable) / sizeof(x3_gVoiceChannelTable[0]))) {
+        s16 voiceChannel = VOICE_CHANNEL_OF_TRACK(track);
+
+        if (voiceChannel >= 0 && voiceChannel < ACTOR_SOUND_CHANNELS) {
+            if (voiceChannel != 0) {
+                if (x3_gMovingActorSlots.slots[actorIndex].soundHandles[voiceChannel] > 0) {
+                    x3_soundIdVoicesReset(x3_gMovingActorSlots.slots[actorIndex].soundHandles[voiceChannel]);
+                }
             }
+            x3_gMovingActorSlots.slots[actorIndex].soundHandles[voiceChannel] = voiceHandle =
+                x3_seVoiceStartDriver(voice);
+            x3_actorSoundReleaseChannel(actorIndex, voiceChannel);
+        } else {
+            voiceHandle = x3_seVoiceStartDriver(voice);
+            x3_actorSoundReleaseHandle(voiceHandle);
         }
-        x3_gMovingActorSlots.slots[actorIndex].soundHandles[VOICE_CHANNEL_OF_TRACK(track)] = voiceHandle =
-            x3_seVoiceStartDriver(voice);
-        x3_actorSoundReleaseChannel(actorIndex, track - 1);
     } else {
         voiceHandle = x3_seVoiceStartDriver(voice);
         x3_actorSoundReleaseHandle(voiceHandle);
@@ -223,6 +240,9 @@ void x3_actorSoundReleaseChannel(s16 actorIndex, s16 channel) {
     s32 i;
     s32 j;
 
+    if (actorIndex < 0 || actorIndex >= MOVING_ACTOR_SLOT_COUNT || channel < 0 || channel >= ACTOR_SOUND_CHANNELS) {
+        return;
+    }
     ownerSlot = &x3_gMovingActorSlots.slots[actorIndex];
     actor = x3_gMovingActorSlots.slots;
     for (i = 0; i < MOVING_ACTOR_SLOT_COUNT; i++, actor++) {
@@ -272,12 +292,15 @@ void x3_actorVoicePlay(s16 actorIndex, s16 sound) {
     s32 i;
     s32 j;
 
+    if (actorIndex < 0 || actorIndex >= MOVING_ACTOR_SLOT_COUNT) {
+        return;
+    }
     actor = &x3_gMovingActorSlots.slots[actorIndex];
     voice = -1;
     if (x3_gScreenModeControlStorage.modeBits & SCREEN_MODE_TITLE_DEMO) {
         return;
     }
-    if (actor->id < 0) {
+    if (actor->id < 0 || actor->id >= ACTOR_SOUND_ROWS || sound < 0 || sound >= ACTOR_SOUND_COUNT) {
         return;
     }
     switch (actor->id) {
@@ -286,13 +309,13 @@ void x3_actorVoicePlay(s16 actorIndex, s16 sound) {
     case 2: voice = sound + VOICE_KIND_BASE_2; break;
     case 3: voice = sound + VOICE_KIND_BASE_3; break;
     }
+    if (voice == -1) {
+        return;
+    }
     if (x3_gActorSoundStartCounts[actor->id][sound] >= VOICE_START_LIMIT) {
         return;
     }
     x3_gActorSoundStartCounts[actor->id][sound]++;
-    if (voice == -1) {
-        return;
-    }
     if (actor->voiceHandle != -1) {
         x3_soundIdVoicesReset(actor->voiceHandle);
     }

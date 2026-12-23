@@ -1061,10 +1061,14 @@ int x2_cfeCmdSetEndFrame(SbThread *handle) {
 }
 
 void x2_cfeSoundSlotStartWait(const char *file, int id) {
+    int status;
+
     x2_soundSlotSetPause(id, 1);
     x2_soundSlotSetVolume(id, -1, 0);
     x2_adxSetSlotFile(id, file);
-    while (x2_soundSlotStatus(id) != 3) {
+    /* PORT: wait only while priming (DECINFO=1 / PREP=2) so a missing or refused ADX stream
+     * (ERROR=6 / STOP=0 / -1) cannot deadlock the cutscene. */
+    while ((status = x2_soundSlotStatus(id)) == 1 || status == 2) {
         x2_xglSleep();
     }
 }

@@ -123,6 +123,7 @@ struct TextureTwinView {
  * to load the forms of a set that only that game has. */
 class TextureSetSource {
   public:
+    explicit TextureSetSource(size_t word_count = TextureMemory::kTextureAreaWords);
     struct Upload {
         uint32_t block;        /* destination, in blocks from the set's load address */
         uint32_t buffer_width; /* in units of 64 pixels */
@@ -145,12 +146,14 @@ class TextureSetSource {
     void default_windows(std::vector<TextureWindow> &windows, std::vector<uint32_t> &flags) const;
 
   protected:
-    /* Empties the memory and the lists before a load. */
-    void reset();
+    /* Empties the memory and the lists before a load. When word_count is non-zero and differs
+     * from the current memory size, resizes the memory. */
+    void reset(size_t word_count = 0);
     /* Notes that the set wrote the block of a word of the memory. */
     void mark(uint32_t word);
     TextureMemory memory_;
     std::vector<uint8_t> written_; /* one per block */
+    std::vector<uint32_t> dirty_blocks_;
     std::vector<Upload> uploads_;
     uint8_t key_[16] = {};
 };

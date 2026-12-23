@@ -612,8 +612,9 @@ int sound_import_forms(const std::string &path, const uint8_t *data, size_t size
     std::map<std::string, const ZGameFormFile *> wavs;
     for (int i = 0; i < count; i++) {
         const std::string name = forms[i].name ? forms[i].name : "";
-        if (ends_with(lower_text(name), ".wav"))
-            wavs[name] = &forms[i];
+        const std::string lower = lower_text(name);
+        if (ends_with(lower, ".wav"))
+            wavs[lower] = &forms[i];
     }
     if (wavs.empty() || !data)
         return Z_ERROR_UNSUPPORTED;

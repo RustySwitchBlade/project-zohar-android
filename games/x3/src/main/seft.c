@@ -1,3 +1,4 @@
+#include <math.h>
 #include "common.h"
 #include "x3_original_defect.h"
 #include "shared.h"
@@ -204,6 +205,8 @@ extern SefLinkedContext x3_sefRequestKeyBlock;
 /* PORT: the records of what the pictures between two logic frames show (see sefShowBegin). */
 static void sefShowForgetPoint(int handle);
 static void sefShowForgetRecord(int index);
+static void sefShowForgetEntries(void);
+static void sefShowForgetProbeViews(void);
 
 /* Clears the particle allocator state and the request key block, then fills the free-slot ring with 0..passCount-1. */
 void x3_sevInitPtAllocator(void) {
@@ -217,6 +220,8 @@ void x3_sevInitPtAllocator(void) {
         x3_sefPtFreeSlots[i] = i;
         sefShowForgetPoint(i);
     }
+    sefShowForgetEntries();
+    sefShowForgetProbeViews();
 }
 
 /* Takes the next free slot index from the sefPtFreeSlots ring (head side); returns -1 when the ring is empty. */
@@ -1440,7 +1445,7 @@ void x3_sefLoadLineParameters(SefLineData *line) {
     SefCpuBlockInt(0x2A4) = (flags1 & 0x1000) && line->partKeys != 0;
     SefCpuBlockInt(0x2A8) = line->packets[0].resourceKind != 4 || SefCpuBlockInt(0x290) != 0;
     SefCpuBlockInt(0x2AC) = (line->driftWords.words[1] | line->driftWords.words[0]) != 0;
-    SefCpuBlockInt(0x2B0) = ((unsigned int)line->inUse & 0x80010000u) == 0x80010000u;
+    SefCpuBlockInt(0x2B0) = ((unsigned int)line->inUse & 0x8001u) == 0x8001u;
     SefCpuBlockInt(0x2B4) = flags1 & 0x20000;
     SefCpuBlockInt(0x2B8) = line->constantKeys & 1;
     SefCpuBlockInt(0x2BC) = line->constantKeys & 2;
@@ -1874,7 +1879,7 @@ void x3_sefInitLine(SefLineData *line, s32 startTime, s32 startFrame, SefLineScr
     heightValue = lineScript->floorHeight;
     collisionValue = lineScript->bouncePercent;
     dropFlag = lineScript->dropFlag;
-    x3_sefMemZero(line, 0x8B0);
+    x3_sefMemZero(line, (int)sizeof(*line));
     x3_sefMemFillWords(line->pointHandles, -1, sizeof(line->pointHandles));
     line->cursor = 0;
     line->link = lineLink;
@@ -2200,45 +2205,7 @@ int x3_sefAnalyzeAnim(SefLineData *animObject) {
     return packetCount;
 }
 
-/* The request of an alter effect (sdvAllocAlter): the shape of sdv.c's SdvAlterRequest. The actors of the record are
- * at +0x10 and the point's model image, the anchor, at +0x18. */
-typedef struct SefEffectRequest {
-    u64 tex0[2];
-    struct XenoActor **actors;
-    u8 rgba[4];
-    const void *sef;
-    s16 owner;
-    s16 unk_1E;
-    s32 unk_20;
-    f32 ring;
-    s32 unk_28;
-    f32 spread;
-    f32 life;
-    f32 f34;
-    f32 f38;
-    f32 minD;
-    s16 parts[2];
-    s16 maxS;
-    s16 shrink;
-    s16 blend;
-    s16 imgc;
-    s16 mode;
-    s16 unk_4E;
-    s16 layer;
-    s16 rec;
-    s16 follow;
-    s16 frames;
-    s16 unk_58;
-    s16 unk_5A;
-    s16 unk_5C;
-    s16 unk_5E;
-    f32 f60;
-    s16 unk_64;
-    s16 unk_66;
-} SefEffectRequest;
-
 s32 x3_sefFindSearchKey(const SefSearchOwner *owner, s32 key);
-int x3_sdvAllocAlter(SefEffectRequest *request, const void *specialTag, int partArg);
 f32 x3_sefGetEntryScale(const struct XenoActor *id);
 
 extern SefEffectRecord *x3_sefEffectRecords;
@@ -2247,7 +2214,7 @@ extern SefEffectRecord *x3_sefEffectRecords;
    stores the advanced cursor. When the first event part is 0x141, one request is queued per existing part 0x101 and up.
  */
 void x3_sefQueueEffectEvents(s16 time, u8 *cursor, const SqEv *events, const void *sef, s32 recIndex, s32 owner) {
-    SefEffectRequest req;
+    SdvAlterRequest req;
     s32 eventIndex;
     s32 partIndex;
 
@@ -2278,10 +2245,10 @@ void x3_sefQueueEffectEvents(s16 time, u8 *cursor, const SqEv *events, const voi
         req.life = events[eventIndex].life;
         req.parts[0] = events[eventIndex].parts[0];
         req.parts[1] = events[eventIndex].parts[1];
-        req.owner = owner;
-        req.sef = sef;
-        req.maxS = events[eventIndex].maxS > 64 ? 64 : events[eventIndex].maxS;
-        req.shrink = events[eventIndex].shrink;
+        req.anchor.point = (short)owner;
+        req.anchor.part = sef;
+        req.maxSamples = events[eventIndex].maxS > 64 ? 64 : events[eventIndex].maxS;
+        req.shrink = (unsigned short)events[eventIndex].shrink;
         req.mode = events[eventIndex].mode & 0xF;
         req.follow = events[eventIndex].mode >> 4;
         req.blend = events[eventIndex].blend;
@@ -2289,28 +2256,28 @@ void x3_sefQueueEffectEvents(s16 time, u8 *cursor, const SqEv *events, const voi
         req.rgba[1] = events[eventIndex].rgba[1];
         req.rgba[2] = events[eventIndex].rgba[2];
         req.rgba[3] = events[eventIndex].rgba[3];
-        req.spread = events[eventIndex].spread;
-        req.ring = events[eventIndex].ring;
-        req.layer = layer;
-        req.rec = recIndex;
-        req.frames = events[eventIndex].k2c;
-        req.unk_58 = events[eventIndex].k2e;
-        req.f34 = events[eventIndex].f24;
-        req.unk_5A = events[eventIndex].k30;
-        req.f38 = events[eventIndex].f28;
-        req.unk_5C = events[eventIndex].k32;
-        req.minD = events[eventIndex].k34 * 0.001f;
-        req.unk_64 = events[eventIndex].k36;
-        req.f60 = events[eventIndex].f38 * 0.01f;
+        req.imageFrames = events[eventIndex].spread;
+        req.length = events[eventIndex].ring;
+        req.layer = (short)layer;
+        req.owner = (short)recIndex;
+        req.spread = events[eventIndex].k2c;
+        req.spin = (unsigned short)events[eventIndex].k2e;
+        req.ringSpacing = events[eventIndex].f24;
+        req.timeBase = events[eventIndex].k30;
+        req.height = events[eventIndex].f28;
+        req.timeStep = events[eventIndex].k32;
+        req.minDelta = events[eventIndex].k34 * 0.001f;
+        req.driftMode = (unsigned short)events[eventIndex].k36;
+        req.drift = events[eventIndex].f38 * 0.01f;
         if (spFlagBit13) {
             if (events[eventIndex].parts[0] & 0x100) {
-                req.f60 *= x3_sefGetEntryScale(rec->actors[0]);
+                req.drift *= x3_sefGetEntryScale(rec->actors[0]);
             } else if (events[eventIndex].parts[0] & 0x200) {
-                req.f60 *= x3_sefGetEntryScale(rec->actors[1]);
+                req.drift *= x3_sefGetEntryScale(rec->actors[1]);
             }
         }
-        if (req.follow != 0 && req.maxS > 32) {
-            req.maxS = 32;
+        if (req.follow != 0 && req.maxSamples > 32) {
+            req.maxSamples = 32;
         }
         for (partIndex = 0; partIndex < 2; partIndex++) {
             imageId = events[eventIndex].img[partIndex][0];
@@ -2324,9 +2291,9 @@ void x3_sefQueueEffectEvents(s16 time, u8 *cursor, const SqEv *events, const voi
                 palette = x3_svGetImageListItem(layer, paletteId);
                 if (image != 0 && palette != 0) {
                     psm = image->bitsPerPixel == 8 ? SEF_GS_PSMT8 : SEF_GS_PSMT4;
-                    req.tex0[req.imgc] = sefImageTexWord(image, palette, psm);
-                    req.imgc++;
-                    req.layer = layer;
+                    req.tex0[req.imageCount] = sefImageTexWord(image, palette, psm);
+                    req.imageCount++;
+                    req.layer = (short)layer;
                 }
             }
         }
@@ -3907,6 +3874,7 @@ int x3_sefCameraSelectIsLinked(void) {
 }
 
 int x3_sefCopyProbeView(Matrix4 *destination, const XenoActor *source);
+static int sefShowCopyProbeView(Matrix4 *destination, const XenoActor *source, const Matrix4 *view, int linked);
 
 /* Copies the probe view of an actor into destination: its second joint matrix when the camera select is 2 and the
  * actor has joint matrices, else its local matrix. Returns 1 when linked. */
@@ -3921,7 +3889,9 @@ int x3_sefCopyProbeView(Matrix4 *destination, const XenoActor *source) {
         found = 1;
     }
     if (destination != 0) {
-        memcpy(destination, view, sizeof(Matrix4));
+        if (!sefShowCopyProbeView(destination, source, view, found)) {
+            memcpy(destination, view, sizeof(Matrix4));
+        }
     }
     return found;
 }
@@ -4811,6 +4781,360 @@ static unsigned long long sefShowLogic = SEF_SHOW_NONE;
 static int sefShowDepth;
 static int sefShowPutDone;
 
+/*
+ * PORT: actor probe entries (x3_sefEffectEntryTable) and probe views (x3_sefCopyProbeView) between two logic frames.
+ * Matched by actor owner rather than entry index so spawning/releasing effects never pairs two different actors.
+ */
+#define SEF_SHOW_ENTRY_COUNT 24
+#define SEF_SHOW_PROBE_POINTS 51
+#define SEF_SHOW_PROBE_CUT 24.0f
+#define SEF_SHOW_PROBE_VIEW_COUNT 64
+#define SEF_SHOW_PROBE_VIEW_CUT 8.0f
+
+typedef struct SefShowEntrySnapshot {
+    const struct XenoActor *owner;
+    float matrices[SEF_SHOW_PROBE_POINTS][4][4];
+    Vector4 cameraPoints[SEF_SHOW_PROBE_POINTS];
+    Vector4 localPoints[SEF_SHOW_PROBE_POINTS];
+    float move[SEF_SHOW_PROBE_POINTS];
+    unsigned char valid[SEF_SHOW_PROBE_POINTS];
+    unsigned char paired[SEF_SHOW_PROBE_POINTS];
+    unsigned char putMask[SEF_SHOW_PROBE_POINTS];
+    int beforeIndex;
+    unsigned char put;
+} SefShowEntrySnapshot;
+
+typedef struct SefShowProbeView {
+    const XenoActor *actor;
+    int linked;
+    Matrix4 matrix;
+    float move;
+    int beforeIndex;
+    unsigned char paired;
+} SefShowProbeView;
+
+static SefShowEntrySnapshot sefShowEntryBanks[2][SEF_SHOW_ENTRY_COUNT];
+static int sefShowEntryBankCount[2];
+static unsigned long long sefShowEntryBankLogic[2] = {SEF_SHOW_NONE, SEF_SHOW_NONE};
+static int sefShowEntryBank;
+
+static SefShowProbeView sefShowProbeViewBanks[2][SEF_SHOW_PROBE_VIEW_COUNT];
+static int sefShowProbeViewBankCount[2];
+static unsigned long long sefShowProbeViewBankLogic[2] = {SEF_SHOW_NONE, SEF_SHOW_NONE};
+static int sefShowProbeViewBank;
+
+static float sefShowDistance3(const float a[4], const float b[4]) {
+    float dx = a[0] - b[0];
+    float dy = a[1] - b[1];
+    float dz = a[2] - b[2];
+
+    return zgs_console_sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+static void sefShowForgetEntries(void) {
+    sefShowEntryBankCount[0] = 0;
+    sefShowEntryBankCount[1] = 0;
+    sefShowEntryBankLogic[0] = SEF_SHOW_NONE;
+    sefShowEntryBankLogic[1] = SEF_SHOW_NONE;
+}
+
+static void sefShowForgetProbeViews(void) {
+    sefShowProbeViewBankCount[0] = 0;
+    sefShowProbeViewBankCount[1] = 0;
+    sefShowProbeViewBankLogic[0] = SEF_SHOW_NONE;
+    sefShowProbeViewBankLogic[1] = SEF_SHOW_NONE;
+}
+
+static void sefShowEntriesKeep(unsigned long long logic) {
+    const int prevBank = sefShowEntryBank;
+    const int curBank = prevBank ^ 1;
+    const int follows = sefShowEntryBankLogic[prevBank] != SEF_SHOW_NONE && sefShowEntryBankLogic[prevBank] + 1 == logic;
+    int count = x3_sefEffectEntryTable.effectEntryCount;
+    int i;
+    int j;
+    int p;
+
+    if (count < 0) {
+        count = 0;
+    } else if (count > SEF_SHOW_ENTRY_COUNT) {
+        count = SEF_SHOW_ENTRY_COUNT;
+    }
+    sefShowEntryBank = curBank;
+    sefShowEntryBankLogic[curBank] = logic;
+    sefShowEntryBankCount[curBank] = count;
+    for (i = 0; i < count; i++) {
+        const SefEntry *entry = &x3_sefEffectEntryTable.effectEntries[i];
+        SefShowEntrySnapshot *cur = &sefShowEntryBanks[curBank][i];
+
+        cur->owner = entry->owner;
+        cur->beforeIndex = -1;
+        cur->put = 0;
+        memset(cur->putMask, 0, sizeof(cur->putMask));
+        if (entry->owner == 0) {
+            memset(cur->valid, 0, sizeof(cur->valid));
+            memset(cur->paired, 0, sizeof(cur->paired));
+            continue;
+        }
+        memcpy(cur->matrices, entry->matrices, sizeof(cur->matrices));
+        memcpy(cur->cameraPoints, entry->cameraPoints, sizeof(cur->cameraPoints));
+        memcpy(cur->localPoints, entry->localPoints, sizeof(cur->localPoints));
+        for (p = 0; p < SEF_SHOW_PROBE_POINTS; p++) {
+            cur->valid[p] = (unsigned char)(entry->pointFlags[p] & 1);
+            cur->paired[p] = 0;
+            cur->move[p] = 0.0f;
+        }
+        if (!follows) {
+            continue;
+        }
+        for (j = 0; j < sefShowEntryBankCount[prevBank]; j++) {
+            if (sefShowEntryBanks[prevBank][j].owner == entry->owner) {
+                const SefShowEntrySnapshot *prev = &sefShowEntryBanks[prevBank][j];
+
+                cur->beforeIndex = j;
+                for (p = 0; p < SEF_SHOW_PROBE_POINTS; p++) {
+                    if (prev->valid[p] && cur->valid[p]) {
+                        float move = sefShowDistance3(prev->matrices[p][3], cur->matrices[p][3]);
+                        const float last = prev->paired[p] ? prev->move[p] : 0.0f;
+
+                        if (prev->cameraPoints[p].w != 0.0f && cur->cameraPoints[p].w != 0.0f) {
+                            const float prevCam[4] = {prev->cameraPoints[p].x, prev->cameraPoints[p].y,
+                                                      prev->cameraPoints[p].z, prev->cameraPoints[p].w};
+                            const float curCam[4] = {cur->cameraPoints[p].x, cur->cameraPoints[p].y,
+                                                     cur->cameraPoints[p].z, cur->cameraPoints[p].w};
+                            const float camMove = sefShowDistance3(prevCam, curCam);
+
+                            if (camMove > move) {
+                                move = camMove;
+                            }
+                        }
+                        if (move <= 2.0f * last + SEF_SHOW_PROBE_CUT) {
+                            cur->paired[p] = 1;
+                            cur->move[p] = move;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+static void sefShowEntriesPut(unsigned long long logic, float r) {
+    const int curBank = sefShowEntryBank;
+    const int prevBank = curBank ^ 1;
+    int count;
+    int i;
+    int p;
+
+    if (!(r < 1.0f) || sefShowEntryBankLogic[curBank] != logic) {
+        return;
+    }
+    count = x3_sefEffectEntryTable.effectEntryCount;
+    if (count > sefShowEntryBankCount[curBank]) {
+        count = sefShowEntryBankCount[curBank];
+    }
+    for (i = 0; i < count; i++) {
+        SefEntry *entry = &x3_sefEffectEntryTable.effectEntries[i];
+        SefShowEntrySnapshot *cur = &sefShowEntryBanks[curBank][i];
+        const SefShowEntrySnapshot *prev;
+
+        cur->put = 0;
+        if (entry->owner == 0 || entry->owner != cur->owner || cur->beforeIndex < 0) {
+            continue;
+        }
+        prev = &sefShowEntryBanks[prevBank][cur->beforeIndex];
+        for (p = 0; p < SEF_SHOW_PROBE_POINTS; p++) {
+            unsigned char mask = 0;
+
+            if (!cur->paired[p]) {
+                cur->putMask[p] = 0;
+                continue;
+            }
+            if (memcmp(entry->matrices[p], cur->matrices[p], sizeof(Matrix4)) == 0 &&
+                memcmp(prev->matrices[p], cur->matrices[p], sizeof(Matrix4)) != 0) {
+                x3_XenoActorStepMatrixAt(entry->matrices[p], prev->matrices[p], cur->matrices[p], r);
+                mask |= 1;
+            }
+            if (prev->cameraPoints[p].w != 0.0f && cur->cameraPoints[p].w != 0.0f &&
+                memcmp(&entry->cameraPoints[p], &cur->cameraPoints[p], sizeof(Vector4)) == 0 &&
+                memcmp(&prev->cameraPoints[p], &cur->cameraPoints[p], sizeof(float) * 3) != 0) {
+                entry->cameraPoints[p].x =
+                    prev->cameraPoints[p].x + (cur->cameraPoints[p].x - prev->cameraPoints[p].x) * r;
+                entry->cameraPoints[p].y =
+                    prev->cameraPoints[p].y + (cur->cameraPoints[p].y - prev->cameraPoints[p].y) * r;
+                entry->cameraPoints[p].z =
+                    prev->cameraPoints[p].z + (cur->cameraPoints[p].z - prev->cameraPoints[p].z) * r;
+                entry->cameraPoints[p].w = cur->cameraPoints[p].w;
+                mask |= 2;
+            }
+            if (memcmp(&entry->localPoints[p], &cur->localPoints[p], sizeof(Vector4)) == 0 &&
+                memcmp(&prev->localPoints[p], &cur->localPoints[p], sizeof(float) * 3) != 0) {
+                entry->localPoints[p].x =
+                    prev->localPoints[p].x + (cur->localPoints[p].x - prev->localPoints[p].x) * r;
+                entry->localPoints[p].y =
+                    prev->localPoints[p].y + (cur->localPoints[p].y - prev->localPoints[p].y) * r;
+                entry->localPoints[p].z =
+                    prev->localPoints[p].z + (cur->localPoints[p].z - prev->localPoints[p].z) * r;
+                entry->localPoints[p].w = cur->localPoints[p].w;
+                mask |= 4;
+            }
+            cur->putMask[p] = mask;
+            if (mask != 0) {
+                cur->put = 1;
+            }
+        }
+    }
+}
+
+static void sefShowEntriesTake(void) {
+    const int curBank = sefShowEntryBank;
+    int count = x3_sefEffectEntryTable.effectEntryCount;
+    int i;
+    int p;
+
+    if (count > sefShowEntryBankCount[curBank]) {
+        count = sefShowEntryBankCount[curBank];
+    }
+    for (i = 0; i < count; i++) {
+        SefEntry *entry = &x3_sefEffectEntryTable.effectEntries[i];
+        SefShowEntrySnapshot *cur = &sefShowEntryBanks[curBank][i];
+
+        if (!cur->put) {
+            continue;
+        }
+        cur->put = 0;
+        if (entry->owner != cur->owner) {
+            memset(cur->putMask, 0, sizeof(cur->putMask));
+            continue;
+        }
+        for (p = 0; p < SEF_SHOW_PROBE_POINTS; p++) {
+            const unsigned char mask = cur->putMask[p];
+
+            if (mask == 0) {
+                continue;
+            }
+            cur->putMask[p] = 0;
+            if (mask & 1) {
+                memcpy(entry->matrices[p], cur->matrices[p], sizeof(Matrix4));
+            }
+            if (mask & 2) {
+                entry->cameraPoints[p] = cur->cameraPoints[p];
+            }
+            if (mask & 4) {
+                entry->localPoints[p] = cur->localPoints[p];
+            }
+        }
+    }
+}
+
+static void sefShowProbeViewCollect(const XenoActor *actor, int curBank, int prevBank, int follows) {
+    int linked;
+    const Matrix4 *view;
+    SefShowProbeView *slot;
+    int i;
+
+    if (actor == 0) {
+        return;
+    }
+    linked = (x3_sefCameraSelectIsLinked() != 0 && actor->jointMatrices != 0) ? 1 : 0;
+    view = linked ? (const Matrix4 *)actor->jointMatrices[1].m : (const Matrix4 *)actor->localMatrix;
+    for (i = 0; i < sefShowProbeViewBankCount[curBank]; i++) {
+        if (sefShowProbeViewBanks[curBank][i].actor == actor && sefShowProbeViewBanks[curBank][i].linked == linked) {
+            return;
+        }
+    }
+    if (sefShowProbeViewBankCount[curBank] >= SEF_SHOW_PROBE_VIEW_COUNT) {
+        return;
+    }
+    slot = &sefShowProbeViewBanks[curBank][sefShowProbeViewBankCount[curBank]++];
+    slot->actor = actor;
+    slot->linked = linked;
+    memcpy(slot->matrix, view, sizeof(Matrix4));
+    slot->beforeIndex = -1;
+    slot->paired = 0;
+    slot->move = 0.0f;
+    if (!follows) {
+        return;
+    }
+    for (i = 0; i < sefShowProbeViewBankCount[prevBank]; i++) {
+        const SefShowProbeView *prev = &sefShowProbeViewBanks[prevBank][i];
+
+        if (prev->actor == actor && prev->linked == linked) {
+            const float move = sefShowDistance3(prev->matrix[3], slot->matrix[3]);
+            const float last = prev->paired ? prev->move : 0.0f;
+
+            if (move <= 2.0f * last + SEF_SHOW_PROBE_VIEW_CUT) {
+                slot->beforeIndex = i;
+                slot->paired = 1;
+                slot->move = move;
+            }
+            break;
+        }
+    }
+}
+
+static void sefShowProbeViewsKeep(unsigned long long logic, int recordCount) {
+    const int prevBank = sefShowProbeViewBank;
+    const int curBank = prevBank ^ 1;
+    const int follows =
+        sefShowProbeViewBankLogic[prevBank] != SEF_SHOW_NONE && sefShowProbeViewBankLogic[prevBank] + 1 == logic;
+    int entryCount = x3_sefEffectEntryTable.effectEntryCount;
+    int i;
+    int a;
+
+    if (entryCount < 0) {
+        entryCount = 0;
+    } else if (entryCount > SEF_SHOW_ENTRY_COUNT) {
+        entryCount = SEF_SHOW_ENTRY_COUNT;
+    }
+    sefShowProbeViewBank = curBank;
+    sefShowProbeViewBankLogic[curBank] = logic;
+    sefShowProbeViewBankCount[curBank] = 0;
+    for (i = 0; i < recordCount; i++) {
+        if (x3_sefEffectRecords[i].inUse == 0) {
+            continue;
+        }
+        for (a = 0; a < 6; a++) {
+            sefShowProbeViewCollect(x3_sefEffectRecords[i].actors[a], curBank, prevBank, follows);
+        }
+    }
+    for (i = 0; i < entryCount; i++) {
+        sefShowProbeViewCollect(x3_sefEffectEntryTable.effectEntries[i].owner, curBank, prevBank, follows);
+    }
+}
+
+static int sefShowCopyProbeView(Matrix4 *destination, const XenoActor *source, const Matrix4 *view, int linked) {
+    const int curBank = sefShowProbeViewBank;
+    const int prevBank = curBank ^ 1;
+    const int count = sefShowProbeViewBankCount[curBank];
+    float r;
+    int i;
+
+    if (!sefShowPutDone || sefShowProbeViewBankLogic[curBank] != sefShowLogic) {
+        return 0;
+    }
+    r = x3_StepShown;
+    if (!(r < 1.0f)) {
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        const SefShowProbeView *cur = &sefShowProbeViewBanks[curBank][i];
+
+        if (cur->actor == source && cur->linked == linked) {
+            if (cur->paired && cur->beforeIndex >= 0 && memcmp(cur->matrix, view, sizeof(Matrix4)) == 0) {
+                const SefShowProbeView *prev = &sefShowProbeViewBanks[prevBank][cur->beforeIndex];
+
+                if (memcmp(prev->matrix, cur->matrix, sizeof(Matrix4)) != 0) {
+                    x3_XenoActorStepMatrixAt(*destination, prev->matrix, cur->matrix, r);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
 /* Bitwise equality: a value counts as untouched only when it holds the very value written. */
 static int sefShowSame(float a, float b) {
     u32 bitsA;
@@ -4945,6 +5269,8 @@ static void sefShowKeepAll(unsigned long long logic) {
         for (i = 0; i < SEF_EFFECT_RECORD_POOL_COUNT; i++) {
             x3_sefShowForget(&sefShowRecords[i]);
         }
+        sefShowForgetEntries();
+        sefShowForgetProbeViews();
     }
     for (i = 0; i < SEF_PT_POOL_COUNT; i++) {
         sefShowPointValues(&x3_sefPtAllocatorState->points[i], values);
@@ -4958,6 +5284,8 @@ static void sefShowKeepAll(unsigned long long logic) {
         sefShowRecordValues(&x3_sefEffectRecords[i], values);
         x3_sefShowKeep(&sefShowRecords[i], values, SEF_SHOW_RECORD_VALUES, logic);
     }
+    sefShowEntriesKeep(logic);
+    sefShowProbeViewsKeep(logic, count);
     x3_sefGroupShowKeep(logic);
     x3_sdvShowKeep(logic);
 }
@@ -4996,6 +5324,7 @@ static void sefShowBegin(void) {
             x3_sefShowPut(&sefShowRecords[i], values, SEF_SHOW_RECORD_VALUES, r);
         }
     }
+    sefShowEntriesPut(logic, r);
     x3_sefGroupShowPut(r);
     x3_sdvShowPut(r);
 }
@@ -5023,16 +5352,43 @@ static void sefShowEnd(void) {
             x3_sefShowTake(&sefShowRecords[i], values, SEF_SHOW_RECORD_VALUES);
         }
     }
+    sefShowEntriesTake();
     x3_sefGroupShowTake();
     x3_sdvShowTake();
 }
 
 static unsigned int sefStepChecks;
 
+static void sefShowAuditMatrix(const float from[4][4], const float to[4][4], int id, unsigned long long logic,
+                               float reached) {
+    Matrix4 shown;
+    float place;
+    float turn = 0.0f;
+    int row;
+    int col;
+
+    x3_XenoActorStepMatrixAt(shown, from, to, reached >= 1.0f ? 1.0f : reached);
+    for (row = 0; row < 3; row++) {
+        for (col = 0; col < 3; col++) {
+            const float d = fabsf(shown[row][col] - to[row][col]);
+
+            if (d > turn) {
+                turn = d;
+            }
+        }
+    }
+    place = sefShowDistance3(shown[3], to[3]);
+    if (fabsf(reached - 1.0f) > 1.0e-4f || place > 1.0e-3f || turn > 1.0e-4f) {
+        x3_step_pose_mismatch(X3_STEP_POSE_EFFECT, id, logic, reached, place, turn);
+    }
+    x3_step_pose_count(X3_STEP_POSE_EFFECT, ++sefStepChecks);
+}
+
 void x3_sefStepAudit(unsigned long long logic, float reached) {
     int count = sefShowRecordCount();
     float place;
     int i;
+    int p;
 
     for (i = 0; i < SEF_PT_POOL_COUNT; i++) {
         if (sefShowPoints[i].paired && sefShowPoints[i].logic + 1 == logic) {
@@ -5048,6 +5404,39 @@ void x3_sefStepAudit(unsigned long long logic, float reached) {
                 x3_step_pose_mismatch(X3_STEP_POSE_EFFECT, SEF_PT_POOL_COUNT + i, logic, reached, place, 0.0f);
             }
             x3_step_pose_count(X3_STEP_POSE_EFFECT, ++sefStepChecks);
+        }
+    }
+    if (sefShowEntryBankLogic[sefShowEntryBank] != SEF_SHOW_NONE &&
+        sefShowEntryBankLogic[sefShowEntryBank] + 1 == logic) {
+        const int curBank = sefShowEntryBank;
+        const int prevBank = curBank ^ 1;
+
+        for (i = 0; i < sefShowEntryBankCount[curBank]; i++) {
+            const SefShowEntrySnapshot *cur = &sefShowEntryBanks[curBank][i];
+
+            if (cur->beforeIndex < 0) {
+                continue;
+            }
+            for (p = 0; p < SEF_SHOW_PROBE_POINTS; p++) {
+                if (cur->paired[p]) {
+                    sefShowAuditMatrix(sefShowEntryBanks[prevBank][cur->beforeIndex].matrices[p], cur->matrices[p],
+                                       0x40000 + i * SEF_SHOW_PROBE_POINTS + p, logic, reached);
+                }
+            }
+        }
+    }
+    if (sefShowProbeViewBankLogic[sefShowProbeViewBank] != SEF_SHOW_NONE &&
+        sefShowProbeViewBankLogic[sefShowProbeViewBank] + 1 == logic) {
+        const int curBank = sefShowProbeViewBank;
+        const int prevBank = curBank ^ 1;
+
+        for (i = 0; i < sefShowProbeViewBankCount[curBank]; i++) {
+            const SefShowProbeView *cur = &sefShowProbeViewBanks[curBank][i];
+
+            if (cur->paired && cur->beforeIndex >= 0) {
+                sefShowAuditMatrix(sefShowProbeViewBanks[prevBank][cur->beforeIndex].matrix, cur->matrix, 0x50000 + i,
+                                   logic, reached);
+            }
         }
     }
     x3_sefGroupShowAudit(logic, reached);

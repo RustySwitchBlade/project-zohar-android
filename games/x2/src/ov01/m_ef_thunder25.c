@@ -170,8 +170,7 @@ static void mefThunderEmitSetup(u64 test, u64 tex1, u64 clamp, u64 zbuf, u64 alp
 /*
  * One textured square: the four corners verts[i] MEfMake4Vertex2 projected, in strip order, with the texture
  * positions of st (S and T of 0.0 or 1.0) and the colour colour, drawn as a blended, textured strip (the original's
- * PRIM 0x54) with the picture tex0 names ("sh_hikari.bmp" of the effect's resources, svGetPrmFromName). Until the
- * effect pictures can be found by their place the square is drawn in its colour alone (mefDrawTexturedSquare).
+ * PRIM 0x54) with the picture tex0 names ("sh_hikari.bmp" of the effect's resources, svGetPrmFromName).
  */
 static void mefThunderEmitQuad(u64 tex0, const Quadword st[4], Quadword colour, const Vector4 verts[4]) {
     float corners[4][2];

@@ -137,7 +137,7 @@ The tables of a character, id the character's number:
 - `menus/technique-growth.csv`: for each technique of each character, `base_power`, `level_point_increment`, `level_point_base`, `speed_point_cost` and `wait_point_cost`, the costs of the technique menu. `menus/technique-start.csv`: `level`, `speed`, `wait` and `level_limit` at a new game.
 - `menus/parameter-growth.csv`: for characters 1 to 7, the rate and the base of each parameter that the parameter menu raises.
 - `menus/ether-tree.csv`: the ethers (1 to 80) an ether evolves into, 0 for none.
-- `menus/save-places.csv`: `area` and `place`, the two lines the save screen shows for the save point of map `map`; each holds 32 bytes. The save screen looks through the first 37 rows.
+- `menus/save-places.csv`: `area` and `place`, the two lines the save screen shows for the save point of map `map`; each holds 32 bytes. The save screen looks through the first 37 rows. A save in a map without a row shows the `area` of the first row of a map in the same area and an empty second line ([saves](saves.md#the-save-and-load-screen)).
 - `menus/segment-texts.csv`: the texts of the segment addresses in three groups, `description:N`, `item:N` and `place:N`; segment N + 1 shows text N of each group. The groups share the file's room: the descriptions 960 bytes, the item names 384, the places the rest of the 8 KiB the menu reads.
 
 ### The field's files

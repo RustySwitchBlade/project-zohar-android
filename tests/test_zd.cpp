@@ -110,6 +110,75 @@ static std::vector<uint8_t> make_chd(std::vector<uint8_t> image) {
     return out;
 }
 
+/* Writes an uncompressed version 5 CD-format CHD (2448-byte frames, 8 frames per hunk), matching
+ * what chdman createcd produces for ISO (MODE1) and raw cue/bin (MODE1_RAW, MODE2_RAW) images. */
+static std::vector<uint8_t> make_cd_chd(const std::vector<uint8_t> &image, const char *track_type,
+                                        uint32_t data_offset, uint32_t verbatim_pregap = 0, bool include_meta = true) {
+    const uint32_t unit_bytes = 2448;
+    const uint32_t hunk_bytes = unit_bytes * 8;
+    const uint32_t data_frames = static_cast<uint32_t>(image.size() / 2048);
+    const uint32_t track_frames = verbatim_pregap + data_frames;
+    /* chdman pads tracks to a multiple of 4 frames; add 3 extra frames to test clamping to FRAMES. */
+    const uint32_t logical_frames = ((track_frames + 3) / 4) * 4;
+    const uint64_t logical_bytes = static_cast<uint64_t>(logical_frames) * unit_bytes;
+    const uint32_t hunks = static_cast<uint32_t>((logical_bytes + hunk_bytes - 1) / hunk_bytes);
+
+    std::vector<uint8_t> payload(static_cast<size_t>(hunks) * hunk_bytes, 0);
+    for (uint32_t i = 0; i < data_frames; i++) {
+        const size_t dst = static_cast<size_t>(verbatim_pregap + i) * unit_bytes + data_offset;
+        std::memcpy(&payload[dst], &image[static_cast<size_t>(i) * 2048], 2048);
+    }
+
+    std::string meta_str;
+    if (include_meta) {
+        char buf[256];
+        if (verbatim_pregap > 0) {
+            std::snprintf(buf, sizeof(buf),
+                          "TRACK:1 TYPE:%s SUBTYPE:NONE FRAMES:%u PREGAP:%u PGTYPE:V%s PGSUB:NONE POSTGAP:0", track_type,
+                          track_frames, verbatim_pregap, track_type);
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                          "TRACK:1 TYPE:%s SUBTYPE:NONE FRAMES:%u PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0", track_type,
+                          track_frames);
+        }
+        meta_str = buf;
+    }
+
+    const uint64_t map_offset = 124;
+    const uint64_t map_end = map_offset + static_cast<uint64_t>(hunks) * 4;
+    const uint64_t meta_offset = include_meta ? map_end : 0;
+    const uint64_t meta_end = include_meta ? meta_offset + 16 + meta_str.size() + 1 : map_end;
+    const uint32_t first = static_cast<uint32_t>((meta_end + hunk_bytes - 1) / hunk_bytes);
+
+    std::vector<uint8_t> out;
+    const char *tag = "MComprHD";
+    out.insert(out.end(), tag, tag + 8);
+    put_be(out, 124, 4);
+    put_be(out, 5, 4);
+    put_be(out, 0, 8);
+    put_be(out, 0, 8);
+    put_be(out, logical_bytes, 8);
+    put_be(out, map_offset, 8);
+    put_be(out, meta_offset, 8);
+    put_be(out, hunk_bytes, 4);
+    put_be(out, unit_bytes, 4);
+    out.resize(124, 0);
+    for (uint32_t i = 0; i < hunks; i++)
+        put_be(out, first + i, 4);
+    if (include_meta) {
+        const char *mtag = "CHT2";
+        out.insert(out.end(), mtag, mtag + 4);
+        /* flags (1 byte) + length (3 bytes big-endian), including trailing NUL as chdman writes it. */
+        put_be(out, (1ull << 24) | (meta_str.size() + 1), 4);
+        put_be(out, 0, 8); /* next metadata offset */
+        out.insert(out.end(), meta_str.begin(), meta_str.end());
+        out.push_back(0);
+    }
+    out.resize(static_cast<size_t>(first) * hunk_bytes, 0);
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
 static void check_disc(ZdDisc *disc, const std::vector<uint8_t> &big, bool is_image) {
     ZdDiscInfo info;
     ZTEST_CHECK_EQ(zd_info(disc, &info), Z_OK);
@@ -214,6 +283,11 @@ int main(int argc, char **argv) {
             {"test.zso", make_indexed(image, true, 0), ZD_KIND_ZSO},
             {"aligned.zso", make_indexed(image, true, 3), ZD_KIND_ZSO},
             {"test.chd", make_chd(image), ZD_KIND_CHD},
+            {"createcd_mode1.chd", make_cd_chd(image, "MODE1", 0), ZD_KIND_CHD},
+            {"createcd_mode1_raw.chd", make_cd_chd(image, "MODE1_RAW", 16), ZD_KIND_CHD},
+            {"createcd_mode2_raw.chd", make_cd_chd(image, "MODE2_RAW", 24), ZD_KIND_CHD},
+            {"createcd_pregap.chd", make_cd_chd(image, "MODE1_RAW", 16, 2), ZD_KIND_CHD},
+            {"createcd_nometa.chd", make_cd_chd(image, "MODE1", 0, 0, false), ZD_KIND_CHD},
         };
         for (const Case &c : cases) {
             write_file(dir / c.name, c.bytes);
@@ -227,8 +301,14 @@ int main(int argc, char **argv) {
             ZdDiscInfo info;
             zd_info(disc, &info);
             ZTEST_CHECK_EQ(info.kind, c.kind);
+            if (std::strcmp(c.name, "createcd_mode1.chd") == 0 || std::strcmp(c.name, "createcd_pregap.chd") == 0)
+                ZTEST_CHECK_EQ(info.sector_count, image.size() / 2048);
             zd_close(disc);
         }
+        /* An audio-only CD CHD has no data track and is refused as unsupported. */
+        write_file(dir / "audio.chd", make_cd_chd(image, "AUDIO", 0));
+        ZTEST_CHECK(zd_open((dir / "audio.chd").string().c_str(), &error) == nullptr);
+        ZTEST_CHECK_EQ(error, Z_ERROR_UNSUPPORTED);
         /* A damaged compressed block reports an error instead of wrong data. */
         std::vector<uint8_t> bad = make_indexed(image, false, 0);
         for (size_t i = bad.size() / 2; i < bad.size() / 2 + 4000; i++)
@@ -268,6 +348,23 @@ int main(int argc, char **argv) {
             /* Both layers have a DATA directory. The first one found wins, as on the console. */
             ZTEST_CHECK_EQ(zd_find_file(two, "DATA/INNER.DAT", &extent), Z_OK);
             zd_close(two);
+        }
+        /* Dual-layer image stored in a createcd-format CHD (2448-byte frames, TYPE:MODE1). */
+        write_file(dir / "two_cd.chd", make_cd_chd(both, "MODE1", 0));
+        ZdDisc *two_chd = zd_open((dir / "two_cd.chd").string().c_str(), &error);
+        ZTEST_CHECK(two_chd != nullptr);
+        if (two_chd) {
+            ZdDiscInfo info;
+            zd_info(two_chd, &info);
+            ZTEST_CHECK_EQ(info.kind, ZD_KIND_CHD);
+            ZTEST_CHECK_EQ(info.layer_count, 2);
+            ZTEST_CHECK_EQ(info.layer_break, layer_break);
+            ZdExtent extent;
+            ZTEST_CHECK_EQ(zd_find_file(two_chd, "FAR.BIN", &extent), Z_OK);
+            std::vector<uint8_t> got(far.size());
+            ZTEST_CHECK_EQ(zd_read(two_chd, &extent, 0, got.data(), got.size()), Z_OK);
+            ZTEST_CHECK(got == far);
+            zd_close(two_chd);
         }
     }
 

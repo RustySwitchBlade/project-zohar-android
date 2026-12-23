@@ -194,7 +194,7 @@ void x1_SsdInitEEPcmStream(int chunk_size, int slots) {
 void x1_SsdDisposeEEPcmStream(void) {
     SsdStreamWork *work = &x1_ssd_RssdStrWork;
 
-    if (work->initialized) {
+    if (work->initialized && work->mode == RSSD_STREAM_MODE_PCM) {
         x1_ssd_SsdDisposePcmStream();
         DisposeRingBuffer(work->pcm.ring);
         work->pcm.ring = 0;
@@ -445,7 +445,7 @@ int x1_SsdSetEEVagStreamDataStereo(int channel_index, const void *source, int si
                     output += RSSD_VAG_INTERLEAVE_SIZE;
                     data += 2 * RSSD_VAG_INTERLEAVE_SIZE;
                 }
-                IncRingInBufferPtr(channel->ring, left);
+                IncRingInBufferPtr(channel->ring, length);
                 left -= length;
                 count++;
             }

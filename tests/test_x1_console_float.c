@@ -390,6 +390,14 @@ static void test_aligned_adder(void) {
     CHECK(zgs_console_orient(1.0f, -6.0f, ax, az, bx, bz) > 0.0f);
     CHECK(zgs_console_orient(1.0f, -8.0f, ax, az, bx, bz) < 0.0f);
     CHECK(zgs_console_orient(0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f) == -1.0f);
+
+    /* Pleroma (cf0820) patrol waypoint (-5.08, -5.20) lies on the shared z = -5.20 edge of
+     * triangles 94 and 347 of MC_PRO02: positive products caused the R8 adder to return +2^-19
+     * for both triangles, leaving a hole that stuck patrolling soldiers on that corner. */
+    CHECK(zgs_console_orient(-5.08f, -5.20f, -2.0f, -5.20f, -6.0f, -5.20f) == 0.0f);
+    CHECK(zgs_console_orient(-5.08f, -5.20f, -6.0f, -5.20f, -2.0f, -5.20f) == 0.0f);
+    CHECK(zgs_console_orient(-5.08f, -5.10f, -2.0f, -5.20f, -6.0f, -5.20f) < 0.0f);
+    CHECK(zgs_console_orient(-5.08f, -5.30f, -2.0f, -5.20f, -6.0f, -5.20f) > 0.0f);
 }
 
 int main(void) {

@@ -62,6 +62,11 @@ struct TextureLevelRequest {
     std::vector<TextureWindow> levels;
 };
 
+/* Collects the raw (un-deduplicated) level requests of a model's mipmapped materials, for
+ * parallel extraction followed by ordered merging with merge_level_requests. */
+void extract_model_level_requests(const PxyFile &model, std::vector<TextureLevelRequest> &raw);
+/* Merges raw level requests into requests in order, returning the number of conflicts. */
+uint64_t merge_level_requests(const std::vector<TextureLevelRequest> &raw, std::vector<TextureLevelRequest> &requests);
 /* Adds the levels the mipmapped materials of a model ask of its textures to requests, once per
  * base window. Returns the number of materials that ask other levels of a window than a material
  * before them, which keep the first's. */

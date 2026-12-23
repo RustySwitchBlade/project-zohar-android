@@ -57,13 +57,16 @@ enum {
     ZR_ITEM_NO_FOG_VALUE = 1 << 2,   /* vertices carry no fog (255) whatever the fog parameters say */
     ZR_ITEM_NORMALIZE = 1 << 3,      /* the skinned and the highlight programs scale normals back to length 1:
                                         the original's switch for parts and models with a scaled matrix */
-    ZR_ITEM_MIRROR_Y = 1 << 4,       /* the mirror of a skinned model: with the face test of a skinned family,
-                                        the y of every skinned vertex changes its sign */
+    ZR_ITEM_MIRROR_Y = 1 << 4,       /* the mirror of a skinned model: in a skinned family (ENV / ADD_ENV),
+                                        the y of every skinned vertex changes its sign regardless of sides */
     ZR_ITEM_FLAT_COLOR = 1 << 5,     /* every vertex takes flat_color as its color: no light, no vertex color */
     ZR_ITEM_NO_CONTACT_CAST = 1 << 6, /* its surface casts no contact shadow (a character's), though it
                                        * casts in the shadow maps and receives both */
-    ZR_ITEM_NO_SSR = 1 << 7           /* draws its reflection strip as original without feeding screen-space
+    ZR_ITEM_NO_SSR = 1 << 7,          /* draws its reflection strip as original without feeding screen-space
                                        * reflections (e.g. stylized anime eye catchlights) */
+    ZR_ITEM_KEEP_SLOPED = 1 << 8      /* non-vertical triangles (world normal within ~63 deg of vertical,
+                                       * e.g. sloped glass canopies and water) are kept beyond the original
+                                       * guard band, while vertical walls/holograms stay subject to the guard */
 };
 /* The arrays a block has, as the twin states them. */
 enum {
@@ -224,9 +227,15 @@ typedef struct ZrViewCamera {
     float tan_half_fov;  /* the tangent of half the vertical field of view */
     float aspect;        /* the projection's width over its height, the pixels' aspect included */
     float guard;         /* how many times wider and higher than the visible window the clip volume is */
+    float guard_x;       /* how many times wider alone, where it differs from the height's; 0 for guard */
     float near_z, far_z; /* the distances of the near and the far planes */
     float jump_distance; /* a move of the camera this far or farther in one frame is a cut, 0 for no limit */
 } ZrViewCamera;
+
+/* The clip volume's width (axis 0) or height (axis 1) over that of the visible window. */
+static inline float zr_view_guard(const ZrViewCamera *camera, int axis) {
+    return axis == 0 && camera->guard_x > 0.0f ? camera->guard_x : camera->guard;
+}
 
 typedef struct ZrViewParams {
     float clip_matrix[16]; /* world to clip space: the camera's view matrix with its projection */
@@ -1014,6 +1023,10 @@ typedef struct ZrSceneItemRecord {
 int zr_scene_last_items(ZrSceneItemRecord *out, int capacity);
 /* The counters of that frame. */
 void zr_scene_last_stats(ZrSceneStats *out);
+/* Controls per-item debug records and GPU triangle-count readback: 1 enabled, 0 disabled,
+ * -1 auto (follows zr_gpu_pass_timing_state(), enabled until pass timing is turned off). */
+void zr_scene_set_debug_stats(int enabled);
+int zr_scene_debug_stats(void);
 /* The light sets of that frame (zr_scene_add_light_set), set number n at index n - 1. Copies up
  * to capacity sets and returns how many the frame had. Safe from any thread. */
 int zr_scene_last_light_sets(ZrSceneLightSet *out, int capacity);

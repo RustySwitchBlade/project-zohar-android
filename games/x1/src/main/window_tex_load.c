@@ -12,6 +12,7 @@
 #include "x1_nml.h"
 #include "x1_overlay.h"
 #include "x1_picture.h"
+#include "x1_resource.h"
 
 #define GAME_LOOP_FLAG_UMN GAME_FLAG_UMN /* the menu is open */
 
@@ -112,6 +113,9 @@ extern void x1_UmnMain2(int menuId);
 extern void x1_UmnkosmosSpecialSet(void);
 extern void x1_endPrintDirectFrameCopy(XglPacket *packet, int width, int height);
 extern void x1_xglCdLoadOverlay(int overlayId);
+extern void *x1_GameResourceGetFreeAddr(void);
+extern const char *x1_RES_GetEnemySeName(int index);
+extern void x1_xglSoundLoadEffect(const char *name, void *segment, int bank);
 
 static const char *file_name_0[3];
 
@@ -723,9 +727,11 @@ void x1_MainMenu(void) {
     int index;
     int left_inside_frame = 0;
 
-    /* PORT: capture the clean field framebuffer before the menu draws over it so that
-     * choosing Save from the top menu reuses the field thumbnail and sharper picture. */
-    x1_FilePreCaptureFieldSnapshot();
+    /* PORT: capture the clean field framebuffer before the menu draws over it only when
+     * saves.save_anywhere is enabled and the top menu will be shown, so opening the pause
+     * menu or U.M.N. terminal avoids unnecessary synchronous GPU readbacks. */
+    if (x1_save_anywhere_on() && !x1_boot_terminal_running())
+        x1_FilePreCaptureFieldSnapshot();
     x1_endPrintDirectFrameCopy(0, x1_sRender.width << 5, x1_sRender.height << 5);
     x1_GameLoopState.flags |= GAME_LOOP_FLAG_UMN;
     x1_xglSleep();
@@ -922,6 +928,22 @@ void x1_MainMenu(void) {
         if (!x1_MenuDrillCall || !x1_UmnSimulationNo) {
             x1_GameLoopState.flags |= 0x40;
             x1_GameResourceWorkReload();
+            if (x1_resource_options.reload_after_borrow == 0) {
+                /* PORT: x1_GameCFSoundMenuPurge(0) at entry purged Enemy/NPC SE banks 4..7
+                 * (slots 8..11). With reload_after_borrow == 0, x1_GameResourceWorkReload()
+                 * skips reloading the scene, so restore those enemy SE banks here without
+                 * touching bank 3 or GameCFSoundMenuPurgeFlag. */
+                void *free_address = x1_GameResourceGetFreeAddr();
+                int enemy_index;
+
+                for (enemy_index = 4; enemy_index < 8; enemy_index++) {
+                    const char *enemy_name = x1_RES_GetEnemySeName(enemy_index);
+                    if (enemy_name == 0 || enemy_name[0] == 0) {
+                        break;
+                    }
+                    x1_xglSoundLoadEffect(enemy_name, free_address, enemy_index + 4);
+                }
+            }
             x1_GameCfPlayerLoadResource(1);
             x1_MenuGameDataPop();
             x1_GameLoopState.flags &= ~0x40;

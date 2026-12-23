@@ -12,6 +12,7 @@
 #include "main/xgl_render.h"
 #include "main/enemy_system_init.h"
 #include "main/sef.h"
+#include "x2_cheats.h"
 
 /* The object is a 12-byte array (ytachi_test.c), but only its first byte is read: declared as a one-byte scalar the
  * access is $gp-relative, as in the original (a sized or unsized array declaration here changes the code). */
@@ -121,6 +122,10 @@ void x2_Check_Discovery(int index) {
     int focus;
 
     state = record->body.motions;
+    /* PORT: Cheats — enemies ignore you: block enemy discovery (state->flags & 1). */
+    if (x2_cheat_enemies_ignore() && state != 0 && (state->flags & 1)) {
+        return;
+    }
     if (record->body.actor->kind == 0) {
         return;
     }
@@ -174,6 +179,10 @@ void x2_Check_Encount(int index, signed char takeValue, int reactionValue) {
         x2_gameWork.encounterFlags = reactionValue;
         x2_gameWork.encounterTarget = 0;
         x2_gameWork.encounterReaction = 0;
+        return;
+    }
+    /* PORT: Cheats — no contact encounters (preserves scripted takeValue != 0 and index == -1). */
+    if (x2_cheat_no_encounters() && takeValue == 0) {
         return;
     }
     slot = &x2_uwamonoRecords[index].body;

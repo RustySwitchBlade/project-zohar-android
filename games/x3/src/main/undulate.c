@@ -2082,6 +2082,17 @@ f32 x3_UnduCheck(Vector4 *position, const Vector4 *delta, MapCollisionObject *ob
         x3_mapCheckAll(set);
     } else {
         x3_UnduCheckSubCrossCheck(set, object, record);
+        /* PORT: if an actor stands still right on a triangle edge (e.g. spawning at (0, -10, 0) on
+         * Merkabah Central Shaft elevator 600 where the grid cell hits tri[134] with a ~1e-7 edge gap),
+         * mapCheckAllByProbeDistance above rescued `record` via edge proximity, but a zero-motion
+         * CrossCheck cannot cross an edge and drops the hit. Keep the edge-proximity hit when still. */
+        if (set->collisionRecord == 0 && (set->collisionObject->bits & 0x20) != 0 && set->motion->x == 0.0f &&
+            set->motion->z == 0.0f) {
+            recordDistance = x3_UnduCheckSub(set, record);
+            if (recordDistance != MAP_HEIGHT_NONE) {
+                x3_mapCheckSubHeightCheck(set, record, recordDistance);
+            }
+        }
     }
     if ((set->collisionObject->bits & 0x800) == 0) {
         x3_mapSweepBlockList(set, record);

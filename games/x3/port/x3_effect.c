@@ -39,10 +39,14 @@ typedef struct Images {
 
 typedef struct Mapper {
     const void *file;
+    const void *container;
+    int part;
     unsigned int area_block;
     uint64_t key;
     Images *images;
     int tried;
+    int mru_index;
+    ZrImage *mru_image;
 } Mapper;
 
 static struct {
@@ -53,6 +57,7 @@ static struct {
     int scissor_enable;
     int16_t scissor[4];
     unsigned int clamp;
+    int cover_bypass;
     Mapper mappers[EFFECT_MAPPERS];
     int uploaded;
 } effect = {.scale = {1.0f, 1.0f, 1.0f, 0.0f},
@@ -77,6 +82,11 @@ void x3_effect_view_set_screen(const float scale[4], const float offset[4], floa
     effect.origin[0] = origin_x;
     effect.origin[1] = origin_y;
     effect.anchor = anchor;
+    effect.cover_bypass = 0;
+}
+
+void x3_effect_view_set_cover_bypass(int bypass) {
+    effect.cover_bypass = bypass != 0;
 }
 
 void x3_effect_view_set_scissor(int enable, int x, int y, int width, int height) {
@@ -199,7 +209,7 @@ uint64_t x3_effect_file_key(const void *file) {
     return fnv_add(hash, bytes + at, bytes + at + CHUNK_HEADER_BYTES);
 }
 
-static Images *images_open(const void *file) {
+static Images *images_open(const void *file, const void *container, int part) {
     const ZGameRunArgs *session = x3_frame_session();
     Images *images = 0;
     char name[48];
@@ -253,10 +263,15 @@ static Images *images_open(const void *file) {
     images->set = zr_texture_set_open(session->render, session->files, key);
     /* The images are replaced by the game path of the file the game read the bytes from. */
     if (images->set && zr_context_images_named(session->render)) {
-        char path[ZGS_LOADED_PATH_BYTES];
+        char base[ZGS_LOADED_PATH_BYTES], path[ZGS_LOADED_PATH_BYTES + 16];
 
-        if (zgs_loaded_path(session->files, file, CHUNK_HEADER_BYTES, path, sizeof(path)) == 0)
+        if (container != 0 && part >= 0 &&
+            zgs_loaded_path(session->files, container, CHUNK_HEADER_BYTES, base, sizeof(base)) == 0) {
+            snprintf(path, sizeof(path), "%s#%d", base, part);
             zr_texture_set_set_path(images->set, path);
+        } else if (zgs_loaded_path(session->files, file, CHUNK_HEADER_BYTES, path, sizeof(path)) == 0) {
+            zr_texture_set_set_path(images->set, path);
+        }
     }
     if (!images->set || zr_texture_set_image_count(images->set) != (uint32_t)images->count) {
         if (images->set)
@@ -281,7 +296,8 @@ static void images_close(Images *images) {
     free(images);
 }
 
-void x3_effect_mapper_set(int mapper, const void *file, unsigned int area_block) {
+void x3_effect_mapper_set_part(int mapper, const void *container, int part, const void *file,
+                               unsigned int area_block) {
     Mapper *m;
     uint64_t key;
 
@@ -289,14 +305,27 @@ void x3_effect_mapper_set(int mapper, const void *file, unsigned int area_block)
         return;
     m = &effect.mappers[mapper];
     key = file ? x3_effect_file_key(file) : 0;
-    if (m->file == file && m->area_block == area_block && m->key == key)
+    if (!file) {
+        container = 0;
+        part = -1;
+    }
+    if (m->file == file && m->container == container && m->part == part && m->area_block == area_block &&
+        m->key == key)
         return;
     images_close(m->images);
     m->images = 0;
     m->tried = 0;
+    m->mru_index = -1;
+    m->mru_image = 0;
     m->file = file;
+    m->container = container;
+    m->part = part;
     m->area_block = area_block;
     m->key = key;
+}
+
+void x3_effect_mapper_set(int mapper, const void *file, unsigned int area_block) {
+    x3_effect_mapper_set_part(mapper, 0, -1, file, area_block);
 }
 
 void x3_effect_mapper_uploaded(int mapper) {
@@ -317,20 +346,37 @@ static ZrImage *mapper_find(Mapper *m, unsigned int base_block, unsigned int pal
         images_close(m->images);
         m->images = 0;
         m->tried = 0;
+        m->mru_index = -1;
+        m->mru_image = 0;
     }
     if (!m->tried) {
         m->tried = 1;
-        m->images = images_open(m->file);
+        m->mru_index = -1;
+        m->mru_image = 0;
+        m->images = images_open(m->file, m->container, m->part);
     }
     if (!m->images)
         return 0;
-    for (i = 0; i < m->images->count; i++) {
-        const Picture *picture = &m->images->pictures[i];
+    if (m->mru_index >= 0 && m->mru_index < m->images->count && m->mru_image != 0) {
+        const Picture *picture = &m->images->pictures[m->mru_index];
 
         if (picture->image_block == image_block && picture->palette_block == clut_block) {
             *width = picture->width;
             *height = picture->height;
-            return zr_texture_set_image(m->images->set, (uint32_t)i);
+            return m->mru_image;
+        }
+    }
+    for (i = 0; i < m->images->count; i++) {
+        const Picture *picture = &m->images->pictures[i];
+
+        if (picture->image_block == image_block && picture->palette_block == clut_block) {
+            ZrImage *img = zr_texture_set_image(m->images->set, (uint32_t)i);
+
+            *width = picture->width;
+            *height = picture->height;
+            m->mru_index = i;
+            m->mru_image = img;
+            return img;
         }
     }
     return 0;
@@ -407,7 +453,7 @@ static const Zr2dVertex *effect_cover(ZrFrame *frame, const ZrState *state, cons
     double k;
     int i;
 
-    if (extend <= 0 || count <= 0 || count > EFFECT_COVER_VERTICES ||
+    if (effect.cover_bypass || extend <= 0 || count <= 0 || count > EFFECT_COVER_VERTICES ||
         (state->anchor != ZR_ANCHOR_CENTRE && state->anchor != ZR_ANCHOR_PICTURE))
         return vertices;
     left = state->anchor == ZR_ANCHOR_PICTURE ? (int64_t)extend * 16 : 0;

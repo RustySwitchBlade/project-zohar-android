@@ -2529,3 +2529,10 @@ static const ThinkCommandHandler cmdTbl[THINK_COMMAND_COUNT] = {
     x1_cmdStatSet,         x1_cmdStatReset,
     x1_cmdDeadTime,
 };
+
+/* For the achievements (port/x1_achievements.c): the registers and stacks of the battle's scripts,
+ * laid out as the original's, without a pointer among them. */
+const void *x1_achThinkContexts(unsigned int *size) {
+    *size = sizeof(context);
+    return context;
+}

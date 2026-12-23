@@ -73,7 +73,7 @@ SsdVoice *x1_SsdGetKeyonVoice(SsdChannel *channel, SsdVoiceRange *range) {
     }
     i = range->first;
     priority = (channel->priority << 16) + SSD_VOICE_PRIORITY_ACTIVE;
-    selected = range->last;
+    selected = SSD_VOICE_COUNT;
     for (; i <= range->last; ++i) {
         unsigned int candidate = x1_SsdWork.voices[i].allocation.priority;
         if (candidate < priority) {
@@ -272,15 +272,26 @@ void x1_SsdSetVoiceKeyoff(void) {
 
 /* Converts a note to a pitch: looks up the pitch table, then shifts the value by a key-table term. */
 int x1_SsdNoteToPitch(int note) {
-    int key = x1_SsdAllKeyTable[(unsigned)(note & 0x7fff) >> 8];
+    int key_index;
+    int key;
+    int pitch_index;
     int pitch;
     int distance;
     unsigned normalized;
-    note &= 0xff;
-    do {
-        note += (key & 0xf) << 8;
-    } while (0);
-    pitch = x1_SsdAllPitchTable[note];
+    if (note < 0)
+        note = 0;
+    key_index = (unsigned)note >> 8;
+    if (key_index > 116) {
+        key_index = 116;
+        note = 0xff;
+    }
+    key = x1_SsdAllKeyTable[key_index];
+    pitch_index = (note & 0xff) + ((key & 0xf) << 8);
+    if (pitch_index < 0)
+        pitch_index = 0;
+    else if (pitch_index > 3071)
+        pitch_index = 3071;
+    pitch = x1_SsdAllPitchTable[pitch_index];
     distance = 6 - (key >> 4);
     normalized = (unsigned)distance;
     distance >>= 31;

@@ -1,9 +1,10 @@
 /* The release of the game whose data the session runs. One game code plays the releases whose
  * programs it follows: the North American program SLUS-20469 and the Japanese program SLPS-29002.
  * Where the Japanese program does something else (its font, the measure and layout of its text,
- * the movies without subtitles), the code asks x1_release_is_japanese() and takes that path. The
- * release is set once, when the session starts, from the program the data were converted from
- * (ZGameRunArgs.program), and does not change while the session runs. */
+ * its menus and windows), the code asks x1_release_is_japanese() and takes that path. The North
+ * American program's cutscene caption loader (.cap) stays active for both releases, though neither
+ * retail disc ships .cap files. The release is set once, when the session starts, from the program
+ * the data were converted from (ZGameRunArgs.program), and does not change while the session runs. */
 #ifndef X1_RELEASE_H
 #define X1_RELEASE_H
 

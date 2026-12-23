@@ -60,9 +60,10 @@ typedef struct ZrEffectVertex {
 } ZrEffectVertex;
 
 enum {
-    ZR_EFFECT_FACING = 1u << 0,  /* quads: every corner divided by the first corner's w, q 1 */
-    ZR_EFFECT_LINES = 1u << 1,   /* strips: a line strip */
-    ZR_EFFECT_DROP_ANY = 1u << 2 /* strips: dropped whole when a point is outside */
+    ZR_EFFECT_FACING = 1u << 0,    /* quads: every corner divided by the first corner's w, q 1 */
+    ZR_EFFECT_LINES = 1u << 1,     /* strips: a line strip */
+    ZR_EFFECT_DROP_ANY = 1u << 2,  /* strips: dropped whole when a point is outside */
+    ZR_EFFECT_WIDE_COVER = 1u << 3 /* facing quads: scale 4:3 full-screen overlays to cover a wider picture */
 };
 
 /* The vertices of a quad on the screen, in the drawing order of a strip, from its placement and

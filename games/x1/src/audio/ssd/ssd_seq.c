@@ -163,7 +163,7 @@ void x1_ssd_SsdSetSeqMasterTempo(int id, int bpm, int ticks) {
     if (bpm == 0)
         bpm = SSD_MASTER_TEMPO_NORMAL;
     x1_sound_hw_lock();
-    sequence->master_tempo.target = bpm;
+    sequence->master_tempo.target = bpm << 16;
     if (ticks == 0) {
         sequence->master_tempo.current.value = bpm << 16;
         sequence->clock_step = (((sequence->tempo.parts.integer * SSD_TEMPO_CLOCK_SCALE) >> 8) *
@@ -175,6 +175,9 @@ void x1_ssd_SsdSetSeqMasterTempo(int id, int bpm, int ticks) {
         if (difference != 0) {
             sequence->master_tempo.remaining = ticks;
             sequence->master_tempo.step = difference / ticks;
+        } else {
+            sequence->master_tempo.remaining = 0;
+            sequence->master_tempo.step = 0;
         }
     }
     x1_sound_hw_unlock();
@@ -195,6 +198,9 @@ void x1_ssd_SsdSetSeqMasterNote(int sequenceId, int note, int duration) {
             if (difference != 0) {
                 sequence->master_note.step = difference / duration;
                 sequence->master_note.remaining = duration;
+            } else {
+                sequence->master_note.remaining = 0;
+                sequence->master_note.step = 0;
             }
         }
     }
@@ -217,8 +223,11 @@ void x1_ssd_SsdSetSeqMasterVolume(int id, int volume, int ticks) {
         x1_SsdSetMidiDeviceVolume(sequence->device, volume);
     } else {
         difference = target - sequence->master_volume.current.value;
-        if (difference == 0)
+        if (difference == 0) {
+            sequence->master_volume.remaining = 0;
+            sequence->master_volume.step = 0;
             return;
+        }
         sequence->master_volume.remaining = ticks;
         sequence->master_volume.step = difference / ticks;
     }
@@ -246,6 +255,9 @@ void x1_ssd_SsdSetSeqMasterPanpot(int sequenceId, int pan, int duration) {
             if (difference != 0) {
                 sequence->master_pan.step = difference / duration;
                 sequence->master_pan.remaining = duration;
+            } else {
+                sequence->master_pan.remaining = 0;
+                sequence->master_pan.step = 0;
             }
         }
     }
@@ -256,6 +268,8 @@ void x1_SsdSetSeqReverb(SsdSequence *sequence) {
     int first;
     int second;
     x1_ssd_SsdSpuDmaCompleted(1);
+    if (sequence->reverb_mode == SSD_REVERB_MODE_SKIP)
+        return;
     second = 0;
     first = 0;
     if (sequence->options & SSD_SEQUENCE_REVERB_CORE0) {
@@ -263,8 +277,9 @@ void x1_SsdSetSeqReverb(SsdSequence *sequence) {
                                              sequence->reverb_feedback);
     }
     if (sequence->options & SSD_SEQUENCE_REVERB_CORE1) {
-        second = x1_ssd_SsdSetReverbParameter(sequence->reverb_mode + SSD_REVERB_MODE_CORE1, sequence->reverb_depth,
-                                              sequence->reverb_delay, sequence->reverb_feedback);
+        second = x1_ssd_SsdSetReverbParameter(SSD_REVERB_MODE_CORE1 | (sequence->reverb_mode & 0xff),
+                                              sequence->reverb_depth, sequence->reverb_delay,
+                                              sequence->reverb_feedback);
     }
     if (first != 0) {
         x1_SsdReverbClearCompleted(0, 1);

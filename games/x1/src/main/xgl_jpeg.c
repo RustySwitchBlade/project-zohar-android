@@ -49,12 +49,12 @@ typedef enum JpegComponent { JPEG_COMPONENT_Y, JPEG_COMPONENT_CB, JPEG_COMPONENT
 #define JPEG_MARKER_DQT 0xDB
 #define JPEG_MARKER_DRI 0xDD
 
-/* Huffman tables: 16 code lengths. Decoder tables use 0xFE/0xFF boundary entries. */
+/* Huffman tables: 16 code lengths, with a fast lookup table for short codes. */
 #define JPEG_HUFF_LENGTHS 16
 #define JPEG_HUFF_DC_SYMBOLS 16
 #define JPEG_HUFF_AC_SYMBOLS 256
-#define JPEG_HUFF_LENGTH_END 0xFE
-#define JPEG_HUFF_TABLE_END 0xFF
+#define JPEG_HUFF_FAST_BITS 10
+#define JPEG_HUFF_FAST_SIZE (1 << JPEG_HUFF_FAST_BITS)
 #define JPEG_DHT_DC_LUMA 0x00
 #define JPEG_DHT_DC_CHROMA 0x01
 #define JPEG_DHT_AC_LUMA 0x10
@@ -124,6 +124,16 @@ typedef union JpegHuffAcTable {
     s16 decode[1024];
 } JpegHuffAcTable;
 
+/* Fast canonical Huffman decode table: direct lookup for codes up to JPEG_HUFF_FAST_BITS
+ * bits (packed as (length << 8) | symbol, 0 when longer) and canonical range tables for
+ * 1..16-bit codes. */
+typedef struct JpegHuffFastTable {
+    u16 fast[JPEG_HUFF_FAST_SIZE];
+    int maxCode[JPEG_HUFF_LENGTHS + 1];
+    int valOffset[JPEG_HUFF_LENGTHS + 1];
+    u8 symbols[JPEG_HUFF_AC_SYMBOLS];
+} JpegHuffFastTable;
+
 /* Six 8x8 float blocks of MCU coefficients, addressed flat or block by block. */
 typedef union JpegMcuPlanes {
     float planes[JPEG_MCU_BLOCKS * JPEG_BLOCK_COEFFS];
@@ -155,6 +165,8 @@ typedef struct JpegWork {
     int outputPosition;
     signed char bitsRemaining;
     u8 bufferedByte;
+    u64 bitBuffer;
+    int bitCount;
     int samplingMode;
     short imageWidth;
     short imageHeight;
@@ -165,6 +177,10 @@ typedef struct JpegWork {
     JpegHuffDcTable chrominanceDcCodes;
     JpegHuffAcTable luminanceAcCodes;
     JpegHuffAcTable chrominanceAcCodes;
+    JpegHuffFastTable luminanceDcFast;
+    JpegHuffFastTable chrominanceDcFast;
+    JpegHuffFastTable luminanceAcFast;
+    JpegHuffFastTable chrominanceAcFast;
     float idct_block[JPEG_BLOCK_DIM][JPEG_BLOCK_DIM];
     float idct_stage[JPEG_BLOCK_DIM];
     int dcPredictors[3];
@@ -204,7 +220,6 @@ extern const float x1_dctNegativeEvenWeight2;
 static u8 *StartOfScan(u8 *segment, void *requestAddress);
 
 static void PutBits(u16 code, int length);
-static int GetBit(void);
 
 static u8 headerALL[JPEG_HEADER_SIZE];
 
@@ -1001,94 +1016,191 @@ static u8 *StartOfFrame(u8 *segment) {
 }
 
 /*
- * Reads a DHT segment into the decode tables as code/symbol pairs, each length
- * group closed by 0xFE and the table by 0xFF. Returns the position after the segment.
+ * Reads a DHT segment into the fast canonical decode tables. Returns the position after
+ * the segment.
  */
 static u8 *DefineHuffmanTable(u8 *segment) {
     JpegWork *work;
     u8 *x1_cursor = segment;
     u8 *end = x1_cursor + ((x1_cursor[0] << 8) + x1_cursor[1]);
     u8 *counts;
-    s16 *entry;
+    JpegHuffFastTable *fastTable;
     int code;
     int length;
     int count;
+    int symIndex;
 
     x1_cursor += 2;
     if (x1_cursor < end) {
         work = sw;
         do {
             switch (*x1_cursor) {
-            case JPEG_DHT_DC_LUMA: entry = work->luminanceDcCodes.decode; break;
-            case JPEG_DHT_DC_CHROMA: entry = work->chrominanceDcCodes.decode; break;
-            case JPEG_DHT_AC_LUMA: entry = work->luminanceAcCodes.decode; break;
-            default: entry = work->chrominanceAcCodes.decode; break;
+            case JPEG_DHT_DC_LUMA: fastTable = &work->luminanceDcFast; break;
+            case JPEG_DHT_DC_CHROMA: fastTable = &work->chrominanceDcFast; break;
+            case JPEG_DHT_AC_LUMA: fastTable = &work->luminanceAcFast; break;
+            default: fastTable = &work->chrominanceAcFast; break;
             }
             x1_cursor++;
+            memset(fastTable->fast, 0, sizeof(fastTable->fast));
             code = 0;
+            symIndex = 0;
             counts = x1_cursor;
             x1_cursor += JPEG_HUFF_LENGTHS;
-            for (length = 0; length < JPEG_HUFF_LENGTHS; length++) {
+            for (length = 1; length <= JPEG_HUFF_LENGTHS; length++) {
                 count = *counts++;
-                while (count-- > 0) {
-                    entry[0] = code;
-                    code = (code + 1) & 0xFFFF;
-                    entry[1] = *x1_cursor++;
-                    entry += 2;
+                if (count > 0) {
+                    fastTable->valOffset[length] = symIndex - code;
+                    while (count-- > 0) {
+                        u8 symbol = *x1_cursor++;
+                        if (symIndex < JPEG_HUFF_AC_SYMBOLS) {
+                            fastTable->symbols[symIndex] = symbol;
+                        }
+                        if (length <= JPEG_HUFF_FAST_BITS) {
+                            int shift = JPEG_HUFF_FAST_BITS - length;
+                            int start = code << shift;
+                            int fill = 1 << shift;
+                            if (start >= 0 && start + fill <= JPEG_HUFF_FAST_SIZE) {
+                                u16 packed = (u16)((length << 8) | symbol);
+                                int j;
+                                for (j = 0; j < fill; j++) {
+                                    fastTable->fast[start + j] = packed;
+                                }
+                            }
+                        }
+                        symIndex++;
+                        code++;
+                    }
+                    fastTable->maxCode[length] = code - 1;
+                } else {
+                    fastTable->maxCode[length] = -1;
+                    fastTable->valOffset[length] = 0;
                 }
-                /* The decoder recognizes 0xFE as a code-length boundary. */
-                entry[1] = JPEG_HUFF_LENGTH_END;
-                entry += 2;
-                code = (code * 2) & 0xFFFE;
+                code <<= 1;
             }
-            entry[1] = JPEG_HUFF_TABLE_END;
         } while (x1_cursor < end);
     }
     return x1_cursor;
 }
 
 /*
- * Returns the next entropy-coded bit, most significant first. A new byte is read
- * when the current one is used up, and the 0x00 after each 0xFF is skipped.
+ * Refills the MSB-aligned 64-bit buffer up to at least 57 bits, unstuffing 0xFF 0x00
+ * sequences and stopping before any non-stuffed 0xFF marker (such as RSTn or EOI) so
+ * marker positions stay exact.
  */
-static int GetBit(void) {
-    u8 *buffer;
-    JpegWork *work;
-    u8 value;
+static inline void jpeg_refill(u8 **ptr_io, u64 *buf_io, int *count_io) {
+    u8 *ptr = *ptr_io;
+    u64 buf = *buf_io;
+    int count = *count_io;
 
-    if (sw->bitsRemaining == 0) {
-        work = sw;
-        buffer = work->buffer;
-        value = *buffer;
-        if (value == JPEG_MARKER_PREFIX) {
-            work->buffer = buffer + 1;
+    while (count <= 56) {
+        u8 b = *ptr;
+        if (b == JPEG_MARKER_PREFIX) {
+            if (ptr[1] == 0) {
+                ptr += 2;
+            } else {
+                break;
+            }
+        } else {
+            ptr++;
         }
-        work->bufferedByte = value;
-        work->buffer++;
-        sw->bitsRemaining = 7;
-    } else {
-        sw->bitsRemaining--;
+        buf |= (u64)b << (56 - count);
+        count += 8;
     }
-    return (sw->bufferedByte >> sw->bitsRemaining) & 1;
+    *ptr_io = ptr;
+    *buf_io = buf;
+    *count_io = count;
 }
 
-/* Reads bits, one code length at a time, until the code matches a table entry, and returns its symbol. */
-static s16 decode_sub(s16 *codes) {
-    u32 code = 0;
-    s16 terminator = JPEG_HUFF_LENGTH_END;
-
-    for (;;) {
-        code = code * 2 + GetBit();
-        if (codes[1] != terminator) {
-            do {
-                if ((u16)codes[0] == code) {
-                    return codes[1];
-                }
-                codes += 2;
-            } while (codes[1] != terminator);
+/*
+ * Single-bit fallback matching the original byte-by-byte reader (skipping the byte after
+ * any 0xFF) if a stream reads past a marker boundary.
+ */
+static int jpeg_get_bit_slow(u8 **ptr_io, u64 *buf_io, int *count_io) {
+    if (*count_io == 0) {
+        u8 *ptr = *ptr_io;
+        u8 value = *ptr++;
+        if (value == JPEG_MARKER_PREFIX) {
+            ptr++;
         }
-        codes += 2;
+        *ptr_io = ptr;
+        *buf_io = (u64)value << 56;
+        *count_io = 8;
     }
+    {
+        int bit = (int)(*buf_io >> 63);
+        *buf_io <<= 1;
+        (*count_io)--;
+        return bit;
+    }
+}
+
+/* Decodes one canonical Huffman symbol using the fast table, with canonical fallback for
+ * codes longer than JPEG_HUFF_FAST_BITS or near a marker boundary. */
+static inline int jpeg_decode_huff(const JpegHuffFastTable *table, u8 **ptr_io, u64 *buf_io, int *count_io) {
+    u64 buf;
+    int count;
+    u16 entry;
+    int len;
+    int code;
+
+    if (*count_io < 16) {
+        jpeg_refill(ptr_io, buf_io, count_io);
+    }
+    buf = *buf_io;
+    count = *count_io;
+    entry = table->fast[buf >> (64 - JPEG_HUFF_FAST_BITS)];
+    len = entry >> 8;
+    if (len != 0 && len <= count) {
+        *buf_io = buf << len;
+        *count_io = count - len;
+        return entry & 0xFF;
+    }
+
+    code = 0;
+    for (len = 1; len <= JPEG_HUFF_LENGTHS; len++) {
+        if (*count_io > 0) {
+            code = (code << 1) | (int)(*buf_io >> 63);
+            *buf_io <<= 1;
+            (*count_io)--;
+        } else {
+            code = (code << 1) | jpeg_get_bit_slow(ptr_io, buf_io, count_io);
+        }
+        if (code <= table->maxCode[len]) {
+            int idx = code + table->valOffset[len];
+            if (idx >= 0 && idx < JPEG_HUFF_AC_SYMBOLS) {
+                return table->symbols[idx];
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* Reads `bits` (1..15) magnitude bits and sign-extends per JPEG baseline encoding. */
+static inline int jpeg_receive_extend(int bits, u8 **ptr_io, u64 *buf_io, int *count_io) {
+    u32 raw;
+
+    if (bits <= 0 || bits > 30) {
+        return 0;
+    }
+    if (*count_io < bits) {
+        jpeg_refill(ptr_io, buf_io, count_io);
+    }
+    if (*count_io >= bits) {
+        raw = (u32)(*buf_io >> (64 - bits));
+        *buf_io <<= bits;
+        *count_io -= bits;
+    } else {
+        int remaining = bits;
+        raw = 0;
+        while (remaining-- > 0) {
+            raw = (raw << 1) | (u32)jpeg_get_bit_slow(ptr_io, buf_io, count_io);
+        }
+    }
+    if (raw < (1u << (bits - 1))) {
+        return (int)raw - ((1 << bits) - 1);
+    }
+    return (int)raw;
 }
 
 /*
@@ -1097,88 +1209,71 @@ static s16 decode_sub(s16 *codes) {
  * predictor, which is updated.
  */
 static void HuffmanDecode(float *coefficients, int component) {
-    JpegWork *work;
-    s16 *dcCodes;
-    s16 *acCodes;
-    float *quantization;
+    JpegWork *work = sw;
+    const JpegHuffFastTable *dcTable;
+    const JpegHuffFastTable *acTable;
+    const float *quantization;
     int *predictor;
+    u8 *ptr;
+    u64 bitBuf;
+    int bitCount;
     int value;
     int bits;
-    int dcBias;
-    int acBias;
     int position;
 
     switch (component) {
     case JPEG_COMPONENT_Y:
     default:
-        work = sw;
-        dcCodes = work->luminanceDcCodes.decode;
-        acCodes = work->luminanceAcCodes.decode;
+        dcTable = &work->luminanceDcFast;
+        acTable = &work->luminanceAcFast;
         quantization = work->luminanceQuantization;
         break;
     case JPEG_COMPONENT_CB:
     case JPEG_COMPONENT_CR:
-        work = sw;
-        dcCodes = work->chrominanceDcCodes.decode;
-        acCodes = work->chrominanceAcCodes.decode;
+        dcTable = &work->chrominanceDcFast;
+        acTable = &work->chrominanceAcFast;
         quantization = work->chrominanceQuantization;
         break;
     }
 
+    memset(coefficients, 0, JPEG_BLOCK_COEFFS * sizeof(float));
+    ptr = work->buffer;
+    bitBuf = work->bitBuffer;
+    bitCount = work->bitCount;
+
     /* DC: size category, then the magnitude bits, added to the predictor. */
     value = 0;
     predictor = &work->dcPredictors[component];
-    bits = decode_sub(dcCodes);
+    bits = jpeg_decode_huff(dcTable, &ptr, &bitBuf, &bitCount);
     if (bits != 0) {
-        if (GetBit() == 0) {
-            dcBias = (1 << bits) - 1;
-        } else {
-            dcBias = 0;
-            value = 1;
-        }
-        bits--;
-        while (bits > 0) {
-            bits--;
-            value = value * 2 + GetBit();
-        }
-        value -= dcBias;
+        value = jpeg_receive_extend(bits, &ptr, &bitBuf, &bitCount);
     }
     position = 1;
     value += *predictor;
     *predictor = value;
     coefficients[0] = x1_I2F(value) * quantization[0];
 
-    /* AC: run and size symbols until the block is full. Runs of zeros are stored as 0.0f. */
+    /* AC: run and size symbols until the block is full. Zero runs stay 0.0f from memset. */
     do {
-        value = 0;
-        bits = decode_sub(acCodes);
+        int symbol = jpeg_decode_huff(acTable, &ptr, &bitBuf, &bitCount);
+        if (symbol == 0) {
+            break;
+        }
+        position += symbol >> 4;
+        bits = symbol & 0x0F;
+        if (position >= JPEG_BLOCK_COEFFS) {
+            break;
+        }
         if (bits != 0) {
-            while (bits >= JPEG_ZRL_RUN) {
-                coefficients[ZigZag[position++]] = 0.0f;
-                bits -= JPEG_ZRL_RUN;
-            }
-            if (bits != 0) {
-                if (GetBit() == 0) {
-                    value = 0;
-                    acBias = (1 << bits) - 1;
-                } else {
-                    acBias = 0;
-                    value = 1;
-                }
-                bits--;
-                while (bits > 0) {
-                    bits--;
-                    value = value * 2 + GetBit();
-                }
-                value -= acBias;
-            }
+            value = jpeg_receive_extend(bits, &ptr, &bitBuf, &bitCount);
             coefficients[ZigZag[position]] = x1_I2F(value) * quantization[position];
-        } else {
-            while (position < JPEG_BLOCK_COEFFS)
-                coefficients[ZigZag[position++]] = 0.0f;
         }
         position++;
     } while (position < JPEG_BLOCK_COEFFS);
+
+    work->buffer = ptr;
+    work->bitBuffer = bitBuf;
+    work->bitCount = bitCount;
 }
 
 /*
@@ -1440,6 +1535,8 @@ static u8 *StartOfScan(u8 *segment, void *requestAddress) {
     sw->buffer = segment;  /* cursor into the entropy-coded data */
     sw->bitsRemaining = 0; /* bit reader starts byte-aligned */
     sw->bufferedByte = 0;  /* nothing buffered from the stream yet */
+    sw->bitBuffer = 0;
+    sw->bitCount = 0;
     sw->dcPredictors[JPEG_COMPONENT_CR] = 0;
     sw->dcPredictors[JPEG_COMPONENT_CB] = 0;
     sw->dcPredictors[JPEG_COMPONENT_Y] = 0;
@@ -1487,6 +1584,8 @@ static u8 *StartOfScan(u8 *segment, void *requestAddress) {
                 sw->restart_interval_plus_one = restartPeriod;
                 sw->buffer += 2;       /* step over the RSTn marker */
                 sw->bitsRemaining = 0; /* no bits left in the current byte */
+                sw->bitBuffer = 0;
+                sw->bitCount = 0;
                 sw->dcPredictors[JPEG_COMPONENT_CR] = 0;
                 sw->dcPredictors[JPEG_COMPONENT_CB] = 0;
                 sw->dcPredictors[JPEG_COMPONENT_Y] = 0;

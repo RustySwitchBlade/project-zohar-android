@@ -9,6 +9,7 @@
 #include "ov02/boost_gauge.h"
 #include "ov02/robo.h"
 #include "x3_battle_tools.h"
+#include "x3_cheats.h"
 
 /* Boost gauge limits: the stock a gauge starts with, the stock count at which it is clamped, and the progress per
  * stock. */
@@ -30,6 +31,10 @@ void x3_boostGaugeTableInit(void) {
     x3_gBoostGaugeTable[1].maxStock = BOOST_STOCK_BASE;
     x3_gBoostGaugeTable[0].stock = x3_gSavedBoostStock;
     x3_gBoostGaugeTable[0].progress = x3_gSavedBoostProgress;
+    if (x3_cheat_max_boost()) {
+        x3_gBoostGaugeTable[0].stock = x3_gBoostGaugeTable[0].maxStock;
+        x3_gBoostGaugeTable[0].progress = 0;
+    }
     x3_battleRecordBlockClear();
 }
 
@@ -83,6 +88,10 @@ void x3_boostGaugeUpdateMax(s32 side) {
         x3_gBoostGaugeTable[side].stock = x3_gBoostGaugeTable[side].maxStock;
         x3_gBoostGaugeTable[side].progress = 0;
     }
+    if (side == 0 && x3_cheat_max_boost()) {
+        x3_gBoostGaugeTable[0].stock = x3_gBoostGaugeTable[0].maxStock;
+        x3_gBoostGaugeTable[0].progress = 0;
+    }
 }
 
 void x3_boostGaugeAddStockCurrent(BattleUnit *battleUnit, s32 amount) {
@@ -96,8 +105,13 @@ void x3_boostGaugeAddStockCurrent(BattleUnit *battleUnit, s32 amount) {
  * below its max after a gain, or still below 100 after a loss.
  */
 void x3_boostGaugeAddStock(struct BoostGauge *gauge, int amount) {
-    int newStock = gauge->stock + amount;
+    int newStock;
     int progressKept;
+
+    if (amount < 0 && x3_cheat_max_boost() && gauge == &x3_gBoostGaugeTable[0]) {
+        return;
+    }
+    newStock = gauge->stock + amount;
 
     if (newStock < 0) {
         newStock = 0;
@@ -128,6 +142,9 @@ void x3_boostGaugeAddProgressCurrent(BattleUnit *battleUnit, s32 amount) {
 void x3_boostGaugeAddProgress(struct BoostGauge *gauge, int amount) {
     int nextProgress;
 
+    if (amount < 0 && x3_cheat_max_boost() && gauge == &x3_gBoostGaugeTable[0]) {
+        return;
+    }
     nextProgress = gauge->progress + amount;
     if (nextProgress < 0) {
         nextProgress = 0;
@@ -143,7 +160,13 @@ void x3_boostGaugeAddProgress(struct BoostGauge *gauge, int amount) {
 
 /* Adds to the HP of a battleUnit, clamped to [0, maxHp]. Returns nonzero when HP is left. */
 s32 x3_calcHp(BattleUnit *battleUnit, s32 amount) {
-    s32 newHp = battleUnit->stats->hp + amount;
+    s32 newHp;
+
+    if (amount < 0 && x3_cheat_no_damage() && battleUnit != 0 && battleUnit->stats != 0 &&
+        battleUnit->stats->lookupKey > 0 && battleUnit->stats->lookupKey < BATTLE_UNIT_COUNT) {
+        amount = 0;
+    }
+    newHp = battleUnit->stats->hp + amount;
 
     if (newHp < 0) {
         newHp = 0;
@@ -158,7 +181,13 @@ s32 x3_calcHp(BattleUnit *battleUnit, s32 amount) {
 
 /* Adds to the EP of a battleUnit, clamped to [0, maxEp]. */
 void x3_calcEp(BattleUnit *battleUnit, s32 amount) {
-    s32 newEp = battleUnit->stats->ep + amount;
+    s32 newEp;
+
+    if (amount < 0 && x3_cheat_infinite_ep() && battleUnit != 0 && battleUnit->stats != 0 &&
+        battleUnit->stats->lookupKey > 0 && battleUnit->stats->lookupKey < BATTLE_UNIT_COUNT) {
+        amount = 0;
+    }
+    newEp = battleUnit->stats->ep + amount;
 
     if (newEp < 0) {
         newEp = 0;

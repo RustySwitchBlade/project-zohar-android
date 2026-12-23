@@ -2,7 +2,7 @@
 
 # Shader sources are embedded as string constants.
 set(ZOHAR_SHADER_SOURCES)
-foreach(shader area bounce cinema contact draw lighting present picture shadow shadow_tiles views soft_float vstage_vertices vstage_triangles vstage_integer vstage_native reflect)
+foreach(shader area bounce cinema contact draw lighting present picture shadow shadow_receiver shadow_tiles views soft_float vstage_vertices vstage_triangles vstage_integer vstage_native reflect)
     set(_in "${CMAKE_CURRENT_SOURCE_DIR}/render/gpu/shaders/${shader}.wgsl")
     set(_out "${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}.wgsl.cpp")
     add_custom_command(OUTPUT "${_out}"
@@ -35,6 +35,7 @@ add_library(zohar_base STATIC
     services/save/zsv_lzari.cpp
     services/save/zsv_picture.cpp
     services/video/zv.cpp
+    services/video/zv_convert.cpp
     services/video/zv_pss.cpp
     services/video/zv_pss_reader.cpp
     services/video/zv_sfd.cpp
@@ -46,6 +47,7 @@ add_library(zohar_base STATIC
     render/services/zr_contact.cpp
     render/services/zr_effects.cpp
     render/services/zr_frame.cpp
+    render/services/zr_dds.cpp
     render/services/zr_levels.cpp
     render/services/zr_replace.cpp
     render/services/zr_bounce.cpp
@@ -60,6 +62,7 @@ add_library(zohar_base STATIC
     runtime/zmem.cpp
     audio/za_voice_bank.cpp
     audio/za_reverb.cpp
+    audio/za_stretch.cpp
     audio/za_dev.cpp
     runtime/zrt.cpp
     runtime/zrt_float_trap.cpp
@@ -70,6 +73,7 @@ add_library(zohar_base STATIC
     infra/ui/zui.cpp
     infra/dbg/zdbg_ui.cpp
     infra/dbg/zdbg_registry.cpp
+    infra/dbg/zdbg_cheats.cpp
     infra/dbg/zdbg_console.cpp
     infra/dbg/zdbg_script_panels.cpp
     infra/dbg/zdbg_problems.cpp
@@ -105,4 +109,19 @@ if(ZOHAR_HAVE_FFMPEG)
     # Programs of the build tree find the libraries through the run path that CMake records
     # for every shared library linked by its full path. The installed programs get the run
     # path of the release archive instead (cmake/Package.cmake).
+endif()
+
+# Persistent DXIL bytecode cache store (unit-tested on all platforms; wrapped into a lightweight
+# dxcompiler.dll proxy DLL on Windows so D3D12 skips redundant DXC compilation on relaunch).
+add_library(zohar_dxc_cache_store STATIC render/gpu/zr_dxc_cache_store.cpp)
+target_include_directories(zohar_dxc_cache_store PUBLIC render/gpu)
+target_link_libraries(zohar_dxc_cache_store PRIVATE zohar_xxhash zohar_warnings)
+
+if(WIN32)
+    add_library(zohar_dxc_cache SHARED render/gpu/zr_dxc_cache_dll.cpp)
+    set_target_properties(zohar_dxc_cache PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME zohar-dxc-cache)
+    target_include_directories(zohar_dxc_cache SYSTEM PRIVATE "${ZOHAR_DXC_INCLUDE_DIR}")
+    target_link_libraries(zohar_dxc_cache PRIVATE zohar_dxc_cache_store zohar_warnings ole32)
 endif()

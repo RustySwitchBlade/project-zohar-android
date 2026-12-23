@@ -12,9 +12,8 @@
 /* Slot helpers: the record is any slot-shaped struct (flags, update and draw at +0, +4, +8). */
 int x2_ov01SlotClaim(int *flags);
 void x2_ov01SlotClear(void *slot);
-/* Unprototyped on purpose: monsSlotRecordRelease (unit_side_table.c) and unitSlotRelease (data_obj_table.c)
- * call it with no argument. */
-void x2_ov01SlotRelease();
+/* Releases one slot: clears the claim bit and both callbacks. Same body as ov01SlotClear. */
+void x2_ov01SlotRelease(void *slot);
 
 /* Claims a callback slot (0x60 bytes). Returned as void *: obj_slot.c uses it as its SaveStack, whose top word
  * is at the update callback's offset, so one struct would need a union that no reader asks for. */

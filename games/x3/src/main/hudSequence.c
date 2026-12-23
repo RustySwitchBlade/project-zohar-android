@@ -512,7 +512,7 @@ void x3_packAppendCallsModeA(PackCall *calls, int callCount) {
 }
 
 void x3_commandListClearStatusLatch(void);
-void x3_commandListModeBAppendEntry(void *call);
+void x3_commandListModeBAppendEntry(PackCall *call);
 
 /* Clears the status latch, then appends callCount pack calls to mode B. */
 void x3_packAppendCallsModeB(PackCall *calls, int callCount) {

@@ -61,12 +61,12 @@ Both hosts open on tab 0 (`Game`, the game's own Options list) and place a tab b
 
 ## The register
 
-`games/x3/ORIGINAL_DEFECTS.txt` is a plain text register of 61 entries. Each entry lists its id, title, `Reported:` line (`at run time` or `no run-time site`), site in `games/x3`, original behaviour, observable effect, and port behaviour. The letter of each id names its class:
+`games/x3/ORIGINAL_DEFECTS.txt` is a plain text register of 62 entries. Each entry lists its id, title, `Reported:` line (`at run time` or `no run-time site`), site in `games/x3`, original behaviour, observable effect, and port behaviour. The letter of each id names its class:
 
 | Class | Meaning | Entries in Episode III |
 | --- | --- | --- |
 | `a` | Reproduced with no option: harmless, not observable, or behaviour the game depends on | 3 (`A1` to `A3`) |
-| `b` | Always fixed because the original access would crash or corrupt memory on a PC | 57 (`B1` to `B57`, 39 reported at run time, 18 with no run-time site) |
+| `b` | Always fixed because the original access would crash or corrupt memory on a PC | 58 (`B1` to `B58`, 40 reported at run time, 18 with no run-time site) |
 | `c` | Reproduced by default, fixed by an option under `game.x3.fix.*` | 1 (`C1`, `game.x3.fix.field_fade_plane`) |
 | `d` | Original limit kept by default, raised by an option under `game.x3.limit.*` | none |
 
@@ -78,11 +78,11 @@ Both hosts open on tab 0 (`Game`, the game's own Options list) and place a tab b
 
 ### Class `b`: always fixed
 
-The 57 class `b` entries bound accesses that read low memory, dereferenced null pointers, divided by zero, or wrote past fixed tables on the console:
+The 58 class `b` entries bound accesses that read low memory, dereferenced null pointers, divided by zero, or wrote past fixed tables on the console:
 
 - **Assertions and memory pools (`B1`, `B25`, `B26`, `B27`)**: `DEBUG_BREAK` (`include/debug_break.h`) reports and counts failed original assertions (`B1`) and continues execution as the console did without a debugger. `x3_memPoolFree` ignores null (`B25`), `x3_poolInit` clamps the movie list's `0xFEE50000`-byte request to upper memory (`B26`), and `x3_poolBlockWalkReport` stops its backward slash scan at the start of the name (`B27`).
 - **Resources, events, and narration (`B3`, `B4`, `B7`, `B22`, `B48`, `B51`, `B52`, `B53`)**: missing resource table keys (`B3`), short stack filter records zero-padded to 15 words (`B4`), Database bank and entry bounds (`B7`), oversized event pictures (`B22`) and costume models over 1 MiB (`B48`), event actor registration past 128 entries (`B51`), unread narration image slots (`B52`), and unterminated 4-byte narration headers (`B53`).
-- **Field, camera, collision, and pathing (`B2`, `B5`, `B6`, `B8`, `B12`, `B13`, `B14`, `B17`, `B23`, `B24`, `B35`, `B36`, `B50`)**: global cloth/hair collision tables of 10 spheres, 10 planes, and 12 cylinders (`B2`), slope indices past 16 (`B5`), keep-off flags and camera area bits (`B6`), map unit setters without an actor (`B8`), camera curve kinds (`B12`), camera falloff without model 0 (`B13`), camera indices past 40 (`B14`), empty walk-mesh centroid modulo zero (`B17`), path agent contacts without a triangle (`B23`), invalid party leader indices (`B24`), field AI checks without player actor or model (`B35`), NPC follow targets pointing inside their own record (`B36`), and uninitialized `y` in elevator box pushes (`B50`).
+- **Field, camera, collision, and pathing (`B2`, `B5`, `B6`, `B8`, `B12`, `B13`, `B14`, `B17`, `B23`, `B24`, `B35`, `B36`, `B50`, `B58`)**: global cloth/hair collision tables of 10 spheres, 10 planes, and 12 cylinders (`B2`), slope indices past 16 (`B5`), keep-off flags and camera area bits (`B6`), map unit setters without an actor (`B8`), camera curve kinds (`B12`), camera falloff without model 0 (`B13`), camera indices past 40 (`B14`), empty walk-mesh centroid modulo zero (`B17`), path agent contacts without a triangle (`B23`), invalid party leader indices (`B24`), field AI checks without player actor or model (`B35`), NPC follow targets pointing inside their own record (`B36`), uninitialized `y` in elevator box pushes (`B50`), and the player's look at a person without a model (`B58`).
 - **Text, UI, and plane glyphs (`B9`, `B10`, `B11`, `B20`, `B21`, `B32`, `B37`, `B41`, `B42`, `B44`, `B49`)**: unclosed text tags (`B9`), reveal speeds of 9 or more (`B10`), backward line-break scans before text start (`B11`), message/balloon distances without actors (`B20`), late face cache callbacks (`B21`), unbounded formatted strings (`B32`), out-of-range plane glyph cells (`B37`), frame text queue overflow (`B41`), plane line-break lookbehind before byte 0 (`B42`), minigame message scans running 33 rounds over 32 entries (`B44`), and select-box channel range checks (`B49`).
 - **Effects and flares (`B15`, `B16`, `B28`, `B29`, `B30`, `B31`, `B39`, `B40`, `B47`)**: effect group release without an image list (`B15`), emissions from released groups (`B16`), coincident curve key times (`B28`), ribbon blend/group/transform bounds (`B29`), missing flare images or palettes (`B30`), full 16-image flare heads (`B31`), unused direction slots (`B39`), spawn items past 40 effect records (`B40`), and ripple/refract ring work-area limits (`B47`).
 - **Scripts, roster, and battles (`B18`, `B19`, `B33`, `B34`, `B38`, `B43`, `B54`, `B55`, `B56`)**: invalid command records in `tecParaGet` (`B18`), battle script natives on empty unit slots (`B19`), map part visibility and transparency indices (`B33`), unresolved script native calls (`B34`), negative or out-of-range roster indices (`B38`), script event handler kinds past 7 (`B43`), missing library argument in `x3_gameStartSbImage` (`B54`), contact battle return without an enemy unit (`B55`), and `isManual` on a unit without a battle actor (`B56`).
@@ -112,7 +112,7 @@ The console's single-precision float units have no infinity and no not-a-number,
 
 | Path | What it holds |
 | --- | --- |
-| `games/x3/ORIGINAL_DEFECTS.txt` | The defect register (61 entries: `A1` to `A3`, `B1` to `B57`, `C1`) |
+| `games/x3/ORIGINAL_DEFECTS.txt` | The defect register (62 entries: `A1` to `A3`, `B1` to `B58`, `C1`) |
 | `games/x3/include/x3_options.h`, `games/x3/port/x3_options.c` | Debug, fix, and `game.x3.system.*` settings |
 | `games/x3/include/x3_options_tabs.h`, `games/x3/port/x3_options_tabs.c` | Settings tabs shared by Options and Title `OPTIONS` |
 | `games/x3/src/main/optionsSceneReturn.c` | `x3_xglMcOptionsReset`, `x3_xglMcOptionsApply`, and `x3_xglMcOptionsStore` |

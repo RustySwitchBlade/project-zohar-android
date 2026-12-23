@@ -130,6 +130,8 @@ struct TestMaterial {
      * image second_image of the test set. */
     bool second = false;
     uint32_t second_image = kNone;
+    /* A texture animation, in a twin of version 3 or later: the materials of its frames. */
+    uint32_t frame_first = 0, frame_count = 0;
 };
 
 struct TestBlock {
@@ -142,7 +144,8 @@ struct TestBlock {
     float multiply_color[4] = {1, 1, 1, 1};
 };
 
-/* A model twin, version 2: a header of 0x108 bytes with a table of 16 sections. With emboss vectors
+/* A model twin, version 2: a header of 0x108 bytes with a table of 16 sections. Of version 3 the
+ * material record has 0x140 bytes, with the frames of a texture animation. With emboss vectors
  * (9 per vertex) a twin of version 7: a header of 0x110 bytes, 17 sections, the longer material
  * record of 0x160 bytes. */
 std::vector<uint8_t> build_model_twin(const uint8_t key[16], const std::vector<TestBlock> &blocks,
@@ -151,7 +154,7 @@ std::vector<uint8_t> build_model_twin(const uint8_t key[16], const std::vector<T
     if (emboss)
         version = 7;
     const int sections = emboss ? 17 : 16;
-    const size_t material_size = emboss ? 0x160 : 0x100;
+    const size_t material_size = emboss ? 0x160 : version == 3 ? 0x140 : 0x100;
     std::vector<uint8_t> section[17];
     uint32_t count[17] = {};
     uint32_t vertex_total = 0, run_total = 0;
@@ -261,6 +264,10 @@ std::vector<uint8_t> build_model_twin(const uint8_t key[16], const std::vector<T
         for (int k = 0; k < 4; k++)
             put_f32(out, at + 0xD8 + k * 4, m.color[k]);
         put_f32(out, at + 0xFC, m.alpha_scale);
+        if (material_size >= 0x140) {
+            put_u32(out, at + 0x120, m.frame_first);
+            put_u32(out, at + 0x124, m.frame_count);
+        }
         if (material_size >= 0x160)
             put_u32(out, at + 0x15C, m.vertex_format);
         count[2]++;
@@ -2504,9 +2511,88 @@ void material_keep_beyond(ZrTextureSet *set, const uint8_t set_key[16]) {
     zr_scene_set_vertex_stage(ctx, stage_before, 0);
 }
 
+/* A texture animation: a material with three frames shows the frame of the logic frame (the count of
+ * logic frames modulo the number of frames), and an item's set-up is kept by the frame it shows, so
+ * that the set-up of a frame is taken again when the animation comes back to it. */
+void texture_animation() {
+    uint8_t set_key[16], key[16];
+    for (int i = 0; i < 16; i++) {
+        set_key[i] = static_cast<uint8_t>(0x30 + i);
+        key[i] = static_cast<uint8_t>(0xE0 + i);
+    }
+    /* Three images of 16 x 16: red, green and blue. */
+    const uint8_t colors[3][3] = {{200, 0, 0}, {0, 200, 0}, {0, 0, 200}};
+    std::vector<TestImage> images(3);
+    for (uint32_t i = 0; i < 3; i++) {
+        images[i] = TestImage{16, 16, i * 8, 1, 0, 0, 0, kNone, std::vector<uint8_t>(16 * 16 * 4)};
+        for (int p = 0; p < 16 * 16; p++) {
+            std::memcpy(&images[i].rgba[p * 4], colors[i], 3);
+            images[i].rgba[p * 4 + 3] = 128;
+        }
+    }
+    const std::vector<uint8_t> set_twin = build_texture_twin(set_key, images);
+    /* Material 0 is the animation, 1 to 3 its frames, each with one of the images. */
+    std::vector<TestMaterial> materials(4);
+    for (uint32_t i = 0; i < 4; i++) {
+        TestMaterial &m = materials[i];
+        m.textured = true;
+        m.log2_width = m.log2_height = 4;
+        m.width = m.height = 16;
+        m.bound_image = i == 0 ? 0 : i - 1;
+        m.base_block = m.bound_image * 8;
+    }
+    materials[0].frame_first = 1;
+    materials[0].frame_count = 3;
+    std::vector<TestVertex> v;
+    quad(v, 100, 100, 164, 164, 0, 1);
+    std::vector<TestBlock> blocks(1);
+    blocks[0] = {"animated", false, false, ZR_FAMILY_PLAIN, ZR_VARIANT_VERTEX_COLOR, {{0, v}}};
+    const std::vector<uint8_t> twin = build_model_twin(key, blocks, materials, set_key, 3);
+    ZrModel *model = zr_model_open_memory(ctx, twin.data(), twin.size());
+    ZrTextureSet *set = zr_texture_set_open_memory(ctx, set_twin.data(), set_twin.size());
+    ZTEST_CHECK(model != nullptr);
+    ZTEST_CHECK(set != nullptr);
+    if (model && set) {
+        const ZrViewParams view = pixel_view();
+        const ZrtClockMode mode = zrt_clock_mode();
+        zrt_clock_set_mode(ZRT_CLOCK_STEP);
+        /* Two turns of the animation, each logic frame drawn twice. */
+        for (int n = 0; n < 6; n++) {
+            const uint64_t before = zrt_clock_frame_count();
+            zrt_clock_mark_span(2, true);
+            const uint64_t logic = zrt_clock_frame_count();
+            ZTEST_CHECK_EQ(logic, before + 1);
+            const uint8_t *expected = colors[logic % 3];
+            for (int draw = 0; draw < 2; draw++) {
+                ZrDrawItem it;
+                zr_draw_item_default(&it, model, set, 0);
+                it.key = 0xA100u;
+                ZrFrame *f = begin_frame();
+                zr_scene_begin_view(f, &view);
+                zr_scene_draw(f, &it, 1);
+                zr_scene_end_view(f);
+                ZrSceneStats stats;
+                zr_scene_stats(f, &stats);
+                zr_frame_submit(f);
+                read();
+                ZTEST_CHECK(near(132, 132, expected[0], expected[1], expected[2], 5));
+                /* A frame drawn again, or a frame of the second turn, takes the kept set-up. */
+                ZTEST_CHECK_EQ(stats.items_prepared, (draw == 0 && n < 3) ? 1u : 0u);
+            }
+        }
+        zrt_clock_set_mode(mode);
+    }
+    if (model)
+        zr_model_close(model);
+    if (set)
+        zr_texture_set_close(set);
+}
+
 /* stage_ground_guard / ground_skip: a flat horizontal triangle with a vertex beyond the original's
- * clip volume is kept when below the camera (ground) and dropped when wholly above the camera's
- * world Y (overhead ceiling/prop), identically on the processor and the card. */
+ * clip volume is kept when upward-facing below the camera (ground) or when all vertices have w > 0,
+ * and dropped when it has w <= 0 and either lies wholly above the camera's world Y (overhead prop)
+ * or faces downward in the world (ceiling viewed from above, even when below the camera's Y, across
+ * both even and odd strip parity), identically on the processor and the card. */
 void ground_guard_overhead(ZrTextureSet *set, const uint8_t set_key[16]) {
     const int stage_before = zr_scene_vertex_stage(ctx);
     const float n = 0.5f, far_plane = 100.0f, t = 0.4f, aspect = 512.0f / 448.0f, guard = 8.0f, range = 16000000.0f;
@@ -2537,7 +2623,7 @@ void ground_guard_overhead(ZrTextureSet *set, const uint8_t set_key[16]) {
     persp.camera.far_z = far_plane;
 
     std::vector<TestMaterial> materials(1);
-    std::vector<TestBlock> blocks(3);
+    std::vector<TestBlock> blocks(10);
     blocks[0] = {"overhead_w_neg",
                  false,
                  false,
@@ -2559,6 +2645,58 @@ void ground_guard_overhead(ZrTextureSet *set, const uint8_t set_key[16]) {
                  ZR_VARIANT_VERTEX_COLOR,
                  {{0, {vertex(0.0f, -0.1f, -2.0f, 60, 180, 120), vertex(-5.0f, -0.1f, 0.2f, 60, 180, 120),
                        vertex(5.0f, -0.1f, 0.2f, 60, 180, 120)}}}};
+    blocks[3] = {"ceiling_below_w_neg_even",
+                 false,
+                 false,
+                 ZR_FAMILY_PLAIN,
+                 ZR_VARIANT_VERTEX_COLOR,
+                 {{0, {vertex(0.0f, -0.1f, -2.0f, 180, 120, 60), vertex(5.0f, -0.1f, 0.2f, 180, 120, 60),
+                       vertex(-5.0f, -0.1f, 0.2f, 180, 120, 60)}}}};
+    blocks[4] = {"ceiling_below_w_neg_odd",
+                 false,
+                 false,
+                 ZR_FAMILY_PLAIN,
+                 ZR_VARIANT_VERTEX_COLOR,
+                 {{0, {vertex(0.0f, -0.1f, -2.0f, 180, 120, 60), vertex(0.0f, -0.1f, -2.0f, 180, 120, 60),
+                       vertex(-5.0f, -0.1f, 0.2f, 180, 120, 60), vertex(5.0f, -0.1f, 0.2f, 180, 120, 60)}}}};
+    blocks[5] = {"ground_w_neg_odd",
+                 false,
+                 false,
+                 ZR_FAMILY_PLAIN,
+                 ZR_VARIANT_VERTEX_COLOR,
+                 {{0, {vertex(0.0f, -0.1f, -2.0f, 60, 180, 120), vertex(0.0f, -0.1f, -2.0f, 60, 180, 120),
+                       vertex(5.0f, -0.1f, 0.2f, 60, 180, 120), vertex(-5.0f, -0.1f, 0.2f, 60, 180, 120)}}}};
+    blocks[6] = {"ceiling_below_w_pos",
+                 false,
+                 false,
+                 ZR_FAMILY_PLAIN,
+                 ZR_VARIANT_VERTEX_COLOR,
+                 {{0, {vertex(0.0f, -0.1f, -2.0f, 180, 120, 60), vertex(10.0f, -0.1f, -0.55f, 180, 120, 60),
+                       vertex(-10.0f, -0.1f, -0.55f, 180, 120, 60)}}}};
+    /* Sloped upward-facing surface rising above camera Y within 0.25 units of the camera (e.g. ev2380 console): dropped. */
+    blocks[7] = {"sloped_close_console_w_neg",
+                 false,
+                 false,
+                 ZR_FAMILY_PLAIN,
+                 ZR_VARIANT_VERTEX_COLOR,
+                 {{0, {vertex(0.0f, 0.22f, -2.0f, 180, 120, 60), vertex(-5.0f, -0.044f, 0.2f, 180, 120, 60),
+                       vertex(5.0f, -0.044f, 0.2f, 180, 120, 60)}}}};
+    /* Uphill ramp rising above camera Y with >= 0.25 clearance above its plane: kept. */
+    blocks[8] = {"uphill_ramp_w_neg",
+                 false,
+                 false,
+                 ZR_FAMILY_PLAIN,
+                 ZR_VARIANT_VERTEX_COLOR,
+                 {{0, {vertex(0.0f, 0.5f, -2.0f, 60, 180, 120), vertex(-5.0f, -0.6f, 0.2f, 60, 180, 120),
+                       vertex(5.0f, -0.6f, 0.2f, 60, 180, 120)}}}};
+    /* Downward-facing sloped ceiling straddling camera Y with w <= 0: dropped. */
+    blocks[9] = {"sloped_ceiling_straddle_w_neg",
+                 false,
+                 false,
+                 ZR_FAMILY_PLAIN,
+                 ZR_VARIANT_VERTEX_COLOR,
+                 {{0, {vertex(0.0f, 0.5f, -2.0f, 180, 120, 60), vertex(5.0f, -0.6f, 0.2f, 180, 120, 60),
+                       vertex(-5.0f, -0.6f, 0.2f, 180, 120, 60)}}}};
     uint8_t key[16];
     for (int i = 0; i < 16; i++)
         key[i] = static_cast<uint8_t>(0xD2 + i);
@@ -2574,7 +2712,7 @@ void ground_guard_overhead(ZrTextureSet *set, const uint8_t set_key[16]) {
         ZrVertexStageCompare before = {}, after = {};
         if (stage == ZR_VERTEX_STAGE_COMPARE)
             zr_scene_vertex_stage_compare(&before);
-        for (uint32_t b = 0; b < 3; b++) {
+        for (uint32_t b = 0; b < 10; b++) {
             ZrDrawItem it;
             zr_draw_item_default(&it, model, set, b);
             it.key = 0x9900u + b;
@@ -2585,12 +2723,20 @@ void ground_guard_overhead(ZrTextureSet *set, const uint8_t set_key[16]) {
             zr_frame_submit(f);
             zr_scene_settle(ctx);
             read();
-            if (b == 0) {
+            if (b == 0 || b == 7) {
                 ZTEST_CHECK(background(256, 168));
             } else if (b == 1) {
                 ZTEST_CHECK(near(256, 168, 120, 60, 180));
-            } else {
+            } else if (b == 2 || b == 5) {
                 ZTEST_CHECK(near(256, 280, 60, 180, 120));
+            } else if (b == 3 || b == 4) {
+                ZTEST_CHECK(background(256, 280));
+            } else if (b == 6) {
+                ZTEST_CHECK(near(256, 280, 180, 120, 60));
+            } else if (b == 8) {
+                ZTEST_CHECK(near(256, 224, 60, 180, 120));
+            } else {
+                ZTEST_CHECK(background(256, 224));
             }
         }
         if (stage == ZR_VERTEX_STAGE_COMPARE) {
@@ -2599,6 +2745,100 @@ void ground_guard_overhead(ZrTextureSet *set, const uint8_t set_key[16]) {
             const ZrVertexStageDiff &d1 = after.integer[ZR_FAMILY_PLAIN][ZR_VARIANT_VERTEX_COLOR];
             ZTEST_CHECK_EQ(d1.differ - d0.differ, 0u);
             ZTEST_CHECK_EQ(d1.triangles_differ - d0.triangles_differ, 0u);
+        }
+    }
+    zr_model_close(model);
+    zr_scene_set_vertex_stage(ctx, stage_before, 0);
+}
+
+/* ZR_ITEM_KEEP_SLOPED: a sloped canopy triangle (|n.y| ~= 0.59, steeper than the 45-degree ground
+ * rule) crossing w <= 0 is dropped without ZR_ITEM_KEEP_SLOPED and kept with it, whereas a vertical
+ * wall/hologram triangle (n.y == 0) crossing w <= 0 stays dropped in both cases, identically across
+ * every vertex stage. */
+void ground_guard_keep_sloped(ZrTextureSet *set, const uint8_t set_key[16]) {
+    const int stage_before = zr_scene_vertex_stage(ctx);
+    const float n = 0.5f, far_plane = 100.0f, t = 0.4f, aspect = 512.0f / 448.0f, guard = 8.0f, range = 16000000.0f;
+    ZrViewParams persp = pixel_view();
+    std::memset(persp.clip_matrix, 0, sizeof(persp.clip_matrix));
+    persp.clip_matrix[0] = 1.0f / (t * guard * aspect);
+    persp.clip_matrix[5] = 1.0f / (t * guard);
+    persp.clip_matrix[10] = -(far_plane + n) / (far_plane - n);
+    persp.clip_matrix[11] = -1.0f;
+    persp.clip_matrix[14] = -2.0f * far_plane * n / (far_plane - n);
+    persp.screen_scale[0] = 256.0f * guard;
+    persp.screen_scale[1] = -224.0f * guard;
+    persp.screen_scale[2] = -range / 2;
+    persp.screen_offset[0] = 2048.0f;
+    persp.screen_offset[1] = 2048.0f;
+    persp.screen_offset[2] = range / 2;
+    persp.camera.id = 93;
+    persp.camera.flags = ZR_VIEW_CAMERA_VALID;
+    identity(persp.camera.view);
+    persp.camera.position[3] = 1.0f;
+    persp.camera.tan_half_fov = t;
+    persp.camera.aspect = aspect;
+    persp.camera.guard = guard;
+    persp.camera.near_z = n;
+    persp.camera.far_z = far_plane;
+
+    std::vector<TestMaterial> materials(1);
+    std::vector<TestBlock> blocks(2);
+    blocks[0] = {"sloped_canopy_w_neg",
+                 false,
+                 false,
+                 ZR_FAMILY_PLAIN,
+                 ZR_VARIANT_VERTEX_COLOR,
+                 {{0, {vertex(-3.0f, -1.2f, -2.0f, 60, 180, 120), vertex(3.0f, -1.2f, -2.0f, 60, 180, 120),
+                       vertex(0.0f, 1.8f, 0.2f, 60, 180, 120)}}}};
+    blocks[1] = {"vertical_wall_w_neg",
+                 false,
+                 false,
+                 ZR_FAMILY_PLAIN,
+                 ZR_VARIANT_VERTEX_COLOR,
+                 {{0, {vertex(-3.0f, -1.5f, -1.0f, 180, 60, 120), vertex(-3.0f, 1.5f, -1.0f, 180, 60, 120),
+                       vertex(3.0f, 0.0f, 0.2f, 180, 60, 120)}}}};
+    uint8_t key[16];
+    for (int i = 0; i < 16; i++)
+        key[i] = static_cast<uint8_t>(0xD4 + i);
+    const std::vector<uint8_t> twin = build_model_twin(key, blocks, materials, set_key);
+    ZrModel *model = zr_model_open_memory(ctx, twin.data(), twin.size());
+    ZTEST_CHECK(model != nullptr);
+    if (!model)
+        return;
+    for (uint32_t sloped : {0u, 1u}) {
+        for (int stage :
+             {ZR_VERTEX_STAGE_PRECISE, ZR_VERTEX_STAGE_FAST, ZR_VERTEX_STAGE_VERY_FAST, ZR_VERTEX_STAGE_COMPARE}) {
+            if (zr_scene_set_vertex_stage(ctx, stage, 0) != stage)
+                continue;
+            ZrVertexStageCompare before = {}, after = {};
+            if (stage == ZR_VERTEX_STAGE_COMPARE)
+                zr_scene_vertex_stage_compare(&before);
+            for (uint32_t b = 0; b < 2; b++) {
+                ZrDrawItem it;
+                zr_draw_item_default(&it, model, set, b);
+                it.key = 0x9980u + b + sloped * 4u;
+                if (sloped)
+                    it.flags |= ZR_ITEM_KEEP_SLOPED;
+                ZrFrame *f = begin_frame();
+                zr_scene_begin_view(f, &persp);
+                zr_scene_draw(f, &it, 1);
+                zr_scene_end_view(f);
+                zr_frame_submit(f);
+                zr_scene_settle(ctx);
+                read();
+                if (b == 0 && sloped) {
+                    ZTEST_CHECK(near(256, 224, 60, 180, 120));
+                } else {
+                    ZTEST_CHECK(background(256, 224));
+                }
+            }
+            if (stage == ZR_VERTEX_STAGE_COMPARE) {
+                zr_scene_vertex_stage_compare(&after);
+                const ZrVertexStageDiff &d0 = before.integer[ZR_FAMILY_PLAIN][ZR_VARIANT_VERTEX_COLOR];
+                const ZrVertexStageDiff &d1 = after.integer[ZR_FAMILY_PLAIN][ZR_VARIANT_VERTEX_COLOR];
+                ZTEST_CHECK_EQ(d1.differ - d0.differ, 0u);
+                ZTEST_CHECK_EQ(d1.triangles_differ - d0.triangles_differ, 0u);
+            }
         }
     }
     zr_model_close(model);
@@ -2648,15 +2888,15 @@ void frustum_cull_items(ZrTextureSet *set, const uint8_t set_key[16]) {
     blocks[0].family = ZR_FAMILY_PLAIN;
     blocks[0].variant = ZR_VARIANT_VERTEX_COLOR;
     blocks[0].vertices = quad_xy(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 128, 64, 32);
-    /* 1: rigid quad straddling camera near plane (z from -4 to +2) */
+    /* 1: rigid upward-facing sloped quad straddling camera near plane (z from -4 to +2) */
     blocks[1].name = "straddle";
     blocks[1].family = ZR_FAMILY_PLAIN;
     blocks[1].variant = ZR_VARIANT_VERTEX_COLOR;
     blocks[1].vertices = {
-        vertex(-2.0f, -2.0f, -4.0f, 32, 128, 64),
-        vertex(2.0f, -2.0f, -4.0f, 32, 128, 64),
-        vertex(-2.0f, 2.0f, 2.0f, 32, 128, 64),
-        vertex(2.0f, 2.0f, 2.0f, 32, 128, 64),
+        vertex(2.0f, 2.0f, -4.0f, 32, 128, 64),
+        vertex(-2.0f, 2.0f, -4.0f, 32, 128, 64),
+        vertex(2.0f, -2.0f, 2.0f, 32, 128, 64),
+        vertex(-2.0f, -2.0f, 2.0f, 32, 128, 64),
     };
     /* 2: 2-bone skinned quad whose bind-pose vertices live far off-screen at x = 100 */
     blocks[2].name = "skinned";
@@ -2798,8 +3038,9 @@ void frustum_cull_items(ZrTextureSet *set, const uint8_t set_key[16]) {
         ZTEST_CHECK_EQ(st.vertices_in, 0u);
     }
 
-    /* 7. Skinned block with ZR_ITEM_MIRROR_Y + single-sided: bone places vertices at y = +6 (above
-     * view without mirror), mirror flips to y = -6, part_matrix shifts y by +6 -> y = 0 (on-screen!). */
+    /* 7. Skinned block with ZR_ITEM_MIRROR_Y (both single-sided and two-sided): bone places vertices
+     * at y = +6 (above view without mirror), mirror flips to y = -6, part_matrix shifts y by +6 ->
+     * y = 0 (on-screen!). */
     {
         float bones[2 * 16], part[16];
         translate(bones, -100.0f, 6.0f, 0.0f);
@@ -2816,6 +3057,13 @@ void frustum_cull_items(ZrTextureSet *set, const uint8_t set_key[16]) {
         run_item(persp, it, st);
         ZTEST_CHECK_EQ(st.items_culled, 0u);
         ZTEST_CHECK(st.vertices_in > 0u);
+        /* Two-sided (ZR_SIDES_BOTH) also mirrors Y cleanly (e.g. floor-reflection clones). */
+        it.sides = ZR_SIDES_BOTH;
+        run_item(persp, it, st);
+        read();
+        ZTEST_CHECK_EQ(st.items_culled, 0u);
+        ZTEST_CHECK(st.vertices_in > 0u);
+        ZTEST_CHECK(near(256, 224, 64, 32, 128));
         /* Without mirror (y = +12 at z = -10, far above view), it is culled. */
         it.flags &= ~static_cast<uint16_t>(ZR_ITEM_MIRROR_Y);
         run_item(persp, it, st);
@@ -2893,6 +3141,7 @@ int main(int argc, char **argv) {
     camera_history();
     view_depths();
     view_culling();
+    texture_animation();
 
     /* ---- The texture set: a red ramp, and a sheet with a green ramp in a region ---- */
     uint8_t set_key[16], other_key[16], model_key[16];
@@ -4291,11 +4540,12 @@ int main(int argc, char **argv) {
             it.sides = ZR_SIDES_BACK;
             draw_one(flat);
             ZTEST_CHECK(background(150, 300));
-            /* Without the face test the mirror does not apply. */
+            /* Two-sided skinned blocks mirror Y cleanly as well (matching PS2 VU1 behavior
+             * where floor-reflection clones use two-sided blocks). */
             it.sides = ZR_SIDES_BOTH;
-            it.part_matrix = nullptr;
             draw_one(flat);
-            ZTEST_CHECK(near(150, 150, 128, 128, 128, 1));
+            ZTEST_CHECK(near(150, 300, 128, 128, 128, 1) && background(150, 150));
+            ZTEST_CHECK(near(150, 250, 128, 128, 128, 1) && background(150, 240) && background(150, 355));
         }
 
         /* ---- The shape blend ---- */
@@ -4831,6 +5081,7 @@ int main(int argc, char **argv) {
     map_depth_offset(set, set_key);
     material_keep_beyond(set, set_key);
     ground_guard_overhead(set, set_key);
+    ground_guard_keep_sloped(set, set_key);
     frustum_cull_items(set, set_key);
 
     /* ---- A caller outside the console's float mode is caught ---- */

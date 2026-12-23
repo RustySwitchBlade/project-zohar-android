@@ -10,6 +10,7 @@
 #include "main/pad_data.h"
 #include "ov02/battle_stat_flags.h"
 #include "ov02/calc_hit.h"
+#include "x3_cheats.h"
 
 extern int x3_padMode;
 extern short x3_padData;
@@ -350,7 +351,9 @@ s32 x3_calcBoostChk(BattleUnit *battleUnit, s32 boostColumn) {
         return 0;
     }
     gauge = x3_boostGaugeGet(battleUnit);
-    if (boostColumn == 1 && gauge->stock <= 0) {
+    if (boostColumn == 1 && gauge->stock <= 0 &&
+        !(x3_cheat_max_boost() && battleUnit->stats->lookupKey > 0 &&
+          battleUnit->stats->lookupKey < BATTLE_UNIT_COUNT)) {
         return 0;
     }
     return 1;

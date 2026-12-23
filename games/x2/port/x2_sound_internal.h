@@ -18,6 +18,7 @@ typedef struct X2SndSample {
     uint32_t rate;
     uint16_t pitch;   /* the record's pitch: rate * 4096 / 48000 */
     uint8_t root_key; /* the note at which the sample plays at its own rate */
+    int8_t fine_tune; /* sample fine tune (+0x0B), subtracted in pitch calculation */
     bool silent;      /* a placeholder ("-- no sample --"): its data is not ADPCM */
 } X2SndSample;
 
@@ -26,7 +27,7 @@ typedef struct X2SndLayer {
     uint16_t envelope1, envelope2;
     uint8_t volume, pan;
     int8_t coarse_tune, fine_tune;
-    uint8_t key_follow, unknown_0b, one_shot, mode;
+    uint8_t key_follow, group, one_shot, mode;
 } X2SndLayer;
 
 typedef struct X2SndKey {
@@ -37,6 +38,7 @@ typedef struct X2SndKey {
 
 typedef struct X2SndProgram {
     uint8_t volume;
+    uint8_t lfo_wave; /* PRGp +0x18: low 7 bits waveform (0=saw, 3=tri, 4=parabolic), bit 7 = key sync */
     uint16_t note_map[128];
 } X2SndProgram;
 
@@ -58,12 +60,16 @@ typedef struct X2SndBankSlot {
 typedef struct X2SndChannel {
     uint8_t bank, program;
     uint8_t volume, pan, expression;
-    uint8_t modulation, reverb;
-    uint8_t priority;
+    uint8_t modulation, lfo_freq, reverb;
+    uint8_t portamento;
+    int8_t fine_tune; /* CC 19 / RPN 0/1: -64..+63 in 1/64-semitone units */
+    int8_t last_note; /* last note_on note for portamento, or -1 */
+    uint8_t priority; /* 0 = highest, 127 = lowest */
     uint16_t bend; /* 0 to 0x3FFF, 0x2000 is the centre */
     uint8_t bend_range;
     uint8_t parameter_msb, parameter_lsb;
     bool parameter_registered; /* data entry goes to a registered parameter, else to a non-registered one */
+    uint32_t lfo_phase;        /* free-running channel LFO phase */
 } X2SndChannel;
 
 typedef struct X2SndUnit {
@@ -73,24 +79,30 @@ typedef struct X2SndUnit {
 
 /* One voice of the bank as the driver uses it. */
 typedef struct X2SndVoice {
-    bool used;   /* started by a note and not seen idle since */
-    bool held;   /* note on received, no note off yet */
+    bool used;     /* started by a note and not seen idle since */
+    bool held;     /* note on received, no note off yet */
+    bool released; /* key off sent to the bank */
     bool one_shot;
-    uint8_t unit, channel, note, slot, layer;
+    uint8_t unit, channel, note, slot, layer, group;
     int8_t player; /* the sequence player that started it, -1 for a message of the game */
     uint8_t priority;
     uint8_t velocity;
     uint8_t layer_volume, layer_pan, program_volume;
+    uint8_t lfo_wave;
     uint16_t sample_pitch;
+    uint16_t envelope2;
     int32_t tune; /* fixed transposition in 1/64 semitone: note against root key, coarse and fine tune */
     uint32_t age;
+    uint32_t note_id; /* shared by the layers of one note_on */
+    uint32_t lfo_phase;
+    double porta_offset; /* remaining portamento offset in 1/64 semitone */
+    double porta_step;   /* portamento step per tick in 1/64 semitone */
 } X2SndVoice;
 
-/* The effect unit: the reverb of both cores. */
+/* One effect unit: FX 0 drives Core 0 reverb, FX 1 drives Core 1 reverb. */
 typedef struct X2SndEffect {
     int type;
-    uint8_t level; /* the return level the game sets */
-    uint8_t depth; /* the depth a song sets */
+    uint8_t volume; /* 0..127, shared by x2_snd_set_effect_volume and MIDI NRPN 3/0 or 3/16 */
     uint8_t pan;
     uint8_t delay, feedback;
 } X2SndEffect;
@@ -149,9 +161,9 @@ typedef struct X2SndState {
     X2SndUnit units[X2_SND_UNITS];
     X2SndVoice voices[X2_SND_VOICES];
     uint32_t voice_age;
+    uint32_t next_note_id;
     uint32_t reverb_send[ZA_CORES];
-    X2SndEffect effect;
-    uint64_t lfo_frames;
+    X2SndEffect effects[ZA_CORES];
 
     X2SndSequence sequences[X2_SND_SEQUENCES];
     X2SndPlayer players[X2_SND_PLAYERS];
@@ -168,8 +180,10 @@ void x2_snd_unlock(void);
 /* Applies one MIDI message to a unit. player is the sequence player that sends it, or -1. The
  * caller holds the lock. */
 void x2_snd_dispatch(int unit, int status, int data1, int data2, int player);
-/* Releases the notes a player holds. The caller holds the lock. */
+/* Fast-releases all voices of a player (on stop/pause). The caller holds the lock. */
 void x2_snd_release_player(int player);
+/* Normal-releases held non-one-shot voices of a player (at sequence loop jump). The caller holds the lock. */
+void x2_snd_release_player_looping(int player);
 /* Advances every sequence player by frames output frames. The caller holds the lock. */
 void x2_snd_sequences_tick(int frames);
 /* Frees every sequence. */

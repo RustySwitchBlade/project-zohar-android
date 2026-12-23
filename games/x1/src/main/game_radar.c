@@ -12,6 +12,7 @@
 #include "x1_boot.h"
 #include "x1_field_screens.h"
 #include "x1_nml.h"
+#include "x1_minimap.h"
 #include "zohar/zlog.h"
 #include "x1_frame.h"
 
@@ -25,7 +26,6 @@
  * alpha, 0..RADAR_RATE_MAX; the ping ring is drawn as RADAR_PING_SEGMENTS
  * quads and grows RADAR_PING_RING_WIDTH wide. */
 #define RADAR_ACTOR_COUNT 64
-#define RADAR_ENEMY_COUNT 16
 #define RADAR_RATE_MAX 128
 #define RADAR_WORLD_SCALE 64.0f
 #define RADAR_RANGE_X 0x380
@@ -82,6 +82,8 @@ typedef struct RadarDrawRecord {
     u32 ping_rgba[RADAR_PING_VERTICES];
     u32 ping_depth;
     int scissor[4]; /* x0, x1, y0, y1 in pixels, inclusive */
+    int minimap;
+    MinimapView view;
     int marker_count;
     RadarMarker markers[RADAR_ACTOR_COUNT + 1];
 } RadarDrawRecord;
@@ -94,7 +96,7 @@ extern void x1_nmlModelDirectDraw(int mode, void (*draw)(void *user), void *user
 
 static void DrawActorPoint(RadarDrawRecord *record, float angle, int *position, u32 *color);
 static void DrawRadarPing(RadarDrawRecord *record, int *);
-static void DrawRadarInfo(RadarDrawRecord *record, int *);
+static void DrawRadarInfo(RadarDrawRecord *record, const RadarOrigin *origin, const Actor *player);
 
 static const char radarTexturePath[32] = "data\\yajima\\cf_rader00.xtx";
 
@@ -106,7 +108,8 @@ static u8 radarRate;
 /* 0 while the radar is drawn again for a frame that starts no logic frame. */
 static int radarAdvance = 1;
 static RadarOrigin radarOrigin;
-static int radarDrawn; /* the last logic frame drew the radar */
+static int radarDrawn;   /* the last logic frame drew the radar */
+static int radarMinimap; /* an enabled mod requests the field minimap */
 
 static u8 ping;
 
@@ -140,6 +143,18 @@ static ZrImage *RadarTexture(int palette, int *width, int *height) {
     return image;
 }
 
+static void RadarDrawActorMarkers(ZrFrame *frame, const RadarDrawRecord *record) {
+    for (int i = 0; i < record->marker_count; i++) {
+        const RadarMarker *marker = &record->markers[i];
+        Zr2dVertex vertices[3];
+        for (int corner = 0; corner < 3; corner++) {
+            x1_screen_vertex(&vertices[corner], marker->x[corner], marker->y[corner], marker->depth, marker->rgba, 0.0f,
+                             0.0f);
+        }
+        zr_2d_triangles(frame, vertices, 3);
+    }
+}
+
 /*
  * Draws a frame's radar: the three sprites of the picture with blending, the ping ring as a
  * strip with alpha fading outward, cut to the inside of the picture, and the markers as flat
@@ -148,9 +163,7 @@ static ZrImage *RadarTexture(int palette, int *width, int *height) {
  * The original asked for smoothed edges of the markers, which the render services do not
  * offer.
  */
-static void RadarDrawMarkers(void *user) {
-    const RadarDrawRecord *record = user;
-    ZrFrame *frame = x1_screen_frame();
+static void RadarDrawOriginal(ZrFrame *frame, const RadarDrawRecord *record) {
     Zr2dVertex vertices[RADAR_PING_VERTICES];
     ZrState state;
     ZrImage *image;
@@ -158,9 +171,6 @@ static void RadarDrawMarkers(void *user) {
     int height;
     int i;
 
-    if (frame == 0) {
-        return;
-    }
     zr_state_default(&state);
     state.blend = ZR_BLEND_NORMAL;
     state.depth_test = ZR_DEPTH_GREATER;
@@ -206,25 +216,28 @@ static void RadarDrawMarkers(void *user) {
     /* The markers, without the scissor. */
     state.scissor_enable = 0;
     zr_2d_set_state(frame, &state);
-    for (i = 0; i < record->marker_count; i++) {
-        const RadarMarker *marker = &record->markers[i];
-        int corner;
-        for (corner = 0; corner < 3; corner++) {
-            x1_screen_vertex(&vertices[corner], marker->x[corner], marker->y[corner], marker->depth, marker->rgba, 0.0f,
-                             0.0f);
-        }
-        zr_2d_triangles(frame, vertices, 3);
-    }
+    RadarDrawActorMarkers(frame, record);
 }
 
 /* The radar is interface, drawn at its place inside the model library's flush, before the world
  * effects. */
 static void RadarDraw(void *user) {
+    const RadarDrawRecord *record = user;
+    ZrFrame *frame = x1_screen_frame();
+
+    if (frame == 0) {
+        return;
+    }
     x1_frame_layer_begin(ZR_LAYER_INTERFACE);
     /* The radar sits at the right edge of the picture: its sprites, ring, scissor and markers
      * keep their distance to it. */
     x1_frame_anchor_set(ZR_ANCHOR_RIGHT);
-    RadarDrawMarkers(user);
+    if (record->minimap) {
+        x1_minimap_draw(frame, &record->view, record->sprite_depth);
+        RadarDrawActorMarkers(frame, record);
+    } else {
+        RadarDrawOriginal(frame, record);
+    }
     x1_frame_anchor_set(ZR_ANCHOR_CENTRE);
     x1_frame_layer_end();
 }
@@ -250,6 +263,7 @@ void x1_GameRadarLogicFrame(void) {
 
 void x1_GameRadarDraw(RadarOrigin *origin) {
     RadarDrawRecord *record;
+    const Actor *player = x1_GameLoopState.controlled_actor;
     int xOrigin;
     int yOrigin;
 
@@ -259,6 +273,9 @@ void x1_GameRadarDraw(RadarOrigin *origin) {
 
     radarOrigin = *origin;
     radarDrawn = 1;
+    if (player == 0) {
+        return;
+    }
     if (radarAdvance) {
         radarRateFrom = radarRate;
     }
@@ -282,32 +299,38 @@ void x1_GameRadarDraw(RadarOrigin *origin) {
     }
     memset(record, 0, sizeof(*record));
     radarShownRate = x1_StepBetween(radarRateFrom, radarRate, reached);
+    cycleShown = (u32)x1_StepBetween(0, 0x10, reached) - 0x10;
+    record->sprite_depth = origin->depth;
+    if (radarMinimap) {
+        record->minimap = 1;
+        record->view = (MinimapView){player->data_header, player->position.x, player->position.y, player->position.z,
+                                     (unsigned int)radarShownRate};
+        DrawRadarInfo(record, origin, player);
+        x1_nmlModelDirectDraw(RADAR_DIRECT_MODE, RadarDraw, record);
+        return;
+    }
     if (radarAdvance) {
         /* The ring is drawn at the radius of this call and moves on after the draw: it ends
          * the logic frame where the call before left off plus one step. */
         pingFrom = pingDrawn;
         pingDrawn = ping;
     }
-    radarShownPing = (pingFrom <= pingDrawn || reached >= 1.0f) ? x1_StepBetween(pingFrom, pingDrawn, reached)
-                                                                : pingFrom;
-    cycleShown = (u32)x1_StepBetween(0, 0x10, reached) - 0x10;
-    record->sprite_rgba =
-        x1_screen_rgba(origin->red, origin->green, origin->blue, origin->alpha * radarShownRate >> 7);
-    record->sprite_depth = origin->depth;
+    radarShownPing =
+        (pingFrom <= pingDrawn || reached >= 1.0f) ? x1_StepBetween(pingFrom, pingDrawn, reached) : pingFrom;
+    record->sprite_rgba = x1_screen_rgba(origin->red, origin->green, origin->blue, origin->alpha * radarShownRate >> 7);
     xOrigin = origin->x * 16;
     yOrigin = origin->y * 16;
     /* The grid in the middle, then the bars left and right of it. */
-    record->sprites[0] = (RadarSprite){xOrigin + 0x7078, yOrigin + 0x7277, xOrigin + 0x7878, yOrigin + 0x7a77,
-                                       0,                0,                0x800,            0x800,
-                                       RADAR_PALETTE_GRID};
-    record->sprites[1] = (RadarSprite){xOrigin + 0x6ff8, yOrigin + 0x71f7, xOrigin + 0x7078, yOrigin + 0x7af7,
-                                       0x800,            0,                0x880,            0x900,
-                                       RADAR_PALETTE_BARS};
-    record->sprites[2] = (RadarSprite){xOrigin + 0x7878, yOrigin + 0x71f7, xOrigin + 0x7878 + 128, yOrigin + 0x7af7,
-                                       0x880,            0,                0x900,                  0x900,
-                                       RADAR_PALETTE_BARS};
+    record->sprites[0] = (RadarSprite){
+        xOrigin + 0x7078, yOrigin + 0x7277, xOrigin + 0x7878, yOrigin + 0x7a77, 0, 0, 0x800, 0x800, RADAR_PALETTE_GRID};
+    record->sprites[1] =
+        (RadarSprite){xOrigin + 0x6ff8,  yOrigin + 0x71f7, xOrigin + 0x7078, yOrigin + 0x7af7, 0x800, 0, 0x880, 0x900,
+                      RADAR_PALETTE_BARS};
+    record->sprites[2] = (RadarSprite){
+        xOrigin + 0x7878,  yOrigin + 0x71f7, xOrigin + 0x7878 + 128, yOrigin + 0x7af7, 0x880, 0, 0x900, 0x900,
+        RADAR_PALETTE_BARS};
     DrawRadarPing(record, &origin->x);
-    DrawRadarInfo(record, &origin->x);
+    DrawRadarInfo(record, origin, player);
     x1_nmlModelDirectDraw(RADAR_DIRECT_MODE, RadarDraw, record);
 }
 
@@ -358,79 +381,74 @@ static void DrawRadarPing(RadarDrawRecord *record, int *origin) {
  * record (state_flags bit 0) are yellow, or red-cycling for action types 6
  * and 10; other actors are green.
  */
-static void DrawRadarInfo(RadarDrawRecord *record, int *origin) {
+static void DrawRadarInfo(RadarDrawRecord *record, const RadarOrigin *origin, const Actor *player) {
     static u32 cnt;
     /* The step the last logic frame drew, which the frames after it show again. */
     static u32 cycleDrawn;
 
     u32 color[4];
     int point[4];
-    Actor *player = x1_GameLoopState.controlled_actor;
     Actor *current;
     int xOrigin;
     int yOrigin;
     int actorIndex;
     int xDistance;
     int yDistance;
-    int absX;
-    int absY;
-    signed char actorType;
+    const int minimap = record->minimap;
+    const float scale = minimap ? MINIMAP_WORLD_SCALE : RADAR_WORLD_SCALE;
+    const int rangeX = minimap ? MINIMAP_MARKER_RANGE : RADAR_RANGE_X;
+    const int rangeY = minimap ? MINIMAP_MARKER_RANGE : RADAR_RANGE_Z;
+    const int actorDepth = origin->depth + (minimap ? 4 : 2);
 
     if (radarAdvance) {
         cycleDrawn = cnt;
     }
-    xOrigin = origin[0] * 16 + 0x7498;
-    yOrigin = origin[1] * 16 + 0x7680;
+    xOrigin = minimap ? X1_SCREEN_ORIGIN_X + MINIMAP_CENTRE_X * 16 : origin->x * 16 + 0x7498;
+    yOrigin = minimap ? X1_SCREEN_ORIGIN_Y + MINIMAP_CENTRE_Y * 16 : origin->y * 16 + 0x7680;
     /* Other actors inside the range box. */
     for (actorIndex = 0; actorIndex < RADAR_ACTOR_COUNT; actorIndex++) {
-        if (x1_CheckActorExist(&x1_actor[actorIndex]) != 0 && actorIndex != player->number) {
-            current = &x1_actor[actorIndex];
-            xDistance = (int)((current->position.x - player->position.x) * RADAR_WORLD_SCALE);
-            yDistance = (int)((current->position.z - player->position.z) * RADAR_WORLD_SCALE);
-            if (!(current->flags & 0x80)) {
-                absX = xDistance < 0 ? -xDistance : xDistance;
-                if (absX < RADAR_RANGE_X + 1) {
-                    absY = yDistance < 0 ? -yDistance : yDistance;
-                    if (absY < RADAR_RANGE_Z + 1) {
-                        if (x1_enepc[current->number].state_flags & 1) {
-                            if (current->translate_y == -1000.0f) {
-                                continue;
-                            }
-                            actorType = x1_enepc[actorIndex].action;
-                            if (actorType == 6 || actorType == 10) {
-                                color[1] = 0;
-                                color[0] = (cycleDrawn + cycleShown) & 0xFF;
-                                color[2] = 0;
-                            } else {
-                                color[0] = 255;
-                                color[1] = 255;
-                                color[2] = 0;
-                            }
-                        } else {
-                            color[0] = 0;
-                            color[1] = 255;
-                            color[2] = 0;
-                        }
-                        color[3] = RADAR_MARKER_ALPHA;
-                        point[0] = xOrigin + xDistance;
-                        point[1] = yOrigin + yDistance;
-                        point[2] = origin[2] + 2;
-                        point[3] = 0;
-                        DrawActorPoint(record, current->rotation.y, point, color);
-                    }
-                }
-            }
+        current = &x1_actor[actorIndex];
+        if (actorIndex == player->number || !x1_CheckActorExist(current) || (current->flags & 0x80)) {
+            continue;
         }
+        if (minimap && fabsf(current->position.y - player->position.y) > MINIMAP_HEIGHT_RANGE) {
+            continue;
+        }
+        const float dx = (current->position.x - player->position.x) * scale;
+        const float dz = (current->position.z - player->position.z) * scale;
+        if (!(fabsf(dx) < rangeX + 1 && fabsf(dz) < rangeY + 1))
+            continue;
+        xDistance = (int)dx;
+        yDistance = (int)dz;
+        color[2] = 0;
+        if (current->number < ENEMY_COUNT && (x1_enepc[current->number].state_flags & ENEMY_STATE_FLAG_ENCOUNTER)) {
+            if (current->translate_y == UNDU_NO_HEIGHT) {
+                continue;
+            }
+            const int action = x1_enepc[current->number].action;
+            const int alert = action == 6 || action == 10;
+            color[0] = alert ? (cycleDrawn + cycleShown) & 0xFF : 255;
+            color[1] = alert ? 0 : 255;
+        } else {
+            color[0] = 0;
+            color[1] = 255;
+        }
+        color[3] = RADAR_MARKER_ALPHA;
+        point[0] = xOrigin + xDistance;
+        point[1] = yOrigin + yDistance;
+        point[2] = actorDepth;
+        point[3] = 0;
+        DrawActorPoint(record, current->rotation.y, point, color);
     }
 
     /* The player's own marker at the radar centre. */
     color[0] = 0xFF;
-    color[1] = 0;
-    color[2] = 0;
+    color[1] = minimap ? 0xFF : 0;
+    color[2] = minimap ? 0xFF : 0;
     color[3] = RADAR_MARKER_ALPHA;
     point[0] = xOrigin;
     point[1] = yOrigin;
-    point[2] = origin[2] + 3;
+    point[2] = actorDepth + 1;
     point[3] = 0;
     DrawActorPoint(record, player->rotation.y, point, color);
     /* The color cycle steps once per logic frame. */
@@ -478,9 +496,10 @@ int x1_CheckActorExist(Actor *x1_actor) {
     return x1_actor->parent == 0;
 }
 
-/* Opens the radar texture and resets the fade. */
+/* Reads the installed mods for this session and opens the original radar texture when in use. */
 void x1_GameRadarInit(void) {
-    if (radarImage == 0) {
+    radarMinimap = x1_minimap_enabled();
+    if (!radarMinimap && radarImage == 0) {
         radarImage = x1_texture_set_open(radarTexturePath);
     }
     radarRate = 0;

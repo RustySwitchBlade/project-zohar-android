@@ -94,11 +94,12 @@ ZvSound *open_source(ZvSound *s) {
         return nullptr;
     }
     AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
-    AVChannelLayout layout;
-    if (s->codec->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC || s->codec->ch_layout.nb_channels <= 0)
+    AVChannelLayout layout = {};
+    if (s->codec->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC || s->codec->ch_layout.nb_channels <= 0 ||
+        av_channel_layout_copy(&layout, &s->codec->ch_layout) < 0) {
+        av_channel_layout_uninit(&layout);
         av_channel_layout_default(&layout, s->codec->ch_layout.nb_channels > 0 ? s->codec->ch_layout.nb_channels : 2);
-    else
-        av_channel_layout_copy(&layout, &s->codec->ch_layout);
+    }
     const int made = swr_alloc_set_opts2(&s->resampler, &stereo, AV_SAMPLE_FMT_S16, ZV_SOUND_RATE, &layout,
                                          s->codec->sample_fmt, s->codec->sample_rate, 0, nullptr);
     av_channel_layout_uninit(&layout);
@@ -179,9 +180,11 @@ int zv_sound_read(ZvSound *s, int16_t *stereo, int frames) {
             s->drop -= static_cast<int64_t>(skip);
             s->taken += skip;
             const size_t n = std::min(left - skip, static_cast<size_t>(frames - done));
-            std::memcpy(stereo + done * 2, &s->pending[s->taken * 2], n * 2 * sizeof(int16_t));
-            s->taken += n;
-            done += static_cast<int>(n);
+            if (n > 0) {
+                std::memcpy(stereo + done * 2, &s->pending[s->taken * 2], n * 2 * sizeof(int16_t));
+                s->taken += n;
+                done += static_cast<int>(n);
+            }
             continue;
         }
         s->pending.clear();

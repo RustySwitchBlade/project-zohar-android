@@ -208,6 +208,7 @@ void x2_msgRangeReset(MsgRange *range);
 int x2_msgRangeDrawIcon(int x, int y, int code, int alpha);
 void x2_msgRangeDrawRevealed(MsgRange *range, int x, int y);
 int x2_msgRangeIsRevealed(const MsgRange *range);
+void x2_msgRangeRevealAll(MsgRange *range);
 void x2_msgRangeDraw(MsgRange *range, int x, int y);
 void x2_msgBufferAppend(unsigned char *text);
 void x2_choiceInit(unsigned char *text, int initialOption);

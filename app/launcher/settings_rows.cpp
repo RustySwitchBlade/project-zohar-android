@@ -1,5 +1,7 @@
 #include "settings_rows.h"
 
+#include "achievement_lists.h"
+#include "data_folder.h"
 #include "display.h"
 #include "program_controls.h"
 #include "ui_strings.h"
@@ -11,8 +13,12 @@
 #include "zohar/zstr.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
+#include <sstream>
+#include <SDL3/SDL.h>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -20,12 +26,14 @@
 
 namespace {
 
-enum { DISPLAY, GRAPHICS, SOUND, CONTROLS, GAMEPLAY, SAVES, ADVANCED, CATEGORY_COUNT };
+enum { DISPLAY, GRAPHICS, SOUND, CONTROLS, GAMEPLAY, SAVES, ADVANCED, ACHIEVEMENT_LIST, ACHIEVEMENT_LIST_2, ACHIEVEMENT_LIST_3, ACHIEVEMENTS, CATEGORY_COUNT };
 const char *const kCategories[CATEGORY_COUNT] = {"display",  "graphics", "sound",   "controls",
-                                                 "gameplay", "saves",    "advanced"};
+                                                 "gameplay", "saves",    "advanced", "achievement_list", "achievement_list_2",
+                                                 "achievement_list_3", "achievements"};
 const char *const kCategoryTitles[CATEGORY_COUNT] = {
     "settings.group.display", "settings.group.graphics", "settings.group.audio",   "settings.group.input",
-    "settings.group.game",    "launcher.options.saves",  "settings.group.advanced"};
+    "settings.group.game",    "launcher.options.saves",  "settings.group.advanced", "settings.section.achievement_list", "settings.section.achievement_list",
+    "settings.section.achievement_list", "settings.section.achievement_options"};
 
 /* The layout of a category: the keys of its options, and with '#' first the text key of a section's head. */
 const char *const kDisplay[] = {"#settings.section.window",
@@ -57,8 +65,9 @@ const char *const kGraphics[] = {"#settings.section.quality",
                                  "video.antialiasing_level",
                                  "video.anisotropy",
                                  "video.mipmaps",
-                                 "#settings.section.effects",
+                                 "#settings.section.lighting",
                                  "video.lighting",
+                                 "video.materials",
                                  "video.shadows",
                                  "video.shadow_quality",
                                  "video.shadow_strength",
@@ -67,16 +76,24 @@ const char *const kGraphics[] = {"#settings.section.quality",
                                  "video.occlusion_places",
                                  "video.occlusion_characters",
                                  "video.occlusion_radius",
-                                 "video.glow",
-                                 "video.glow_light",
-                                 "video.glow_bloom",
-                                 "video.reflections",
-                                 "video.reflection_strength",
                                  "video.bounce_light",
                                  "video.bounce_light_strength",
                                  "video.bounce_light_radius",
                                  "video.bounce_light_scenery",
+                                 "#settings.section.effects",
+                                 "video.reflections",
+                                 "video.reflection_strength",
+                                 "video.glow",
+                                 "video.glow_light",
+                                 "video.glow_bloom",
+                                 "video.tone_mapping",
+                                 "video.dof",
+                                 "video.lens_flare",
                                  "video.dither",
+                                 "#settings.section.movies",
+                                 "video.fmv_chroma_smoothing",
+                                 "video.fmv_deblocking",
+                                 "video.fmv_filter",
                                  nullptr};
 const char *const kSound[] = {"#settings.section.volume",
                               "audio.volume.master",
@@ -94,15 +111,30 @@ const char *const kSpeed[] = {"#settings.section.speed",
                               "speed.fast_forward.mode",
                               "speed.fast_forward.indicator",
                               "speed.battle",
+                              "speed.audio",
                               nullptr};
-const char *const kField[] = {"#settings.section.field", "field.quick_heal", "field.quick_heal_priority",
-                              "field.quick_heal_notice", "#settings.section.cheats", "cheat.health", "cheat.money",
-                              "cheat.points", "cheat.level", "cheat.items",
+const char *const kField[] = {"#settings.section.field", "field.fast_text",          "field.quick_heal",
+                              "field.quick_heal_priority", "field.quick_heal_confirm", "field.quick_heal_notice",
+                              "#settings.section.cheats", "cheat.health",             "cheat.money",
+                              "cheat.points",             "cheat.level",              "cheat.items",
                               nullptr};
 const char *const kSaves[] = {"saves.autosave", "saves.autosave_minutes", "saves.autosave_notice",
                               "saves.save_anywhere", nullptr};
-const char *const kAdvanced[] = {"#settings.group.graphics", "video.backend", "video.vertex_stage",
-                                 "#settings.section.tools",  "debug.tester_tools", "files.dump_textures", nullptr};
+const char *const kAdvanced[] = {"#settings.group.graphics",  "video.backend",          "video.vertex_stage",
+                                 "#settings.section.tools",   "debug.tester_tools",     "files.dump_textures",
+                                 "#settings.section.updates", "launcher.check_updates", nullptr};
+
+/* The Achievements category: the options that show them and the sign-in row, which add_achievements puts in. */
+const char *const kAchievements[] = {"achievements.enabled",
+                                     "#settings.section.achievements_show",
+                                     "achievements.popups",
+                                     "achievements.popup_position",
+                                     "achievements.indicators",
+                                     "achievements.indicator_position",
+                                     "achievements.progress",
+                                     "achievements.progress_position",
+                                     "achievements.sound",
+                                     nullptr};
 
 /* The order of the bindings. A control that is not named here follows after them. */
 const char *const kActions[] = {"cross",
@@ -205,6 +237,11 @@ SettingsRow option_row(ZcfgOption *o) {
 
 void add_layout(SettingsRows *s, std::vector<SettingsRow> *rows, const char *const *layout) {
     for (; *layout; layout++) {
+#if defined(__ANDROID__)
+        /* No update check on Android (update_options.cpp). */
+        if (!std::strcmp(*layout, "#settings.section.updates") || !std::strcmp(*layout, "launcher.check_updates"))
+            continue;
+#endif
         if (**layout == '#')
             rows->push_back(named_row(SETTINGS_ROW_HEAD, *layout + 1));
         else if (ZcfgOption *o = zcfg_find(s->registry, *layout)) {
@@ -231,7 +268,7 @@ void add_others(SettingsRows *s, std::vector<SettingsRow> *rows, int category) {
         ZcfgOption *o = zcfg_at(s->registry, i);
         const char *key = zcfg_key(o);
         if (!zsettings_listed(o) || laid_out(key) || starts_with(key, "game.") || starts_with(key, "input.") ||
-            starts_with(key, "files.mods."))
+            starts_with(key, "achievements.") || starts_with(key, "files.mods.") || starts_with(key, "files.data."))
             continue;
         char section[64] = "";
         const std::string group = zsettings_group(o, section, sizeof(section));
@@ -239,6 +276,7 @@ void add_others(SettingsRows *s, std::vector<SettingsRow> *rows, int category) {
                           : group == "graphics"                   ? GRAPHICS
                           : group == "audio"                      ? SOUND
                           : group == "game"                       ? (!std::strcmp(section, "saves") ? SAVES : GAMEPLAY)
+                                                                  : group == "achievements" ? ACHIEVEMENTS
                                                                   : ADVANCED;
         if (place == category)
             rows->push_back(option_row(o));
@@ -320,6 +358,9 @@ void add_controls(SettingsRows *s, std::vector<SettingsRow> *rows) {
         rows->push_back(option_row(symbols));
         rows->back().name = "input.button_symbols"; /* the option has no label of its own */
     }
+    for (const char *key : {"input.swap_confirm", "input.launcher_swap_confirm", "input.background_gamepad"})
+        if (ZcfgOption *option = zcfg_find(s->registry, key))
+            rows->push_back(option_row(option));
     rows->push_back(named_row(SETTINGS_ROW_LINK, "launcher.options.more_controls"));
     rows->back().page = SETTINGS_PAGE_CONTROLS;
 }
@@ -531,6 +572,11 @@ void add_saves(SettingsRows *s, std::vector<SettingsRow> *rows) {
         rows->push_back(named_row(SETTINGS_ROW_LINK, "launcher.saves.import", SETTINGS_LINK_IMPORT));
         rows->back().game = game.id;
         rows->back().about = ui_text("launcher.saves.import_help");
+        rows->push_back(named_row(SETTINGS_ROW_LINK, "launcher.saves.export_all", SETTINGS_LINK_EXPORT_ALL));
+        rows->back().game = game.id;
+        rows->back().about = ui_text("launcher.saves.export_all_help");
+        rows->back().off = std::none_of(game.slots.begin(), game.slots.end(),
+                                        [](const SaveFilesSlot &slot) { return slot.can_export; });
         for (const SaveFilesSlot &slot : game.slots) {
             rows->push_back(named_row(SETTINGS_ROW_ITEM, slot.name, SETTINGS_LINK_EXPORT));
             rows->back().text = slot.state;
@@ -539,6 +585,105 @@ void add_saves(SettingsRows *s, std::vector<SettingsRow> *rows) {
             rows->back().slot = slot.slot;
         }
     }
+}
+
+std::string day(long long time) {
+    const std::time_t seconds = static_cast<std::time_t>(time);
+    std::tm local = {};
+#ifdef _WIN32
+    if (time <= 0 || localtime_s(&local, &seconds) != 0)
+        return "";
+#else
+    if (time <= 0 || !localtime_r(&seconds, &local))
+        return "";
+#endif
+    char when[32] = "";
+    std::strftime(when, sizeof(when), "%Y-%m-%d", &local);
+    return when;
+}
+
+/* One game's achievements, as its last run with them on left them (achievements.cpp). */
+void add_game_achievements(SettingsRows *s, std::vector<SettingsRow> *rows, const std::string &id) {
+    if (std::find(s->achievement_games.begin(), s->achievement_games.end(), id) == s->achievement_games.end())
+        rows->push_back(named_row(SETTINGS_ROW_TEXT, "launcher.achievements.not_yet"));
+    /* Signed out, the list of the last sign-in is not shown: only the sign-in asks for one. */
+    const ZcfgOption *signed_in = zcfg_find(s->registry, "achievements.user");
+    if (!signed_in || !zcfg_get_string(signed_in)[0]) {
+        rows->push_back(named_row(SETTINGS_ROW_TEXT, "launcher.achievements.no_user"));
+        return;
+    }
+    char folder[1024] = "";
+    size_t size = 0;
+    void *data = nullptr;
+    if (zp_path(ZP_PATH_USER_DATA, folder, sizeof(folder)) == Z_OK)
+        data = SDL_LoadFile((std::string(folder) + "achievements/" + id + ".list").c_str(), &size);
+    std::istringstream file(data ? std::string(static_cast<const char *>(data), size) : std::string());
+    SDL_free(data);
+    std::string line;
+    int unlocked = 0, total = 0, points = 0, earned = 0;
+    std::vector<SettingsRow> found;
+    while (std::getline(file, line)) {
+        std::vector<std::string> f;
+        std::istringstream parts(line);
+        for (std::string part; std::getline(parts, part, '\t');)
+            f.push_back(part);
+        if (f.size() < 7)
+            continue;
+        f.resize(8); /* the description may be empty */
+        const bool done = f[1] == "1";
+        const int worth = std::atoi(f[2].c_str());
+        SettingsRow row = named_row(SETTINGS_ROW_ACHIEVEMENT, f[6]);
+        row.text = ui_format("launcher.achievements.points", {f[2]});
+        row.about = f[7];
+        row.locked = !done;
+        const bool safe = !f[5].empty() && f[5].size() <= 64 &&
+                          std::all_of(f[5].begin(), f[5].end(), [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '-'; });
+        if (safe)
+            row.picture = std::string(folder) + "achievements/badges/" + f[5] + (done ? ".png" : "_lock.png");
+        const std::string date = done ? day(std::atoll(f[4].c_str())) : "";
+        if (done)
+            row.note = date.empty() ? ui_text("launcher.achievements.done")
+                                    : ui_format("launcher.achievements.done_on", {date});
+        const float rarity = std::strtof(f[3].c_str(), nullptr);
+        if (rarity > 0.0f) {
+            char share[16];
+            std::snprintf(share, sizeof(share), rarity < 10.0f ? "%.1f" : "%.0f", static_cast<double>(rarity));
+            row.note += (row.note.empty() ? "" : "\n") + ui_format("launcher.achievements.rarity", {share});
+        }
+        found.push_back(row);
+        total++;
+        points += worth;
+        if (done) {
+            unlocked++;
+            earned += worth;
+        }
+    }
+    if (!total) {
+        const ZcfgOption *user = zcfg_find(s->registry, "achievements.user");
+        rows->push_back(named_row(SETTINGS_ROW_TEXT, !user || !zcfg_get_string(user)[0] ? "launcher.achievements.no_user"
+                                                     : s->lists_fetching                ? "launcher.achievements.fetching"
+                                                                                        : "launcher.achievements.no_list"));
+        return;
+    }
+    rows->push_back(named_row(SETTINGS_ROW_TEXT, ui_format("launcher.achievements.count",
+                                                           {std::to_string(unlocked), std::to_string(total),
+                                                            std::to_string(earned), std::to_string(points)})));
+    rows->insert(rows->end(), found.begin(), found.end());
+}
+
+/* The games that have a tab: in the launcher every game, over a game the running one. */
+std::vector<std::pair<std::string, std::string>> listed_games(const SettingsRows &s) {
+    std::vector<std::pair<std::string, std::string>> games;
+    for (const auto &game : s.games)
+        if (!s.in_game || game.first == s.running_game)
+            games.emplace_back(game.first, game.second);
+    return games;
+}
+
+void add_achievement_list(SettingsRows *s, std::vector<SettingsRow> *rows, int tab) {
+    const auto games = listed_games(*s);
+    if (tab < static_cast<int>(games.size()))
+        add_game_achievements(s, rows, games[static_cast<size_t>(tab)].first);
 }
 
 void add_licenses(SettingsRows *s, std::vector<SettingsRow> *rows) {
@@ -852,8 +997,37 @@ const char *settings_rows_category(int index) {
     return index >= 0 && index < CATEGORY_COUNT ? kCategories[index] : nullptr;
 }
 
-std::string settings_rows_category_title(int index) {
-    return settings_rows_category(index) ? ui_text(kCategoryTitles[index]) : "";
+int settings_rows_achievements(void) {
+    return ACHIEVEMENT_LIST;
+}
+
+bool settings_rows_achievement_list(int index) {
+    return index >= ACHIEVEMENT_LIST && index <= ACHIEVEMENT_LIST_3;
+}
+
+bool settings_rows_category_present(const SettingsRows &s, int index) {
+    if (!settings_rows_category(index))
+        return false;
+#if defined(__ANDROID__)
+    /* The package has neither the achievements module nor the permission to use the network. */
+    if (index == ACHIEVEMENTS || settings_rows_achievement_list(index))
+        return false;
+#endif
+    /* The first list's tab stays when there is no game to name. */
+    return !settings_rows_achievement_list(index) || index == ACHIEVEMENT_LIST ||
+           index - ACHIEVEMENT_LIST < static_cast<int>(listed_games(s).size());
+}
+
+std::string settings_rows_category_title(const SettingsRows &s, int index) {
+    if (!settings_rows_category(index))
+        return "";
+    /* In the launcher a list's tab has its game's name. */
+    if (settings_rows_achievement_list(index) && !s.in_game) {
+        const auto games = listed_games(s);
+        if (index - ACHIEVEMENT_LIST < static_cast<int>(games.size()))
+            return games[static_cast<size_t>(index - ACHIEVEMENT_LIST)].second;
+    }
+    return ui_text(kCategoryTitles[index]);
 }
 
 std::vector<SettingsRow> settings_rows_list(SettingsRows *s, int category) {
@@ -889,9 +1063,50 @@ std::vector<SettingsRow> settings_rows_list(SettingsRows *s, int category) {
             rows.back().page = SETTINGS_PAGE_SAVES;
         }
         break;
+    case ACHIEVEMENT_LIST:
+    case ACHIEVEMENT_LIST_2:
+    case ACHIEVEMENT_LIST_3: add_achievement_list(s, &rows, category - ACHIEVEMENT_LIST); break;
+    case ACHIEVEMENTS: {
+        add_layout(s, &rows, kAchievements);
+        add_others(s, &rows, category);
+        /* Who is signed in, after the switch: choosing it signs in or out. */
+        const ZcfgOption *user = zcfg_find(s->registry, "achievements.user");
+        SettingsRow account = named_row(SETTINGS_ROW_ITEM, "launcher.achievements.account", SETTINGS_LINK_ACCOUNT);
+        account.text = user && zcfg_get_string(user)[0] ? zcfg_get_string(user) : ui_text("launcher.achievements.signed_out");
+        /* A running game holds the sign-in, so it is only changed from the launcher. */
+        if (s->in_game) {
+            account.link = SETTINGS_LINK_NONE;
+            account.off = true;
+            account.about = ui_text("launcher.achievements.account_in_game");
+        }
+        rows.insert(rows.begin() + (rows.empty() ? 0 : 1), account);
+        if (s->in_game)
+            rows.push_back(named_row(SETTINGS_ROW_TEXT, "launcher.achievements.account_in_game"));
+        rows.push_back(named_row(SETTINGS_ROW_TEXT, "launcher.achievements.casual"));
+        break;
+    }
     case ADVANCED:
         add_layout(s, &rows, kAdvanced);
         add_others(s, &rows, category);
+        if (!s->in_game) {
+            rows.push_back(named_row(SETTINGS_ROW_HEAD, "settings.section.storage"));
+            SettingsRow portable = named_row(SETTINGS_ROW_VALUE, "launcher.storage.portable", SETTINGS_LINK_PORTABLE);
+            if (!data_folder_program_writable()) {
+                portable.off = true;
+                portable.about = ui_text("launcher.storage.portable_readonly");
+            } else {
+                portable.about = ui_text("launcher.storage.portable_help");
+            }
+            rows.push_back(std::move(portable));
+            /* The check by hand, under the setting of the check at the start. */
+            const ZcfgOption *check = zcfg_find(s->registry, "launcher.check_updates");
+            for (size_t i = 0; check && i < rows.size(); i++)
+                if (rows[i].option == check) {
+                    rows.insert(rows.begin() + static_cast<std::ptrdiff_t>(i) + 1,
+                                named_row(SETTINGS_ROW_LINK, "launcher.update.check_now", SETTINGS_LINK_CHECK_UPDATES));
+                    break;
+                }
+        }
         for (const auto &game : s->games)
             add_game(s, &rows, game, true);
         rows.push_back(named_row(SETTINGS_ROW_HEAD, "launcher.about"));
@@ -997,6 +1212,14 @@ std::string settings_row_value(SettingsRows *s, const SettingsRow &row) {
     }
     if (row.kind == SETTINGS_ROW_ITEM)
         return row.text;
+    if (row.link == SETTINGS_LINK_PORTABLE) {
+        const bool marker = portable_mode_marker_exists();
+        const bool pending_restart = marker != zp_is_portable();
+        return ui_text(marker ? (pending_restart ? "launcher.storage.portable_on_restart"
+                                                 : "launcher.storage.portable_on")
+                              : (pending_restart ? "launcher.storage.portable_off_restart"
+                                                 : "launcher.storage.portable_off"));
+    }
     if (row.setting != SETTINGS_CONTROL_NONE) {
         const Choices c = choices_of(s, row);
         for (const auto &choice : c.list)
@@ -1045,6 +1268,8 @@ bool settings_row_enabled(SettingsRows *s, const SettingsRow &row) {
 bool settings_row_can_step(SettingsRows *s, const SettingsRow &row, int direction) {
     if (row.kind != SETTINGS_ROW_VALUE || !settings_row_enabled(s, row))
         return false;
+    if (row.link == SETTINGS_LINK_PORTABLE)
+        return direction > 0 ? !portable_mode_marker_exists() : portable_mode_marker_exists();
     if (row.option)
         return option_can_step(s, row, direction);
     if (row.setting != SETTINGS_CONTROL_NONE || row.profile) {
@@ -1094,6 +1319,8 @@ int settings_row_step(SettingsRows *s, const SettingsRow &row, int direction) {
     }
     if (row.kind != SETTINGS_ROW_VALUE || !settings_row_enabled(s, row))
         return SETTINGS_LINK_NONE;
+    if (row.link == SETTINGS_LINK_PORTABLE)
+        return settings_row_can_step(s, row, direction) ? SETTINGS_LINK_PORTABLE : SETTINGS_LINK_NONE;
     const int size = std::max(1, std::abs(direction));
     direction = direction < 0 ? -1 : 1;
     if (row.option)
@@ -1174,6 +1401,49 @@ void settings_row_reset(SettingsRows *s, const SettingsRow &row) {
     } else if (row.kind == SETTINGS_ROW_BIND) {
         input_reset_control(s->input, ZI_PROFILE_KEYBOARD, row.control);
         input_reset_control(s->input, ZI_PROFILE_GAMEPAD, row.control);
+    }
+}
+
+bool settings_row_can_clear(SettingsRows *s, const SettingsRow &row) {
+    if (!s || !s->input || !settings_row_enabled(s, row))
+        return false;
+    if (row.kind == SETTINGS_ROW_BIND) {
+        if (!row.program.empty())
+            return !input_program_sources(s->input, row.program).empty();
+        for (const char *profile : {ZI_PROFILE_KEYBOARD, ZI_PROFILE_GAMEPAD}) {
+            for (const ZiBinding &b : input_bindings(s->input, profile))
+                if (b.control == row.control)
+                    return true;
+        }
+        return false;
+    }
+    if (row.kind == SETTINGS_ROW_ITEM && row.page == SETTINGS_PAGE_SOURCES)
+        return !sources_of(s, row.control, row.program).empty();
+    return false;
+}
+
+void settings_row_clear(SettingsRows *s, const SettingsRow &row, int scope) {
+    if (!s || !s->input || !settings_row_enabled(s, row))
+        return;
+    if (row.kind == SETTINGS_ROW_BIND) {
+        if (!row.program.empty()) {
+            if (scope == SETTINGS_CLEAR_KEYBOARD)
+                input_program_clear_device(s->input, row.program, true);
+            else if (scope == SETTINGS_CLEAR_GAMEPAD)
+                input_program_clear_device(s->input, row.program, false);
+            else
+                input_program_clear(s->input, row.program);
+        } else {
+            if (scope == SETTINGS_CLEAR_ALL || scope == SETTINGS_CLEAR_KEYBOARD)
+                input_clear(s->input, ZI_PROFILE_KEYBOARD, row.control);
+            if (scope == SETTINGS_CLEAR_ALL || scope == SETTINGS_CLEAR_GAMEPAD)
+                input_clear(s->input, ZI_PROFILE_GAMEPAD, row.control);
+        }
+    } else if (row.kind == SETTINGS_ROW_ITEM && row.page == SETTINGS_PAGE_SOURCES) {
+        if (!row.program.empty())
+            input_program_clear(s->input, row.program);
+        else
+            input_clear(s->input, s->device, row.control);
     }
 }
 

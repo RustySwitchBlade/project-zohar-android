@@ -2,8 +2,10 @@
  * the screen once, every row has its words, and the steps, the reset and the greyed rows. */
 #include "audio_options.h"
 #include "autosave.h"
+#include "data_folder.h"
 #include "debug_wiring.h"
 #include "display.h"
+#include "achievement_options.h"
 #include "field_options.h"
 #include "input_options.h"
 #include "mods.h"
@@ -65,6 +67,7 @@ int main(int argc, char **argv) {
     SpeedOptions speed;
     speed_register_options(r, &speed);
     mods_register_options(r, {"x1", "x2", "x3"});
+    data_folder_register_options(r, {"x1", "x2", "x3"});
     texture_dump_register_option(r);
     DebugOptions debug;
     debug_register_options(r, &debug);
@@ -72,6 +75,8 @@ int main(int argc, char **argv) {
     autosave_register_options(r, &autosave);
     FieldOptions field;
     field_register_options(r, &field);
+    AchievementOptions achievements;
+    achievement_register_options(r, &achievements);
     zcfg_register_bool(r, "game.test.fix.a", false, nullptr);
     zcfg_register_bool(r, "game.test.system.b", false, nullptr);
     zcfg_register_bool(r, "game.test.debug.c", false, nullptr);
@@ -89,7 +94,7 @@ int main(int argc, char **argv) {
     /* ---- Every listed option once, every row with words ---- */
     std::map<std::string, int> seen;
     for (int c = 0; settings_rows_category(c); c++) {
-        ZTEST_CHECK(!settings_rows_category_title(c).empty());
+        ZTEST_CHECK(!settings_rows_category_title(s, c).empty());
         for (const SettingsRow &row : settings_rows_list(&s, c)) {
             if (row.option)
                 seen[zcfg_key(row.option)]++;
@@ -105,9 +110,12 @@ int main(int argc, char **argv) {
     }
     for (int i = 0; i < zcfg_count(r); i++) {
         const std::string key = zcfg_key(zcfg_at(r, i));
-        /* The controls have rows of their own, and the lists of mods are the Mods page's. */
+        /* The controls have rows of their own, the lists of mods are the Mods page's,
+         * and the data folders are chosen in each game's setup dialog. */
+        const bool input_shown = key == "input.button_symbols" || key == "input.swap_confirm" ||
+                                 key == "input.launcher_swap_confirm" || key == "input.background_gamepad";
         const bool elsewhere =
-            (starts(key, "input.") && key != "input.button_symbols") || starts(key, "files.mods.");
+            (starts(key, "input.") && !input_shown) || starts(key, "files.mods.") || starts(key, "files.data.");
         if (elsewhere || !zsettings_listed(zcfg_at(r, i)))
             continue;
         if (seen[key] != 1) {
@@ -267,12 +275,16 @@ int main(int argc, char **argv) {
     SettingsPage page;
     page.kind = SETTINGS_PAGE_SAVES;
     const std::vector<SettingsRow> saves = settings_rows_page(&s, page);
-    ZTEST_CHECK_EQ(saves.size(), 6);
+    ZTEST_CHECK_EQ(saves.size(), 7);
     ZTEST_CHECK(saves[1].link == SETTINGS_LINK_IMPORT && saves[1].game == "test");
-    ZTEST_CHECK(!settings_row_enabled(&s, saves[2]) && settings_row_enabled(&s, saves[3]));
-    ZTEST_CHECK(saves[3].link == SETTINGS_LINK_EXPORT && saves[3].slot == 3);
-    ZTEST_CHECK_STR(settings_row_value(&s, saves[3]).c_str(), "yesterday");
-    ZTEST_CHECK(saves[5].kind == SETTINGS_ROW_TEXT && !settings_row_enabled(&s, saves[5]));
+    ZTEST_CHECK(saves[2].link == SETTINGS_LINK_EXPORT_ALL && saves[2].game == "test");
+    ZTEST_CHECK(settings_row_enabled(&s, saves[2]));
+    ZTEST_CHECK(!settings_row_enabled(&s, saves[3]) && settings_row_enabled(&s, saves[4]));
+    ZTEST_CHECK(saves[4].link == SETTINGS_LINK_EXPORT && saves[4].slot == 3);
+    ZTEST_CHECK_STR(settings_row_value(&s, saves[4]).c_str(), "yesterday");
+    ZTEST_CHECK(saves[6].kind == SETTINGS_ROW_TEXT && !settings_row_enabled(&s, saves[6]));
+    ready.slots.pop_back(); /* the automatic save alone: there is nothing for a card */
+    ZTEST_CHECK(!settings_row_enabled(&s, settings_rows_page(&s, page)[2]));
 
     /* ---- The page of the licenses: each component with its version, and its files beside the list ---- */
     s.components = {{"Part", "1.2", "part", "LICENSE.txt"}};
@@ -324,6 +336,15 @@ int main(int argc, char **argv) {
     ZTEST_CHECK_EQ(input_turbo_frames(s.input), 3);
     row_of(&s, "input.button_symbols");
     ZTEST_CHECK_EQ(input_turbo_frames(s.input), 2);
+    for (const char *key : {"input.swap_confirm", "input.launcher_swap_confirm", "input.background_gamepad"}) {
+        const SettingsRow opt = row_of(&s, key);
+        ZTEST_CHECK(settings_row_enabled(&s, opt));
+        ZTEST_CHECK_STR(settings_row_value(&s, opt).c_str(), "Off");
+        settings_row_step(&s, opt, 1);
+        ZTEST_CHECK_STR(settings_row_value(&s, opt).c_str(), "On");
+        settings_row_reset(&s, opt);
+        ZTEST_CHECK_STR(settings_row_value(&s, opt).c_str(), "Off");
+    }
     /* The keys of a control: how each acts, and one of them taken away. */
     int actions = 0;
     sources.control = zi_actions(&actions)[0].control;
@@ -388,6 +409,100 @@ int main(int argc, char **argv) {
     settings_row_reset(&s, hdr);
     ZTEST_CHECK_EQ(zcfg_get_int(display.hdr), ZR_HDR_OFF);
     ZTEST_CHECK_EQ(zcfg_get_int(display.tone_mapping), ZR_TONE_MAPPING_CLASSIC);
+
+    /* ---- Clearing/unbinding any binding row (per-device or both) and restoring it ---- */
+    {
+        SettingsRow ff_row, action_row;
+        for (const SettingsRow &row : settings_rows_list(&s, 3)) {
+            if (row.kind == SETTINGS_ROW_BIND && row.program == "fast_forward")
+                ff_row = row;
+            else if (row.kind == SETTINGS_ROW_BIND && row.program.empty() && action_row.control < 0)
+                action_row = row;
+        }
+        ZTEST_CHECK(ff_row.kind == SETTINGS_ROW_BIND && ff_row.program == "fast_forward");
+        ZTEST_CHECK(settings_row_can_clear(&s, ff_row));
+        /* Clear gamepad side only: keyboard remains bound, gamepad shows dash. */
+        settings_row_clear(&s, ff_row, SETTINGS_CLEAR_GAMEPAD);
+        ZTEST_CHECK(settings_row_binding(&s, ff_row, true) != "\xE2\x80\x94");
+        ZTEST_CHECK_STR(settings_row_binding(&s, ff_row, false).c_str(), "\xE2\x80\x94");
+        ZTEST_CHECK(settings_row_can_clear(&s, ff_row));
+        /* Clear keyboard side too: both show dash and row can no longer be cleared. */
+        settings_row_clear(&s, ff_row, SETTINGS_CLEAR_KEYBOARD);
+        ZTEST_CHECK_STR(settings_row_binding(&s, ff_row, true).c_str(), "\xE2\x80\x94");
+        ZTEST_CHECK_STR(settings_row_binding(&s, ff_row, false).c_str(), "\xE2\x80\x94");
+        ZTEST_CHECK(!settings_row_can_clear(&s, ff_row));
+        settings_row_reset(&s, ff_row);
+        ZTEST_CHECK(settings_row_can_clear(&s, ff_row));
+        /* Clear both sides of a game action at once. */
+        ZTEST_CHECK(action_row.kind == SETTINGS_ROW_BIND && action_row.control >= 0);
+        ZTEST_CHECK(settings_row_can_clear(&s, action_row));
+        settings_row_clear(&s, action_row, SETTINGS_CLEAR_ALL);
+        ZTEST_CHECK_STR(settings_row_binding(&s, action_row, true).c_str(), "\xE2\x80\x94");
+        ZTEST_CHECK_STR(settings_row_binding(&s, action_row, false).c_str(), "\xE2\x80\x94");
+        ZTEST_CHECK(!settings_row_can_clear(&s, action_row));
+        settings_row_reset(&s, action_row);
+        ZTEST_CHECK(settings_row_can_clear(&s, action_row));
+    }
+
+    /* ---- Achievements: dependent rows step cleanly once enabled, and account row is disabled in-game ---- */
+    {
+        const SettingsRow ach_enabled = row_of(&s, "achievements.enabled");
+        const SettingsRow ach_popups = row_of(&s, "achievements.popups");
+        const SettingsRow ach_pos = row_of(&s, "achievements.popup_position");
+        const SettingsRow ach_sound = row_of(&s, "achievements.sound");
+        ZTEST_CHECK(!settings_row_enabled(&s, ach_popups));
+        ZTEST_CHECK(!settings_row_enabled(&s, ach_pos));
+        ZTEST_CHECK(!settings_row_enabled(&s, ach_sound));
+        settings_row_step(&s, ach_enabled, 1);
+        ZTEST_CHECK(zcfg_get_bool(achievements.enabled));
+        int ach_category = -1;
+        for (int c = 0; settings_rows_category(c); c++)
+            if (!std::strcmp(settings_rows_category(c), "achievements"))
+                ach_category = c;
+        ZTEST_CHECK(ach_category >= 0);
+        int stepped_rows = 0;
+        for (const SettingsRow &row : settings_rows_list(&s, ach_category)) {
+            if (row.kind != SETTINGS_ROW_VALUE || !row.option || row.option == achievements.enabled)
+                continue;
+            ZTEST_CHECK(settings_row_enabled(&s, row));
+            stepped_rows++;
+            for (int direction : {-1, 1}) {
+                int steps = 0;
+                for (; steps < 100; steps++) {
+                    const std::string value = settings_row_value(&s, row);
+                    const bool lit = settings_row_can_step(&s, row, direction);
+                    settings_row_step(&s, row, direction);
+                    ZTEST_CHECK_EQ(lit, settings_row_value(&s, row) != value);
+                    if (!lit)
+                        break;
+                }
+                ZTEST_CHECK(steps < 100);
+            }
+            settings_row_reset(&s, row);
+        }
+        ZTEST_CHECK_EQ(stepped_rows, 7);
+        settings_row_step(&s, ach_popups, -1);
+        ZTEST_CHECK(!settings_row_enabled(&s, ach_pos));
+        ZTEST_CHECK(!settings_row_enabled(&s, ach_sound));
+        settings_row_reset(&s, ach_popups);
+        ZTEST_CHECK(settings_row_enabled(&s, ach_pos));
+        ZTEST_CHECK(settings_row_enabled(&s, ach_sound));
+        settings_row_reset(&s, ach_enabled);
+        ZTEST_CHECK(!zcfg_get_bool(achievements.enabled));
+        /* In-game, the RetroAchievements account row is non-activatable and disabled. */
+        s.in_game = true;
+        bool found_account = false;
+        for (const SettingsRow &row : settings_rows_list(&s, ach_category)) {
+            if (row.name == "launcher.achievements.account") {
+                found_account = true;
+                ZTEST_CHECK(!settings_row_enabled(&s, row));
+                ZTEST_CHECK_EQ(row.link, SETTINGS_LINK_NONE);
+                ZTEST_CHECK(!settings_row_description(row).empty());
+            }
+        }
+        ZTEST_CHECK(found_account);
+        s.in_game = false;
+    }
 
     /* ---- Every real option row carries its help text beside the list ---- */
     int options = 0, described = 0;

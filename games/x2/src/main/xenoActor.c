@@ -961,10 +961,17 @@ static void xenoPoseMix(XenoMatrix *joints, const XenoMatrix *before, const Xeno
         const float (*a)[4] = before[j].m;
         const float (*b)[4] = logic[j].m;
         float (*m)[4] = joints[j].m;
+        float lenA[3], lenB[3];
         int degenerate = 0;
 
+        if (memcmp(a, b, sizeof(XenoMatrix)) == 0) {
+            joints[j] = logic[j];
+            continue;
+        }
         for (row = 0; row < 3; row++) {
-            if (xenoRowLength(a[row]) <= 1.0e-6f || xenoRowLength(b[row]) <= 1.0e-6f) {
+            lenA[row] = xenoRowLength(a[row]);
+            lenB[row] = xenoRowLength(b[row]);
+            if (lenA[row] <= 1.0e-6f || lenB[row] <= 1.0e-6f) {
                 degenerate = 1;
                 break;
             }
@@ -974,9 +981,7 @@ static void xenoPoseMix(XenoMatrix *joints, const XenoMatrix *before, const Xeno
             continue;
         }
         for (row = 0; row < 3; row++) {
-            const float lengthBefore = xenoRowLength(a[row]);
-            const float lengthLogic = xenoRowLength(b[row]);
-            const float length = lengthBefore + (lengthLogic - lengthBefore) * r;
+            const float length = lenA[row] + (lenB[row] - lenA[row]) * r;
             float mixed;
 
             for (column = 0; column < 3; column++) {
@@ -984,8 +989,9 @@ static void xenoPoseMix(XenoMatrix *joints, const XenoMatrix *before, const Xeno
             }
             mixed = xenoRowLength(m[row]);
             if (mixed > 1.0e-6f) {
+                const float scale = length / mixed;
                 for (column = 0; column < 3; column++) {
-                    m[row][column] *= length / mixed;
+                    m[row][column] *= scale;
                 }
             }
             m[row][3] = b[row][3];
@@ -1673,8 +1679,76 @@ const char x2_xenoActorAssertExprMotionPackPamData[40] = "pAct->motionPack.pPamD
  * and a small step more), as an actor that is set down elsewhere.
  */
 #define XENO_TICK_DRAW_COPIES 256
-static XenoActor xenoTickDrawCopies[XENO_TICK_DRAW_COPIES];
+/* Fields of XenoActor that xenoActorDrawMotionBody and its helpers can mutate during a draw. */
+typedef struct XenoActorDrawSaved {
+    int drawFlags;
+    XenoMatrix localMatrix;
+    AlignedVector4 vector80;
+    float focusX;
+    float focusY;
+    u32 visibility[8];
+    u32 geometryMask[8];
+    XenoMatrix *pMotionGlobalMat;
+    void *pPartsMat;
+    void (*state)(int, int);
+    short itemCursorA;
+    short itemCursorB;
+    short activeItem;
+    unsigned char hasGeometryMask;
+    unsigned char hasSourceLight;
+    XenoLight sourceLight;
+} XenoActorDrawSaved;
+
+static XenoActorDrawSaved xenoTickDrawCopies[XENO_TICK_DRAW_COPIES];
 static XenoActor *xenoTickDrawActors[XENO_TICK_DRAW_COPIES];
+
+static void xenoActorSaveDrawFields(XenoActorDrawSaved *saved, const XenoActor *actor, int forceSourceLight) {
+    saved->drawFlags = actor->drawFlags;
+    saved->localMatrix = actor->localMatrix;
+    saved->vector80 = actor->vector80;
+    saved->focusX = actor->focusX;
+    saved->focusY = actor->focusY;
+    memcpy(saved->visibility, actor->visibility, sizeof(saved->visibility));
+    saved->pMotionGlobalMat = actor->pMotionGlobalMat;
+    saved->pPartsMat = actor->pPartsMat;
+    saved->state = actor->state;
+    saved->itemCursorA = actor->itemCursorA;
+    saved->itemCursorB = actor->itemCursorB;
+    saved->activeItem = actor->activeItem;
+    saved->hasGeometryMask = actor->clipPlaneCount != 0 ? 1 : 0;
+    if (saved->hasGeometryMask) {
+        memcpy(saved->geometryMask, actor->geometryMask, sizeof(saved->geometryMask));
+    }
+    saved->hasSourceLight =
+        (forceSourceLight || (actor->parent == 0 && (actor->drawFlags & XENO_DRAW_LIGHT) &&
+                              (actor->drawFlags & XENO_DRAW_LIGHT_SOURCE)))
+            ? 1
+            : 0;
+    if (saved->hasSourceLight) {
+        saved->sourceLight = actor->sourceLight;
+    }
+}
+
+static void xenoActorRestoreDrawFields(XenoActor *actor, const XenoActorDrawSaved *saved) {
+    actor->drawFlags = saved->drawFlags;
+    actor->localMatrix = saved->localMatrix;
+    actor->vector80 = saved->vector80;
+    actor->focusX = saved->focusX;
+    actor->focusY = saved->focusY;
+    memcpy(actor->visibility, saved->visibility, sizeof(actor->visibility));
+    actor->pMotionGlobalMat = saved->pMotionGlobalMat;
+    actor->pPartsMat = saved->pPartsMat;
+    actor->state = saved->state;
+    actor->itemCursorA = saved->itemCursorA;
+    actor->itemCursorB = saved->itemCursorB;
+    actor->activeItem = saved->activeItem;
+    if (saved->hasGeometryMask) {
+        memcpy(actor->geometryMask, saved->geometryMask, sizeof(actor->geometryMask));
+    }
+    if (saved->hasSourceLight) {
+        actor->sourceLight = saved->sourceLight;
+    }
+}
 static int xenoTickDrawCount;
 static int xenoTickDrawCursor;
 static uint64_t xenoTickDrawLogic = ~(uint64_t)0;
@@ -2374,7 +2448,7 @@ void x2_XenoActorDrawAgainBegin(void) {
 static void xenoActorDrawMotionBody(XenoActor *actor);
 
 void x2_XenoActorDrawMotion(XenoActor *actor) {
-    XenoActor now;
+    XenoActorDrawSaved now;
     int i;
 
     if (!x2_StepDrawRun) {
@@ -2385,7 +2459,7 @@ void x2_XenoActorDrawMotion(XenoActor *actor) {
             xenoStepKeep(actor, xenoTickDrawCount);
             form = &xenoStepForms[xenoStepBank][xenoTickDrawCount];
             form->local = actor->localMatrix;
-            xenoTickDrawCopies[xenoTickDrawCount++] = *actor;
+            xenoActorSaveDrawFields(&xenoTickDrawCopies[xenoTickDrawCount++], actor, 0);
         }
         xenoStepDrawing = form;
         xenoStepDrawingTick = 1;
@@ -2401,14 +2475,14 @@ void x2_XenoActorDrawMotion(XenoActor *actor) {
         if (xenoTickDrawCount < XENO_TICK_DRAW_COPIES) {
             return;
         }
-        now = *actor;
+        xenoActorSaveDrawFields(&now, actor, 0);
         xenoActorDrawMotionBody(actor);
-        *actor = now;
+        xenoActorRestoreDrawFields(actor, &now);
         return;
     }
     xenoTickDrawCursor = i + 1;
-    now = *actor;
-    *actor = xenoTickDrawCopies[i];
+    xenoActorSaveDrawFields(&now, actor, xenoTickDrawCopies[i].hasSourceLight);
+    xenoActorRestoreDrawFields(actor, &xenoTickDrawCopies[i]);
     xenoStepDrawing = i < xenoStepCount[xenoStepBank] ? &xenoStepForms[xenoStepBank][i] : 0;
     xenoStepDrawingTick = 0;
     xenoActorDrawMotionBody(actor);
@@ -2417,7 +2491,7 @@ void x2_XenoActorDrawMotion(XenoActor *actor) {
         xenoStepForms[xenoStepBank][i].shown = 0;
     }
     xenoStepShownActor = 0;
-    *actor = now;
+    xenoActorRestoreDrawFields(actor, &now);
 }
 
 static void xenoActorDrawMotionBody(XenoActor *actor) {

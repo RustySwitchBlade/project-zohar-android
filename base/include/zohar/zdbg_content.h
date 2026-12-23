@@ -34,6 +34,7 @@ ZOHAR_EXTERN_C_BEGIN
 typedef enum ZdbgAudience { ZDBG_FOR_TESTER = 0, ZDBG_FOR_DEVELOPER = 1 } ZdbgAudience;
 
 /* The groups of the menu bar, in this order. Another word makes a group at the end. */
+#define ZDBG_GROUP_CHEATS "cheats"     /* player runtime cheats: combat, loot, field, multipliers, values */
 #define ZDBG_GROUP_TEST "test"         /* tester tools: where am I, travel, battle, party, speed */
 #define ZDBG_GROUP_PROBLEMS "problems" /* problems, log, watch values */
 #define ZDBG_GROUP_STATE "state"       /* the game's records: events and flags, resources */
@@ -160,6 +161,10 @@ bool zdbg_action_record(int number, ZdbgActionRecord *out);
 /* How many actions that change the game ran with success: a session with any is "modified by
  * debug actions". Any thread. */
 int zdbg_session_changes(void);
+/* Notes a player-facing runtime override (such as a cheat toggle or value edit) in the session
+ * change counter so problem reports record that the session was modified, without requiring
+ * debug.tester_tools. Any thread. */
+void zdbg_note_session_change(void);
 
 /* Whether the overlay may show and request what changes the game (the setting
  * debug.tester_tools). Off until the program says otherwise. */

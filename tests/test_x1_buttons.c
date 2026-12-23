@@ -3,6 +3,7 @@
  *
  *   test_x1_buttons */
 #include "x1_buttons.h"
+#include "zohar/zi.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -234,10 +235,114 @@ static void test_pictures(void) {
     free(before);
 }
 
+static void test_swap_confirm(void) {
+    const char *window = "data\\endou\\cfwin.xtx";
+    char buffer[256];
+    unsigned char *rgba, *before;
+    int x, y;
+
+    /* Mode bitmask across all 4 combinations. */
+    zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+    zi_set_swap_confirm(false);
+    CHECK(x1_buttons_xbox() == 0);
+    zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+    CHECK(x1_buttons_xbox() == 1);
+    zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+    zi_set_swap_confirm(true);
+    CHECK(x1_buttons_xbox() == 2);
+    zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+    CHECK(x1_buttons_xbox() == 3);
+
+    /* Original symbols + swap_confirm: swaps Cross/Circle glyphs and colors, leaves everything else. */
+    zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+    zi_set_swap_confirm(true);
+    CHECK(strcmp(x1_buttons_text("\x0c\x80\x20\x20\xa1\xfb\x0b Button: Yes", buffer, sizeof(buffer)),
+                 "\x0c\x20\x20\x80\xa1\xdf\x0b Button: Yes") == 0);
+    CHECK(strcmp(x1_buttons_text("\x0c\x20\x20\x80\xa1\xdf\x0b Button: No", buffer, sizeof(buffer)),
+                 "\x0c\x80\x20\x20\xa1\xfb\x0b Button: No") == 0);
+    {
+        const char *tri = "\x0c\x20\x80\x20\xa2\xa4\x0b";
+        const char *sq = "Press \xa2\xa2 to open.";
+        const char *l1 = "L1 Button";
+        const char *sel = "SELECT Button";
+        const char *stick = "Left Analog Stick";
+        const char *mark = "I'm \xa1\xfb\xa1\xfb\xa1\xfb.";
+        CHECK(x1_buttons_text(tri, buffer, sizeof(buffer)) == tri);
+        CHECK(x1_buttons_text(sq, buffer, sizeof(buffer)) == sq);
+        CHECK(x1_buttons_text(l1, buffer, sizeof(buffer)) == l1);
+        CHECK(x1_buttons_text(sel, buffer, sizeof(buffer)) == sel);
+        CHECK(x1_buttons_text(stick, buffer, sizeof(buffer)) == stick);
+        CHECK(x1_buttons_text(mark, buffer, sizeof(buffer)) == mark);
+    }
+    CHECK(strcmp(x1_buttons_text("\xa1\xfb\xa1\xdf\xa2\xa4", buffer, sizeof(buffer)), "\xa1\xdf\xa1\xfb\xa2\xa4") == 0);
+    CHECK(strcmp(x1_buttons_text("\xa3\xd8 Button", buffer, sizeof(buffer)), "\xa1\xfb Button") == 0);
+
+    /* Original + swap picture parts: only Circle/Cross cells match, not Square/Triangle or L1 plates. */
+    CHECK(x1_buttons_picture_part(window, 0, 0x378, 0, 208, 22, 232));
+    CHECK(x1_buttons_picture_part(window, 0, 0x378, 66, 208, 88, 232));
+    CHECK(!x1_buttons_picture_part(window, 0, 0x378, 22, 208, 44, 232));
+    CHECK(!x1_buttons_picture_part(window, 0, 0x378, 44, 208, 66, 232));
+    CHECK(!x1_buttons_picture_part("data\\carddata\\help\\help2.xtx", 0, 0x90, 342, 67, 379, 85));
+
+    /* Original + swap painting: Circle (cell 0) and Cross (cell 3) swap pixel-exact; Square/Triangle untouched. */
+    rgba = face_picture(1);
+    before = malloc(PICTURE_WIDTH * PICTURE_HEIGHT * 4);
+    memcpy(before, rgba, PICTURE_WIDTH * PICTURE_HEIGHT * 4);
+    CHECK(x1_buttons_paint(window, 0, 0x378, 0, 0, PICTURE_WIDTH, PICTURE_HEIGHT, rgba) == 1);
+    for (y = 208; y < 232; y++)
+        for (x = 0; x < 22; x++) {
+            const size_t c0 = ((size_t)y * PICTURE_WIDTH + (size_t)x) * 4;
+            const size_t c1 = ((size_t)y * PICTURE_WIDTH + (size_t)(22 + x)) * 4;
+            const size_t c2 = ((size_t)y * PICTURE_WIDTH + (size_t)(44 + x)) * 4;
+            const size_t c3 = ((size_t)y * PICTURE_WIDTH + (size_t)(66 + x)) * 4;
+            CHECK(memcmp(rgba + c0, before + c3, 4) == 0);
+            CHECK(memcmp(rgba + c3, before + c0, 4) == 0);
+            CHECK(memcmp(rgba + c1, before + c1, 4) == 0);
+            CHECK(memcmp(rgba + c2, before + c2, 4) == 0);
+        }
+    free(rgba);
+    free(before);
+
+    /* Xbox symbols + swap_confirm: Circle becomes green A, Cross becomes red B; other Xbox rewrites remain. */
+    zi_set_button_symbols(ZI_SYMBOLS_XBOX);
+    zi_set_swap_confirm(true);
+    CHECK(strcmp(x1_buttons_text("\x0c\x80\x20\x20\xa1\xfb\x0b Button: Yes", buffer, sizeof(buffer)),
+                 "\x0c\x20\x80\x20\xa2\xb0\x0b Button: Yes") == 0);
+    CHECK(strcmp(x1_buttons_text("\x0c\x20\x20\x80\xa1\xdf\x0b Button: No", buffer, sizeof(buffer)),
+                 "\x0c\x80\x20\x20\xa2\xb1\x0b Button: No") == 0);
+    CHECK(strcmp(x1_buttons_text("\x0c\x20\x80\x20\xa2\xa4\x0b", buffer, sizeof(buffer)),
+                 "\x0c\x80\x80\x20\xa2\xb3\x0b") == 0);
+    CHECK(strcmp(x1_buttons_text("\xa3\xd8 Button", buffer, sizeof(buffer)), "\xa2\xb1 Button") == 0);
+    CHECK(strcmp(x1_buttons_text("L1 Button", buffer, sizeof(buffer)), "LB Button") == 0);
+
+    rgba = face_picture(1);
+    CHECK(x1_buttons_paint(window, 0, 0x378, 0, 0, PICTURE_WIDTH, PICTURE_HEIGHT, rgba) == 1);
+    {
+        int green_in_circle = 0, red_in_cross = 0;
+        for (y = 208; y < 232; y++) {
+            for (x = 0; x < 22; x++) {
+                const unsigned char *p = rgba + ((size_t)y * PICTURE_WIDTH + (size_t)x) * 4;
+                green_in_circle += p[1] > p[0] + 0x40 && p[1] > p[2] + 0x40;
+            }
+            for (x = 66; x < 88; x++) {
+                const unsigned char *p = rgba + ((size_t)y * PICTURE_WIDTH + (size_t)x) * 4;
+                red_in_cross += p[0] > 0xc0 && p[1] < 0x90 && p[2] < 0x90;
+            }
+        }
+        CHECK(green_in_circle > 5);
+        CHECK(red_in_cross > 5);
+    }
+    free(rgba);
+
+    zi_set_button_symbols(ZI_SYMBOLS_ORIGINAL);
+    zi_set_swap_confirm(false);
+}
+
 int main(void) {
     test_texts();
     test_glyphs();
     test_pictures();
+    test_swap_confirm();
     if (failures) {
         fprintf(stderr, "%d checks failed\n", failures);
         return 1;

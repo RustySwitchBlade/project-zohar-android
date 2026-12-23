@@ -433,9 +433,14 @@ int adx_export(const std::string &path, const uint8_t *data, size_t size, const 
     sound.channels = adx.channels;
     adx_decode(data, adx, sound.samples);
     sound.samples.resize(adx.played * static_cast<size_t>(adx.channels));
-    sound.looped = adx.looped;
-    sound.loop_start = adx.loop_start;
-    sound.loop_end = adx.loop_end;
+    if (adx.looped) {
+        const uint32_t loop_end = std::min<uint32_t>(adx.loop_end, static_cast<uint32_t>(adx.played));
+        if (adx.loop_start < loop_end) {
+            sound.looped = true;
+            sound.loop_start = adx.loop_start;
+            sound.loop_end = loop_end;
+        }
+    }
     std::vector<uint8_t> wav;
     zgc::wav_write(sound, wav);
     form("sound.wav", wav);
@@ -492,9 +497,15 @@ int adx_import(const std::string &path, const uint8_t *data, size_t size, const 
     }
     /* The header: the original's, or a longer one when a loop needs fields it does not have. */
     std::vector<uint8_t> header(data, data + adx.data_offset);
+    int16_t history[2][2];
+    std::memcpy(history, adx.history, sizeof(history));
     if (looped && !adx.loop_fields) {
         header.assign(kAdxNewLoopHeader, 0);
         std::memcpy(header.data(), data, kAdxMinHeader);
+        if (data[0x12] == 4 && adx.data_offset >= 0x20)
+            std::memcpy(header.data() + 0x18, data + 0x18, 8);
+        else
+            std::memset(history, 0, sizeof(history));
         header[0x12] = 4;
         header[0x13] = 0;
         set_be16(header.data() + 2, kAdxNewLoopHeader - 4);
@@ -523,10 +534,8 @@ int adx_import(const std::string &path, const uint8_t *data, size_t size, const 
     }
     out = header;
     out.reserve(data_offset + frame_count * group + kAdxSector);
-    int16_t history[2][2];
-    std::memcpy(history, adx.history, sizeof(history));
     const size_t original_frames = adx.frames;
-    int16_t in[zgc::kAdxFrameSamples], decoded[zgc::kAdxFrameSamples];
+    int16_t in[zgc::kAdxFrameSamples], decoded[zgc::kAdxFrameSamples], reencoded[zgc::kAdxFrameSamples];
     for (size_t f = 0; f < frame_count; f++)
         for (size_t c = 0; c < channels; c++) {
             for (size_t i = 0; i < zgc::kAdxFrameSamples; i++) {
@@ -540,10 +549,39 @@ int adx_import(const std::string &path, const uint8_t *data, size_t size, const 
                 for (size_t i = 0; i < zgc::kAdxFrameSamples && equal; i++)
                     equal = original[(f * zgc::kAdxFrameSamples + i) * channels + c] == in[i];
                 if (equal) {
-                    std::memcpy(bytes, data + adx.data_offset + (f * channels + c) * zgc::kAdxFrameBytes,
-                                zgc::kAdxFrameBytes);
-                    zgc::adx_decode_frame(bytes, coefficient, history[c], decoded);
-                    kept = true;
+                    const uint8_t *orig = data + adx.data_offset + (f * channels + c) * zgc::kAdxFrameBytes;
+                    int16_t keep_history[2] = {history[c][0], history[c][1]};
+                    zgc::adx_decode_frame(orig, coefficient, keep_history, decoded);
+                    int64_t keep_error = 0;
+                    for (size_t i = 0; i < zgc::kAdxFrameSamples; i++) {
+                        const int64_t diff = static_cast<int64_t>(decoded[i]) - in[i];
+                        keep_error += diff * diff;
+                    }
+                    if (keep_error == 0) {
+                        std::memcpy(bytes, orig, zgc::kAdxFrameBytes);
+                        history[c][0] = keep_history[0];
+                        history[c][1] = keep_history[1];
+                        kept = true;
+                    } else {
+                        int16_t enc_history[2] = {history[c][0], history[c][1]};
+                        zgc::adx_encode_frame(in, coefficient, enc_history, bytes);
+                        int16_t check_history[2] = {history[c][0], history[c][1]};
+                        zgc::adx_decode_frame(bytes, coefficient, check_history, reencoded);
+                        int64_t enc_error = 0;
+                        for (size_t i = 0; i < zgc::kAdxFrameSamples; i++) {
+                            const int64_t diff = static_cast<int64_t>(reencoded[i]) - in[i];
+                            enc_error += diff * diff;
+                        }
+                        if (keep_error <= enc_error) {
+                            std::memcpy(bytes, orig, zgc::kAdxFrameBytes);
+                            history[c][0] = keep_history[0];
+                            history[c][1] = keep_history[1];
+                        } else {
+                            history[c][0] = enc_history[0];
+                            history[c][1] = enc_history[1];
+                        }
+                        kept = true;
+                    }
                 }
             }
             if (!kept)
@@ -593,8 +631,9 @@ int sound_import_forms(const std::string &path, const uint8_t *data, size_t size
     std::map<std::string, const ZGameFormFile *> wavs;
     for (int i = 0; i < count; i++) {
         const std::string name = forms[i].name ? forms[i].name : "";
-        if (ends_with(lower_text(name), ".wav"))
-            wavs[name] = &forms[i];
+        const std::string lower = lower_text(name);
+        if (ends_with(lower, ".wav"))
+            wavs[lower] = &forms[i];
     }
     if (wavs.empty() || !data)
         return Z_ERROR_UNSUPPORTED;

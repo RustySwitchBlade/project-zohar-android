@@ -1,6 +1,7 @@
 #include "x3_convert.h"
 
 #include "engine/zgc_font_twin.h"
+#include "engine/zgc_parallel.h"
 #include "engine/zgc_texture_twin.h"
 #include "engine/zgc_twin_source.h"
 #include "engine/zgc_txy.h"
@@ -16,12 +17,15 @@
 #include <xxhash.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace x3 {
@@ -503,7 +507,7 @@ class TaggedPackSource : public zgc::TwinSource {
 struct TwinWriter {
     ZpkWriter *writer;
     RenderPackReport &report;
-    std::set<std::string> written;
+    std::unordered_set<std::string> written;
     /* The tag of the path entries: 0 in the main render pack, the disc's number in a disc's, since
      * the two discs name different files with the same paths. The twins themselves are keyed by
      * their content and carry tag 0. */
@@ -543,88 +547,169 @@ std::string lower_text(const std::string &text) {
     return lower;
 }
 
+/* Buffered output produced by a worker thread for one pack entry, replayed in exact deterministic
+ * order on the main thread. */
+struct WorkEvent {
+    enum Kind { kSheetTwin, kTxySet, kModelTwin, kFailure };
+    Kind kind = kFailure;
+    uint8_t key[16] = {};
+    std::vector<uint8_t> twin;
+    std::string label; /* path label (or empty) for twins; "where" for kFailure */
+    std::string why;   /* for kFailure */
+    uint64_t images = 0, mipmapped = 0, levels = 0;
+};
+
+struct WorkOutput {
+    int read_result = Z_OK;
+    uint64_t sheet_files = 0;
+    uint64_t texture_files = 0, texture_containers = 0, texture_embedded = 0;
+    uint64_t texture_sets_read = 0;
+    uint64_t mipmap_conflicts = 0;
+    uint64_t model_files = 0, model_containers = 0;
+    uint64_t event_packs = 0, scanned_models = 0, scanned_texture_files = 0;
+    uint64_t models_read = 0, model_failed = 0, model_unknown_format = 0;
+    PxyForms forms;
+    std::vector<zgc::TextureLevelRequest> raw_level_requests;
+    std::vector<WorkEvent> events;
+
+    void failure(const std::string &where, const std::string &why) {
+        WorkEvent ev;
+        ev.kind = WorkEvent::kFailure;
+        ev.label = where;
+        ev.why = why;
+        events.push_back(std::move(ev));
+    }
+};
+
+void replay_work_output(TwinWriter &out, const WorkOutput &wo) {
+    RenderPackReport &report = out.report;
+    report.sheet_files += wo.sheet_files;
+    report.texture_files += wo.texture_files;
+    report.texture_containers += wo.texture_containers;
+    report.texture_embedded += wo.texture_embedded;
+    report.texture_sets_read += wo.texture_sets_read;
+    report.mipmap_conflicts += wo.mipmap_conflicts;
+    report.model_files += wo.model_files;
+    report.model_containers += wo.model_containers;
+    report.event_packs += wo.event_packs;
+    report.scanned_models += wo.scanned_models;
+    report.scanned_texture_files += wo.scanned_texture_files;
+    report.models_read += wo.models_read;
+    report.model_failed += wo.model_failed;
+    report.model_unknown_format += wo.model_unknown_format;
+    report.forms.merge(wo.forms);
+    for (const WorkEvent &ev : wo.events) {
+        if (out.result != Z_OK)
+            break;
+        if (ev.kind == WorkEvent::kFailure) {
+            out.failure(ev.label, ev.why);
+        } else if (ev.kind == WorkEvent::kSheetTwin) {
+            if (out.twin(ev.key, ev.twin))
+                report.sheet_twins++;
+            out.path(ev.label, ev.key);
+        } else if (ev.kind == WorkEvent::kTxySet) {
+            if (out.twin(ev.key, ev.twin)) {
+                report.texture_sets++;
+                report.texture_images += ev.images;
+                report.texture_mipmapped += ev.mipmapped;
+                report.texture_levels += ev.levels;
+            }
+            if (!ev.label.empty())
+                out.path(ev.label, ev.key);
+        } else {
+            if (out.twin(ev.key, ev.twin)) {
+                report.model_twins++;
+                report.model_bytes += ev.twin.size();
+            }
+            if (!ev.label.empty())
+                out.path(ev.label, ev.key);
+        }
+    }
+}
+
 /* The twins of every set of a texture set at data. label names it in the path entries, or is
  * empty for a texture set that gets none. requests are the levels the models drawn with it ask of
  * its mipmapped textures (null: the levels come from the records alone). */
-void texture_set_twins(TwinWriter &out, const uint8_t *data, size_t size, const std::string &label,
-                       const std::string &where, const std::vector<zgc::TextureLevelRequest> *requests = nullptr) {
-    RenderPackReport &report = out.report;
+void collect_texture_set_twins(WorkOutput &wo, zgc::TxySetSource &set, const uint8_t *data, size_t size,
+                               const std::string &label, const std::string &where,
+                               const std::vector<zgc::TextureLevelRequest> *requests = nullptr) {
     zgc::TxyFile file;
     if (!file.parse(data, size)) {
-        out.failure(where, file.error());
+        wo.failure(where, file.error());
         return;
     }
-    std::vector<uint8_t> twin;
-    for (uint32_t set_index = 0; set_index < file.sets().size() && out.result == Z_OK; set_index++) {
+    uint8_t file_key[16];
+    zgc::content_key(data, size, file_key);
+    for (uint32_t set_index = 0; set_index < file.sets().size(); set_index++) {
         std::string why, set_name = where + "#" + std::to_string(set_index);
-        zgc::TxySetSource set;
         std::vector<zgc::TextureWindow> windows;
         std::vector<std::vector<zgc::TextureWindow>> levels;
-        if (!set.load(file, data, size, set_index, why)) {
-            out.failure(set_name, why);
+        if (!set.load(file, data, size, set_index, why, file_key)) {
+            wo.failure(set_name, why);
             continue;
         }
         zgc::txy_windows(file, set, set_index, windows, &levels, requests);
-        if (!zgc::build_texture_twin_levels(set, windows.data(), nullptr, levels.data(), windows.size(), twin, why)) {
-            out.failure(set_name, why);
+        WorkEvent ev;
+        ev.kind = WorkEvent::kTxySet;
+        if (!zgc::build_texture_twin_levels(set, windows.data(), nullptr, levels.data(), windows.size(), ev.twin, why)) {
+            wo.failure(set_name, why);
             continue;
         }
-        report.texture_sets_read++;
-        if (out.twin(set.content_key(), twin)) {
-            report.texture_sets++;
-            report.texture_images += windows.size();
-            for (const std::vector<zgc::TextureWindow> &image_levels : levels) {
-                report.texture_mipmapped += image_levels.empty() ? 0 : 1;
-                report.texture_levels += image_levels.size();
-            }
+        wo.texture_sets_read++;
+        std::memcpy(ev.key, set.content_key(), 16);
+        ev.images = windows.size();
+        for (const std::vector<zgc::TextureWindow> &image_levels : levels) {
+            ev.mipmapped += image_levels.empty() ? 0 : 1;
+            ev.levels += image_levels.size();
         }
         if (!label.empty())
-            out.path(label + "#" + std::to_string(set_index), set.content_key());
+            ev.label = label + "#" + std::to_string(set_index);
+        wo.events.push_back(std::move(ev));
     }
 }
 
 /* The twins of the models of a chain at data (x3_pxy.h): the model there and the second model it
- * names. label names them in the path entries (label, then label#1 for the second), or is empty.
- * requests, when given, receive the levels their mipmapped materials ask of their textures. */
-void model_twins(TwinWriter &out, const uint8_t *data, size_t size, const std::string &label, const std::string &where,
-                 std::vector<zgc::TextureLevelRequest> *requests = nullptr) {
-    RenderPackReport &report = out.report;
+ * names. label names them in the path entries (label, then label#1 for the second), or is empty. */
+void collect_model_twins(WorkOutput &wo, const uint8_t *data, size_t size, const std::string &label,
+                         const std::string &where, std::vector<zgc::TextureLevelRequest> *requests = nullptr,
+                         std::vector<zgc::TextureLevelRequest> *raw_requests = nullptr) {
     std::vector<ModelPlace> places;
     model_chain(data, size, places);
     if (places.empty()) {
-        out.failure(where, "not a model file");
+        wo.failure(where, "not a model file");
         return;
     }
     for (const ModelPlace &place : places) {
-        if (out.result != Z_OK)
-            return;
         const std::string name = place.ordinal ? where + "#" + std::to_string(place.ordinal) : where;
-        report.models_read++;
+        wo.models_read++;
         ModelTwinResult model;
         std::string why;
         if (!build_model_twin(data + place.offset, size - place.offset, model, why)) {
-            report.model_failed++;
-            report.model_unknown_format += model.unknown_format ? 1 : 0;
-            out.failure(name, why);
+            wo.model_failed++;
+            wo.model_unknown_format += model.unknown_format ? 1 : 0;
+            wo.failure(name, why);
             continue;
         }
-        report.forms.add(model.model, data + place.offset, place.ordinal);
+        wo.forms.add(model.model, data + place.offset, place.ordinal);
         if (requests)
-            report.mipmap_conflicts += zgc::model_level_requests(model.model, *requests);
-        if (out.twin(model.key, model.twin)) {
-            report.model_twins++;
-            report.model_bytes += model.twin.size();
-        }
+            wo.mipmap_conflicts += zgc::model_level_requests(model.model, *requests);
+        if (raw_requests)
+            zgc::extract_model_level_requests(model.model, *raw_requests);
+        WorkEvent ev;
+        ev.kind = WorkEvent::kModelTwin;
+        std::memcpy(ev.key, model.key, 16);
+        ev.twin = std::move(model.twin);
         if (!label.empty())
-            out.path(place.ordinal ? label + "#" + std::to_string(place.ordinal) : label, model.key);
+            ev.label = place.ordinal ? label + "#" + std::to_string(place.ordinal) : label;
+        wo.events.push_back(std::move(ev));
     }
 }
 
 /* Bytes that hold models and texture sets one after the other, each at a multiple of 16 bytes:
  * the unpacked event packs and the effect files. */
-void scanned_twins(TwinWriter &out, const uint8_t *data, size_t size, const std::string &where) {
-    RenderPackReport &report = out.report;
-    for (size_t at = 0; at + 16 <= size && out.result == Z_OK;) {
+void collect_scanned_twins(WorkOutput &wo, zgc::TxySetSource &txy_set, const uint8_t *data, size_t size,
+                           const std::string &where) {
+    for (size_t at = 0; at + 16 <= size;) {
         size_t length = 0;
         if (zgc::is_pxy(data + at, size - at, length)) {
             std::vector<ModelPlace> places;
@@ -632,14 +717,14 @@ void scanned_twins(TwinWriter &out, const uint8_t *data, size_t size, const std:
             size_t end = at + length;
             for (const ModelPlace &p : places)
                 end = std::max(end, at + p.offset + p.length);
-            model_twins(out, data + at, size - at, std::string(), where + "@" + std::to_string(at));
-            report.scanned_models += places.size();
+            collect_model_twins(wo, data + at, size - at, std::string(), where + "@" + std::to_string(at));
+            wo.scanned_models += places.size();
             at = (end + 15) & ~static_cast<size_t>(15);
             continue;
         }
         if (zgc::is_txy(data + at, size - at, length)) {
-            texture_set_twins(out, data + at, length, std::string(), where + "@" + std::to_string(at));
-            report.scanned_texture_files++;
+            collect_texture_set_twins(wo, txy_set, data + at, length, std::string(), where + "@" + std::to_string(at));
+            wo.scanned_texture_files++;
             at += (length + 15) & ~static_cast<size_t>(15);
             continue;
         }
@@ -649,18 +734,18 @@ void scanned_twins(TwinWriter &out, const uint8_t *data, size_t size, const std:
 
 /* A container (x3_xc.h): its models (the section "pxy") and its texture sets (the section "txy"),
  * which take the levels the container's models ask of them. */
-bool container_twins(TwinWriter &out, const uint8_t *data, size_t size, const std::string &label,
-                     const std::string &where) {
+bool collect_container_twins(WorkOutput &wo, zgc::TxySetSource &txy_set, const uint8_t *data, size_t size,
+                             const std::string &label, const std::string &where) {
     std::vector<uint8_t> payload;
     std::string why;
     XcHeader header;
     if (!xc_unpack(data, size, payload, why, &header)) {
-        out.failure(where, why);
+        wo.failure(where, why);
         return false;
     }
     std::vector<XcSection> sections;
     if (!xc_sections(header, payload.data(), payload.size(), sections, why)) {
-        out.failure(where, why);
+        wo.failure(where, why);
         return false;
     }
     std::vector<zgc::TextureLevelRequest> requests;
@@ -669,17 +754,17 @@ bool container_twins(TwinWriter &out, const uint8_t *data, size_t size, const st
         if (s.name != "pxy" || s.size == 0)
             continue;
         found = true;
-        out.report.model_containers++;
-        model_twins(out, payload.data() + s.offset, s.size, label.empty() ? label : label + "|pxy", where + "|pxy",
-                    &requests);
+        wo.model_containers++;
+        collect_model_twins(wo, payload.data() + s.offset, s.size, label.empty() ? label : label + "|pxy",
+                            where + "|pxy", &requests);
     }
     for (const XcSection &s : sections) {
         if (s.name != "txy" || s.size == 0)
             continue;
         found = true;
-        out.report.texture_containers++;
-        texture_set_twins(out, payload.data() + s.offset, s.size, label.empty() ? label : label + "|txy",
-                          where + "|txy", &requests);
+        wo.texture_containers++;
+        collect_texture_set_twins(wo, txy_set, payload.data() + s.offset, s.size,
+                                  label.empty() ? label : label + "|txy", where + "|txy", &requests);
     }
     return found;
 }
@@ -687,6 +772,7 @@ bool container_twins(TwinWriter &out, const uint8_t *data, size_t size, const st
 /* Every twin of the files of one pack: the fonts, the picture sheets, the texture sets, the models
  * and the effect files, wherever they are (x3_convert.h lists the places). */
 void pack_twins(const zgc::TwinSource &source, TwinWriter &out, const ConvertOptions &options) {
+    const unsigned threads = zgc::worker_threads(options.threads);
     RenderPackReport &report = out.report;
     std::vector<uint8_t> bytes, twin;
     auto read = [&](uint64_t index, uint64_t size, const std::string &path) {
@@ -697,13 +783,6 @@ void pack_twins(const zgc::TwinSource &source, TwinWriter &out, const ConvertOpt
             out.result = r;
         }
         return r == Z_OK;
-    };
-    auto stopped = [&]() {
-        if (!options.stop_requested || !options.stop_requested())
-            return false;
-        report.error = "interrupted";
-        out.result = Z_ERROR_BUSY;
-        return true;
     };
     const uint64_t entry_count = source.count();
     /* The progress: three passes over the entries (the models of the loose files, every file, the
@@ -734,32 +813,104 @@ void pack_twins(const zgc::TwinSource &source, TwinWriter &out, const ConvertOpt
             report.fonts++;
         out.path(path, key);
     }
-    /* The loose models first: a loose texture file takes the levels that the models of its name
-     * ask of it (the model file with the extension .pxy, as in Episode II). */
+    if (out.result != Z_OK)
+        return;
+
+    /* Pass 1: The loose models first (.pxy): a loose texture file takes the levels that the models
+     * of its name ask of it (the model file with the extension .pxy, as in Episode II). */
     std::map<std::string, std::vector<zgc::TextureLevelRequest>> level_requests;
-    for (uint64_t index = 0; index < entry_count && out.result == Z_OK; index++) {
-        std::string path;
-        uint64_t size = 0;
-        if (!source.info(index, path, size) || !has_suffix(path, ".pxy"))
-            continue;
-        if (stopped())
+    {
+        struct PxyJob {
+            uint64_t index = 0, size = 0;
+            std::string path;
+            std::string textures;
+        };
+        std::vector<PxyJob> pxy_jobs;
+        for (uint64_t index = 0; index < entry_count; index++) {
+            std::string path;
+            uint64_t size = 0;
+            if (!source.info(index, path, size) || !has_suffix(path, ".pxy"))
+                continue;
+            std::string textures = lower_text(path);
+            textures.replace(textures.size() - 4, 4, ".txy");
+            pxy_jobs.push_back({index, size, std::move(path), std::move(textures)});
+        }
+        std::vector<WorkOutput> pxy_results(pxy_jobs.size());
+        int run_res = zgc::run_ordered(
+            pxy_jobs.size(), threads, options.stop_requested,
+            [&](size_t i) {
+                const PxyJob &job = pxy_jobs[i];
+                WorkOutput &wo = pxy_results[i];
+                thread_local std::vector<uint8_t> buf;
+                buf.resize(static_cast<size_t>(job.size));
+                wo.read_result = source.read(job.index, buf.data(), buf.size());
+                if (wo.read_result != Z_OK)
+                    return;
+                wo.model_files = 1;
+                collect_model_twins(wo, buf.data(), buf.size(), job.path, job.path, nullptr, &wo.raw_level_requests);
+            },
+            [&](size_t i) -> int {
+                const PxyJob &job = pxy_jobs[i];
+                WorkOutput &wo = pxy_results[i];
+                progress(0, job.index, job.path);
+                if (wo.read_result != Z_OK) {
+                    report.error = "cannot read " + job.path;
+                    out.result = wo.read_result;
+                    return wo.read_result;
+                }
+                if (!wo.raw_level_requests.empty()) {
+                    report.mipmap_conflicts +=
+                        zgc::merge_level_requests(wo.raw_level_requests, level_requests[job.textures]);
+                }
+                replay_work_output(out, wo);
+                wo = WorkOutput{};
+                return out.result;
+            });
+        if (run_res == Z_ERROR_BUSY && out.result == Z_OK) {
+            report.error = "interrupted";
+            out.result = Z_ERROR_BUSY;
+        }
+        if (out.result != Z_OK)
             return;
-        progress(0, index, path);
-        if (!read(index, size, path))
-            return;
-        report.model_files++;
-        std::string textures = lower_text(path);
-        textures.replace(textures.size() - 4, 4, ".txy");
-        model_twins(out, bytes.data(), bytes.size(), path, path, &level_requests[textures]);
     }
-    /* Every file in turn. */
+
+    /* Prepare Pass 2 jobs and the sorted effect file table so .esd/.esp files read in Pass 2 also
+     * extract their effect script pairs and pre-build non-common effect twins in the same read. */
     struct EffectFile {
         std::string path;
         uint64_t index = 0, size = 0;
         bool container = false;
     };
+    struct EffectPart {
+        std::string where;
+        bool common_package = false;
+        bool empty = false;
+        bool built = false;
+        bool ok = false;
+        std::string why;
+        EffectTwin twin;
+        std::vector<uint8_t> raw_bytes; /* kept for common packages (default.esp, cfdef.esp) */
+    };
+    struct EffectEntryWork {
+        bool scanned = false;
+        int read_result = Z_OK;
+        bool container_failed = false;
+        std::string container_why;
+        std::vector<zgc::EffectPair> common;
+        std::vector<EffectPart> parts;
+    };
+    struct Pass2Job {
+        enum Kind { kSheet, kTextures, kContainer, kPack, kEvents, kEffect };
+        uint64_t index = 0, size = 0;
+        std::string path;
+        std::string lower_path;
+        Kind kind = kEffect;
+        size_t effect_idx = SIZE_MAX;
+    };
+
     std::vector<EffectFile> effect_files;
-    for (uint64_t index = 0; index < entry_count && out.result == Z_OK; index++) {
+    std::vector<Pass2Job> pass2_jobs;
+    for (uint64_t index = 0; index < entry_count; index++) {
         std::string path;
         uint64_t size = 0;
         if (!source.info(index, path, size))
@@ -773,158 +924,351 @@ void pack_twins(const zgc::TwinSource &source, TwinWriter &out, const ConvertOpt
             effect_files.push_back({path, index, size, motions});
         if (!sheet && !textures && !container && !pack && !events && !effect)
             continue;
-        if (stopped())
-            return;
-        progress(1, index, path);
-        if (!read(index, size, path))
-            return;
-        if (sheet) {
-            /* Every picture sheet gets the default windows: the whole rectangle of each upload as
-             * 32-bit pixels and the indexed readings its palette uploads allow. */
-            report.sheet_files++;
-            std::string why;
-            zgc::TextureSetSource set;
-            std::vector<zgc::TextureWindow> windows;
-            std::vector<uint32_t> flags;
-            if (!set.load_xtx(bytes.data(), bytes.size(), why)) {
-                out.failure(path, why);
-                continue;
-            }
-            set.default_windows(windows, flags);
-            /* And the windows that the drawing code reads from this file (x3_texture_windows.h). */
-            texture_set_windows(path, windows);
-            flags.resize(windows.size(), zgc::kTextureImageFromTable);
-            if (!zgc::build_texture_twin(set, windows.data(), flags.data(), windows.size(), twin, why)) {
-                out.failure(path, why);
-                continue;
-            }
-            if (out.twin(set.content_key(), twin))
-                report.sheet_twins++;
-            out.path(path, set.content_key());
-        } else if (textures) {
-            report.texture_files++;
-            auto requests = level_requests.find(lower_text(path));
-            texture_set_twins(out, bytes.data(), bytes.size(), path, path,
-                              requests != level_requests.end() ? &requests->second : nullptr);
-        } else if (container) {
-            /* The .bin files that are no container (the fonts, tables) have neither. */
-            if (is_xc(bytes.data(), bytes.size()))
-                container_twins(out, bytes.data(), bytes.size(), path, path);
-        } else if (pack) {
-            /* A file of containers one after the other: each found at a multiple of 16 bytes. */
-            for (size_t at = 0; at + kXcNamedHeaderSize <= bytes.size() && out.result == Z_OK;) {
-                const size_t length = xc_length(bytes.data() + at, bytes.size() - at);
-                if (length == 0) {
-                    at += 16;
-                    continue;
-                }
-                if (container_twins(out, bytes.data() + at, length, std::string(), path + "@" + std::to_string(at)))
-                    report.texture_embedded++;
-                at += (length + 15) & ~static_cast<size_t>(15);
-            }
-        } else if (events) {
-            /* An event pack: one container whose payload holds models and texture sets. */
-            std::vector<uint8_t> payload;
-            std::string why;
-            if (!xc_unpack(bytes.data(), bytes.size(), payload, why)) {
-                out.failure(path, why);
-                continue;
-            }
-            report.event_packs++;
-            scanned_twins(out, payload.data(), payload.size(), path);
-        } else {
-            /* An effect file: its chunks of the kinds 6 and 9 hold models and texture sets. */
-            scanned_twins(out, bytes.data(), bytes.size(), path);
-        }
+        Pass2Job::Kind kind = sheet       ? Pass2Job::kSheet
+                              : textures  ? Pass2Job::kTextures
+                              : container ? Pass2Job::kContainer
+                              : pack      ? Pass2Job::kPack
+                              : events    ? Pass2Job::kEvents
+                                          : Pass2Job::kEffect;
+        std::string lower = textures ? lower_text(path) : std::string();
+        pass2_jobs.push_back({index, size, std::move(path), std::move(lower), kind, SIZE_MAX});
     }
-    if (out.result != Z_OK)
-        return;
-    /* The effect files (x3_effect_twin.h): the loose ones and the sections "esp" of the motion
-     * containers. The scripts of all of them are read first for the pairs of the common package. */
     std::sort(effect_files.begin(), effect_files.end(),
               [](const EffectFile &a, const EffectFile &b) { return a.path < b.path; });
-    std::vector<zgc::EffectPair> common_pairs;
-    std::vector<uint8_t> payload;
-    std::vector<std::pair<size_t, size_t>> sections;
-    /* Calls each(data, size, where) for every effect file of an entry. */
-    auto effect_files_of = [&](const EffectFile &f, const std::function<void(const uint8_t *, size_t,
-                                                                              const std::string &)> &each) {
-        if (!read(f.index, f.size, f.path))
-            return;
-        if (!f.container) {
-            if (is_nested_effect_package(f.path)) {
-                nested_effect_parts(bytes.data(), bytes.size(), sections);
-                for (size_t n = 0; n < sections.size(); n++)
-                    each(bytes.data() + sections[n].first, sections[n].second,
-                         f.path + "#" + std::to_string(n));
-                return;
-            }
-            each(bytes.data(), bytes.size(), f.path);
-            return;
+    std::unordered_map<uint64_t, size_t> effect_index_by_entry;
+    effect_index_by_entry.reserve(effect_files.size());
+    for (size_t n = 0; n < effect_files.size(); n++)
+        effect_index_by_entry[effect_files[n].index] = n;
+    for (Pass2Job &job : pass2_jobs) {
+        if (job.kind == Pass2Job::kEffect)
+            job.effect_idx = effect_index_by_entry[job.index];
+    }
+
+    std::vector<EffectEntryWork> effect_works(effect_files.size());
+    std::atomic<size_t> effect_cache_bytes{0};
+    const size_t kEffectCacheLimit = 128u << 20;
+    static const std::vector<zgc::EffectPair> kNoEffectPairs;
+
+    auto process_effect_part = [&](const uint8_t *data, size_t size, const std::string &where, EffectEntryWork &ew) {
+        std::vector<zgc::EffectPair> own, common;
+        zgc::effect_script_pairs(data, size, own, common);
+        ew.common.insert(ew.common.end(), common.begin(), common.end());
+        EffectPart part;
+        part.where = where;
+        part.common_package = is_common_effect_package(where);
+        part.empty = (size == 0);
+        if (part.empty) {
+            part.built = true;
+            part.ok = true;
+        } else if (part.common_package) {
+            part.raw_bytes.assign(data, data + size);
+        } else if (effect_cache_bytes.load(std::memory_order_relaxed) < kEffectCacheLimit) {
+            part.built = true;
+            part.ok = build_effect_twin(data, size, false, kNoEffectPairs, part.twin, part.why);
+            effect_cache_bytes.fetch_add(part.twin.twin.size(), std::memory_order_relaxed);
         }
-        std::string why;
-        if (!container_effect_sections(bytes.data(), bytes.size(), payload, sections, why)) {
-            out.failure(f.path, why);
-            return;
-        }
-        for (size_t n = 0; n < sections.size(); n++)
-            each(payload.data() + sections[n].first, sections[n].second,
-                 f.path + "|esp" + (n ? "#" + std::to_string(n) : std::string()));
+        ew.parts.push_back(std::move(part));
     };
-    for (const EffectFile &f : effect_files) {
-        if (out.result != Z_OK || stopped())
+
+    /* Pass 2: Every file in turn, computed in parallel and emitted in exact entry order. */
+    {
+        std::vector<WorkOutput> pass2_results(pass2_jobs.size());
+        int run_res = zgc::run_ordered(
+            pass2_jobs.size(), threads, options.stop_requested,
+            [&](size_t i) {
+                const Pass2Job &job = pass2_jobs[i];
+                WorkOutput &wo = pass2_results[i];
+                thread_local std::vector<uint8_t> buf;
+                thread_local zgc::TextureSetSource xtx_set;
+                thread_local zgc::TxySetSource txy_set;
+                buf.resize(static_cast<size_t>(job.size));
+                wo.read_result = source.read(job.index, buf.data(), buf.size());
+                if (wo.read_result != Z_OK)
+                    return;
+                if (job.kind == Pass2Job::kSheet) {
+                    wo.sheet_files = 1;
+                    std::string why;
+                    std::vector<zgc::TextureWindow> windows;
+                    std::vector<uint32_t> flags;
+                    if (!xtx_set.load_xtx(buf.data(), buf.size(), why)) {
+                        wo.failure(job.path, why);
+                        return;
+                    }
+                    xtx_set.default_windows(windows, flags);
+                    texture_set_windows(job.path, windows);
+                    flags.resize(windows.size(), zgc::kTextureImageFromTable);
+                    WorkEvent ev;
+                    ev.kind = WorkEvent::kSheetTwin;
+                    if (!zgc::build_texture_twin(xtx_set, windows.data(), flags.data(), windows.size(), ev.twin, why)) {
+                        wo.failure(job.path, why);
+                        return;
+                    }
+                    std::memcpy(ev.key, xtx_set.content_key(), 16);
+                    ev.label = job.path;
+                    wo.events.push_back(std::move(ev));
+                } else if (job.kind == Pass2Job::kTextures) {
+                    wo.texture_files = 1;
+                    auto req_it = level_requests.find(job.lower_path);
+                    collect_texture_set_twins(wo, txy_set, buf.data(), buf.size(), job.path, job.path,
+                                              req_it != level_requests.end() ? &req_it->second : nullptr);
+                } else if (job.kind == Pass2Job::kContainer) {
+                    if (is_xc(buf.data(), buf.size()))
+                        collect_container_twins(wo, txy_set, buf.data(), buf.size(), job.path, job.path);
+                } else if (job.kind == Pass2Job::kPack) {
+                    for (size_t at = 0; at + kXcNamedHeaderSize <= buf.size();) {
+                        const size_t length = xc_length(buf.data() + at, buf.size() - at);
+                        if (length == 0) {
+                            at += 16;
+                            continue;
+                        }
+                        if (collect_container_twins(wo, txy_set, buf.data() + at, length, std::string(),
+                                                    job.path + "@" + std::to_string(at)))
+                            wo.texture_embedded++;
+                        at += (length + 15) & ~static_cast<size_t>(15);
+                    }
+                } else if (job.kind == Pass2Job::kEvents) {
+                    std::vector<uint8_t> payload;
+                    std::string why;
+                    if (!xc_unpack(buf.data(), buf.size(), payload, why)) {
+                        wo.failure(job.path, why);
+                        return;
+                    }
+                    wo.event_packs = 1;
+                    collect_scanned_twins(wo, txy_set, payload.data(), payload.size(), job.path);
+                } else {
+                    /* Effect file (.esd, .esp): scan for embedded models/textures AND extract its
+                     * effect script pairs and pre-build non-common effect twins in the same read. */
+                    collect_scanned_twins(wo, txy_set, buf.data(), buf.size(), job.path);
+                    if (job.effect_idx != SIZE_MAX) {
+                        EffectEntryWork &ew = effect_works[job.effect_idx];
+                        ew.scanned = true;
+                        if (is_nested_effect_package(job.path)) {
+                            std::vector<std::pair<size_t, size_t>> sections;
+                            nested_effect_parts(buf.data(), buf.size(), sections);
+                            for (size_t n = 0; n < sections.size(); n++) {
+                                process_effect_part(buf.data() + sections[n].first, sections[n].second,
+                                                    job.path + "#" + std::to_string(n), ew);
+                            }
+                        } else {
+                            process_effect_part(buf.data(), buf.size(), job.path, ew);
+                        }
+                    }
+                }
+            },
+            [&](size_t i) -> int {
+                const Pass2Job &job = pass2_jobs[i];
+                WorkOutput &wo = pass2_results[i];
+                progress(1, job.index, job.path);
+                if (wo.read_result != Z_OK) {
+                    report.error = "cannot read " + job.path;
+                    out.result = wo.read_result;
+                    return wo.read_result;
+                }
+                replay_work_output(out, wo);
+                wo = WorkOutput{};
+                return out.result;
+            });
+        if (run_res == Z_ERROR_BUSY && out.result == Z_OK) {
+            report.error = "interrupted";
+            out.result = Z_ERROR_BUSY;
+        }
+        if (out.result != Z_OK)
             return;
-        effect_files_of(f, [&](const uint8_t *data, size_t size, const std::string &) {
-            std::vector<zgc::EffectPair> own, common;
-            zgc::effect_script_pairs(data, size, own, common);
-            common_pairs.insert(common_pairs.end(), common.begin(), common.end());
-        });
+    }
+
+    /* Pass 3a: Unpack motion containers (.sme) in parallel ONCE, extracting common script pairs
+     * AND pre-building their effect twins from the unpacked "esp" sections without a second read
+     * or second XC-LZ decompression. */
+    std::vector<size_t> unscanned_effects;
+    for (size_t n = 0; n < effect_files.size(); n++)
+        if (!effect_works[n].scanned)
+            unscanned_effects.push_back(n);
+    {
+        int run_res = zgc::run_ordered(
+            unscanned_effects.size(), threads, options.stop_requested,
+            [&](size_t k) {
+                const size_t n = unscanned_effects[k];
+                const EffectFile &f = effect_files[n];
+                EffectEntryWork &ew = effect_works[n];
+                thread_local std::vector<uint8_t> buf;
+                thread_local std::vector<uint8_t> payload;
+                buf.resize(static_cast<size_t>(f.size));
+                ew.read_result = source.read(f.index, buf.data(), buf.size());
+                if (ew.read_result != Z_OK)
+                    return;
+                ew.scanned = true;
+                std::vector<std::pair<size_t, size_t>> sections;
+                if (!f.container) {
+                    if (is_nested_effect_package(f.path)) {
+                        nested_effect_parts(buf.data(), buf.size(), sections);
+                        for (size_t s = 0; s < sections.size(); s++) {
+                            process_effect_part(buf.data() + sections[s].first, sections[s].second,
+                                                f.path + "#" + std::to_string(s), ew);
+                        }
+                    } else {
+                        process_effect_part(buf.data(), buf.size(), f.path, ew);
+                    }
+                    return;
+                }
+                std::string why;
+                if (!container_effect_sections(buf.data(), buf.size(), payload, sections, why)) {
+                    ew.container_failed = true;
+                    ew.container_why = why;
+                    return;
+                }
+                for (size_t s = 0; s < sections.size(); s++) {
+                    process_effect_part(payload.data() + sections[s].first, sections[s].second,
+                                        f.path + "|esp" + (s ? "#" + std::to_string(s) : std::string()), ew);
+                }
+            },
+            [&](size_t k) -> int {
+                const size_t n = unscanned_effects[k];
+                const EffectFile &f = effect_files[n];
+                const EffectEntryWork &ew = effect_works[n];
+                if (ew.read_result != Z_OK) {
+                    report.error = "cannot read " + f.path;
+                    out.result = ew.read_result;
+                    return ew.read_result;
+                }
+                return Z_OK;
+            });
+        if (run_res == Z_ERROR_BUSY && out.result == Z_OK) {
+            report.error = "interrupted";
+            out.result = Z_ERROR_BUSY;
+        }
+        if (out.result != Z_OK)
+            return;
+    }
+
+    /* Merge common_pairs in exact sorted effect_files order. */
+    std::vector<zgc::EffectPair> common_pairs;
+    for (size_t n = 0; n < effect_files.size(); n++) {
+        EffectEntryWork &ew = effect_works[n];
+        if (ew.container_failed)
+            out.failure(effect_files[n].path, ew.container_why);
+        common_pairs.insert(common_pairs.end(), ew.common.begin(), ew.common.end());
+        std::vector<zgc::EffectPair>().swap(ew.common);
     }
     std::sort(common_pairs.begin(), common_pairs.end());
     common_pairs.erase(std::unique(common_pairs.begin(), common_pairs.end()), common_pairs.end());
-    for (size_t n = 0; n < effect_files.size() && out.result == Z_OK; n++) {
-        if (stopped())
-            return;
-        const EffectFile &f = effect_files[n];
-        progress(2, n * entry_count / std::max<size_t>(effect_files.size(), 1) , f.path);
-        effect_files_of(f, [&](const uint8_t *data, size_t size, const std::string &where) {
-            if (f.container)
-                report.effect_sections++;
-            else
-                report.effect_files++;
-            if (size == 0) {
-                report.effect_empty++;
-                return;
-            }
-            EffectTwin effect;
-            std::string why;
-            if (!build_effect_twin(data, size, is_common_effect_package(where), common_pairs, effect, why)) {
-                out.failure(where, why);
-                return;
-            }
-            const zgc::EffectTwinReport &r = effect.report;
-            report.effect_images += r.images;
-            report.effect_palettes += r.palettes;
-            report.effect_images_from_scripts += r.images_from_scripts;
-            report.effect_images_from_names += r.images_from_names;
-            report.effect_images_guessed += r.images_guessed;
-            report.effect_pairs_refused += r.pairs_refused;
-            report.effect_unreachable += r.unreachable;
-            for (const std::string &failure : r.failed) {
-                report.effect_images_failed++;
-                report.notes.push_back(where + ": image " + failure);
-            }
-            if (effect.twin.empty())
-                return;
-            if (out.twin(effect.key, effect.twin)) {
-                report.effect_twins++;
-                report.effect_pictures += r.pictures;
-                report.effect_bytes += effect.twin.size();
-            }
-            /* By path, for the study tools, and by lookup key, for the run time. */
-            out.path(where, effect.key);
-            out.path(effect.lookup, effect.key);
-        });
+
+    /* Pass 3b: Build any remaining effect twins (the common packages using their cached raw bytes,
+     * plus any entries that exceeded the cache budget) in parallel, and emit all effect twins in
+     * exact sorted path order. */
+    {
+        int run_res = zgc::run_ordered(
+            effect_files.size(), threads, options.stop_requested,
+            [&](size_t n) {
+                const EffectFile &f = effect_files[n];
+                EffectEntryWork &ew = effect_works[n];
+                if (ew.container_failed)
+                    return;
+                bool any_unbuilt_without_raw = false;
+                for (EffectPart &part : ew.parts) {
+                    if (part.built)
+                        continue;
+                    if (!part.raw_bytes.empty()) {
+                        part.built = true;
+                        part.ok = build_effect_twin(part.raw_bytes.data(), part.raw_bytes.size(), part.common_package,
+                                                    common_pairs, part.twin, part.why);
+                        std::vector<uint8_t>().swap(part.raw_bytes);
+                    } else {
+                        any_unbuilt_without_raw = true;
+                    }
+                }
+                if (!any_unbuilt_without_raw)
+                    return;
+                /* Fallback when the pre-build cache cap was reached. */
+                thread_local std::vector<uint8_t> buf;
+                thread_local std::vector<uint8_t> payload;
+                buf.resize(static_cast<size_t>(f.size));
+                ew.read_result = source.read(f.index, buf.data(), buf.size());
+                if (ew.read_result != Z_OK)
+                    return;
+                std::vector<std::pair<size_t, size_t>> sections;
+                const uint8_t *base = buf.data();
+                if (!f.container) {
+                    if (is_nested_effect_package(f.path))
+                        nested_effect_parts(buf.data(), buf.size(), sections);
+                    else
+                        sections.push_back({0, buf.size()});
+                } else {
+                    std::string why;
+                    if (!container_effect_sections(buf.data(), buf.size(), payload, sections, why)) {
+                        ew.container_failed = true;
+                        ew.container_why = why;
+                        return;
+                    }
+                    base = payload.data();
+                }
+                for (size_t s = 0; s < sections.size() && s < ew.parts.size(); s++) {
+                    EffectPart &part = ew.parts[s];
+                    if (part.built)
+                        continue;
+                    part.built = true;
+                    part.ok = build_effect_twin(base + sections[s].first, sections[s].second, part.common_package,
+                                                common_pairs, part.twin, part.why);
+                }
+            },
+            [&](size_t n) -> int {
+                const EffectFile &f = effect_files[n];
+                EffectEntryWork &ew = effect_works[n];
+                progress(2, n * entry_count / std::max<size_t>(effect_files.size(), 1), f.path);
+                if (ew.read_result != Z_OK) {
+                    report.error = "cannot read " + f.path;
+                    out.result = ew.read_result;
+                    return ew.read_result;
+                }
+                if (ew.container_failed) {
+                    out.failure(f.path, ew.container_why);
+                    ew = EffectEntryWork{};
+                    return out.result;
+                }
+                for (const EffectPart &part : ew.parts) {
+                    if (out.result != Z_OK)
+                        break;
+                    if (f.container)
+                        report.effect_sections++;
+                    else
+                        report.effect_files++;
+                    if (part.empty) {
+                        report.effect_empty++;
+                        continue;
+                    }
+                    if (!part.ok) {
+                        out.failure(part.where, part.why);
+                        continue;
+                    }
+                    const zgc::EffectTwinReport &r = part.twin.report;
+                    report.effect_images += r.images;
+                    report.effect_palettes += r.palettes;
+                    report.effect_images_from_scripts += r.images_from_scripts;
+                    report.effect_images_from_names += r.images_from_names;
+                    report.effect_images_guessed += r.images_guessed;
+                    report.effect_pairs_refused += r.pairs_refused;
+                    report.effect_unreachable += r.unreachable;
+                    for (const std::string &failure : r.failed) {
+                        report.effect_images_failed++;
+                        report.notes.push_back(part.where + ": image " + failure);
+                    }
+                    if (part.twin.twin.empty())
+                        continue;
+                    if (out.twin(part.twin.key, part.twin.twin)) {
+                        report.effect_twins++;
+                        report.effect_pictures += r.pictures;
+                        report.effect_bytes += part.twin.twin.size();
+                    }
+                    /* By path, for the study tools, and by lookup key, for the run time. */
+                    out.path(part.where, part.twin.key);
+                    out.path(part.twin.lookup, part.twin.key);
+                }
+                ew = EffectEntryWork{};
+                return out.result;
+            });
+        if (run_res == Z_ERROR_BUSY && out.result == Z_OK) {
+            report.error = "interrupted";
+            out.result = Z_ERROR_BUSY;
+        }
     }
 }
 
@@ -945,7 +1289,8 @@ int write_render_pack(const zgc::TwinSource &source, const std::string &pack_pat
         zpk_writer_abort(writer);
         return result;
     }
-    const std::string text = manifest(report.twins_written, report.twins_written + report.paths_written);
+    const uint64_t mark_count = path_tag != 0 ? 1 : 0;
+    const std::string text = manifest(report.twins_written, report.twins_written + report.paths_written + mark_count);
     result = zpk_writer_add(writer, ".manifest", text.data(), text.size(), 0, 0);
     if (result != Z_OK) {
         zpk_writer_abort(writer);
@@ -1202,6 +1547,8 @@ void copy_text(char *out, size_t size, const std::string &text) {
 void job_options(ZGameConvertJob *job, ConvertOptions &options, const char *stage) {
     options.output_dir = job->folder;
     options.skip_checks = job->skip_checks;
+    if (job->compression_level > 0)
+        options.compression_level = job->compression_level;
     if (job->stop_requested)
         options.stop_requested = [job]() { return job->stop_requested(job->user); };
     if (job->progress) {

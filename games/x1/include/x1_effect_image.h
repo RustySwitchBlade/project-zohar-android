@@ -26,8 +26,9 @@ uint64_t x1_effect_file_key(const void *file);
 
 /* Opens the images of an effect file in memory. Null when there is no session with render
  * services, when the render pack has no twin for the file (a file without images has none)
- * or when the twin cannot be read. */
+ * or when the twin cannot be read. The _keyed variant takes a precomputed x1_effect_file_key. */
 X1EffectImages *x1_effect_images_open(const void *file);
+X1EffectImages *x1_effect_images_open_keyed(const void *file, uint64_t file_key);
 /* Releases the images. No later draw may name one of them. Frames already handed over keep
  * theirs. A null set is accepted. */
 void x1_effect_images_close(X1EffectImages *images);

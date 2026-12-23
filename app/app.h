@@ -4,6 +4,7 @@
 
 #include "input_options.h"
 
+#include "zohar/zcfg.h"
 #include "zohar/zgame.h"
 
 #include <string>
@@ -21,6 +22,7 @@ struct AppArgs {
     std::string launcher_open;   /* the launcher's screen at the start, by name (--launcher-open) */
     bool settings_page = false;    /* open the settings over the game at the start (--overlay-settings) */
     std::string settings_category; /* at this category */
+    std::string achievements_dump;     /* the achievement set's definitions are written to this file (--achievements-dump) */
     bool from_launcher = false;    /* the launcher started this session (--from-launcher) */
     /* Captures of the game target, PPM or PNG by the extension. A %d in the path (or %05d and
      * the like) becomes the frame number. */
@@ -51,6 +53,10 @@ struct AppArgs {
     std::string debug_layout;         /* the debug panels' layout file, also in a hidden run (--debug-layout) */
     /* Start data of a program the game's code does not follow (--start-unsupported, for experts). */
     bool start_unsupported = false;
+    /* The launcher's update check (update.h): none at this start even when it is on (--no-update-check),
+     * and a file in place of GitHub for tests (--update-source). */
+    bool no_update_check = false;
+    std::string update_source;
 };
 
 /* The game modules linked into the program. */
@@ -58,8 +64,9 @@ const std::vector<const ZGameModule *> &app_games();
 const ZGameModule *app_find_game(const std::string &id);
 /* The game modules as the input options know them: each may choose its control profile. */
 std::vector<InputGame> app_input_games();
-/* Where a game's main pack is expected: <user data>/<id>/<pack name>. */
-std::string app_pack_path(const ZGameModule *game);
+/* Where a game's main pack is expected: custom files.data.<id> when set in settings,
+ * otherwise <user data>/<id>/<pack name>. */
+std::string app_pack_path(const ZGameModule *game, const ZcfgRegistry *settings = nullptr);
 
 int app_run_session(const AppArgs &args);
 int app_run_launcher(const AppArgs &args);

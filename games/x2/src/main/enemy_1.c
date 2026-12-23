@@ -17,6 +17,7 @@
 #include "main/enemy_system_init.h"
 #include "main/sef.h"
 #include "main/se_bank_load.h"
+#include "x2_cheats.h"
 
 /*
  * Starts a motion on the actor of one slot. A motion below 16 indexes the
@@ -118,6 +119,12 @@ void x2_Enemy_Damage_Explosion(int slotIndex) {
     flagBit = 1;
     if (state->reactionFlags & flagBit) {
         x2_Enemy_ActionReady(slotIndex, 6);
+        return;
+    }
+    /* PORT: Cheats — enemies ignore you: return to calm threat/homing instead of pursue. */
+    if (x2_cheat_enemies_ignore() && (state->flags & 1)) {
+        x2_Enemy_ActionReady(slotIndex, UWAMONO_MODE_THREAT);
+        x2_Homing_Search(slotIndex);
         return;
     }
     x2_Enemy_ActionReady(slotIndex, 5);
@@ -729,6 +736,20 @@ void x2_ACT_updateEnemy(int index) {
         if (state->effect != 0) {
             x2_sefDeleteEffectCf(state->effect);
             state->effect = 0;
+        }
+    }
+    /* PORT: Cheats — enemies ignore you: immediately calm enemies alerting or pursuing. */
+    if (x2_cheat_enemies_ignore() && (state->flags & 1) && record->parent == -1 &&
+        (state->action == UWAMONO_MODE_AIM || state->action == UWAMONO_MODE_PURSUE)) {
+        actor->enemyFlags &= ~0x600000u;
+        state->trailStep = 0;
+        x2_vectorCopyPoint(state->trailPoints, &actor->position, actor->direction.y);
+        state->trailCount = 1;
+        x2_Enemy_ActionReady(index, UWAMONO_MODE_THREAT);
+        x2_Homing_Search(index);
+        if (x2_gameLinks.releaseHandle != 0) {
+            x2_sefDeleteEffectCf(x2_gameLinks.releaseHandle);
+            x2_gameLinks.releaseHandle = 0;
         }
     }
     switch (state->action) {

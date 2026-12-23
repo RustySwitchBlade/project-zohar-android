@@ -523,9 +523,15 @@ int x1_SsdSpuMallocAdrsSegment(int size, int minimum_address, int segment_size, 
 unsigned int x1_SsdSpuMFree(unsigned int address) {
     SsdSpuMemoryBlock *block = x1_SsdWork.spu_memory.blocks;
     SsdSpuMemoryBlock *previous = 0;
+    if (address == 0) {
+        return 0;
+    }
     for (;;) {
         int next;
         if (block->address == address) {
+            if (previous == 0) {
+                return 0;
+            }
             previous->next_index = block->next_index;
             block->flags = 0;
             block->type = 0;
@@ -596,7 +602,7 @@ SsdSpuMemoryBlock *x1_SsdGetSpuAddsBlock(int address) {
             return block;
         }
         next = block->next_index;
-        if (next) {
+        if (!next) {
             return 0;
         }
         block = &x1_SsdWork.spu_memory.blocks[next];

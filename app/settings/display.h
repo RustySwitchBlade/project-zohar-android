@@ -80,6 +80,10 @@ struct DisplayOptions {
     ZcfgOption *materials = nullptr;            /* ZR_MATERIALS_, applied at the next frame */
     ZcfgOption *dof = nullptr;                  /* ZR_DOF_, applied at the next frame */
     ZcfgOption *lens_flare = nullptr;           /* bool (off / on), applied at the next frame */
+    /* Pre-rendered movie (FMV) post-processing options, applied immediately. */
+    ZcfgOption *fmv_chroma_smoothing = nullptr; /* bool, luma-guided bilateral chroma smoothing */
+    ZcfgOption *fmv_deblocking = nullptr;       /* ZV_DEBLOCK_, block-boundary deblocking */
+    ZcfgOption *fmv_filter = nullptr;           /* ZR_FMV_FILTER_, movie scaling filter */
 };
 
 /* The values of video.resolution, the internal resolution, in the order of the setting. */

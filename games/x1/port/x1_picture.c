@@ -14,7 +14,7 @@
 
 /* Pictures alive at the same time: the title picture, a logo, the thumbnails of a save
  * screen. */
-#define PICTURE_SLOTS 32
+#define PICTURE_SLOTS 128
 #define AREA_SLOTS 4
 /* Buffers with a texture set: the window texture buffer and the second menu buffer of
  * main/window_tex_load.c, with room for others. */

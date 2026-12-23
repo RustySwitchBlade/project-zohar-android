@@ -23,7 +23,7 @@ extern const char x1_dimColorTag[];
 extern const char x1_spaceText[];
 extern const char x1_grayColorTag[];
 
-extern char *x1_DB_pathGetShortPath(char *destination, const char *path, int size);
+extern void x1_DB_pathGetShortPath(char *destination, const char *path, int size);
 
 /* A read of the file layer fills whole sectors. */
 #define RSRC_SECTOR 2048

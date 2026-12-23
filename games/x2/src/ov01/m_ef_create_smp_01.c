@@ -279,8 +279,7 @@ static void smokeEmitState(void) {
 
 /* One square of smoke: the four corners MEfMake4Vertex2 projected, in strip order, with the texture positions of
  * stq (S and T of 0.0 or 1.0), in the colour color, drawn as a blended, textured strip (the original's PRIM 0x54)
- * with the picture tex0 names ("kemuri01_.bmp" of the effect's resources, svGetPrmFromName). Until the effect
- * pictures can be found by their place the square is drawn in its colour alone (mefDrawTexturedSquare). */
+ * with the picture tex0 names ("kemuri01_.bmp" of the effect's resources, svGetPrmFromName). */
 static void smokeEmitQuad(u64 tex0, const MEfGsColor *color, const Quadword stq[4], const Vector4 corners[4]) {
     float st[4][2];
 

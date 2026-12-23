@@ -1,8 +1,11 @@
 /* A game session: one run of a game in this process. */
+#include "achievement_options.h"
+#include "achievements.h"
 #include "app.h"
 #include "audio_options.h"
 #include "autosave.h"
 #include "camera_shots.h"
+#include "data_folder.h"
 #include "debug_wiring.h"
 #include "disc_packs.h"
 #include "detector_wiring.h"
@@ -17,9 +20,11 @@
 #include "perf_stats.h"
 #include "problem_report.h"
 #include "program_controls.h"
+#include "save_files.h"
 #include "settings_autosave.h"
 #include "speed_control.h"
 #include "ui_strings.h"
+#include "update_options.h"
 
 #include "zohar/za_dev.h"
 #include "zohar/zcfg.h"
@@ -35,6 +40,7 @@
 #include "zohar/zstr.h"
 #include "zohar/zr.h"
 #include "zohar/zr_gpu.h"
+#include "zohar/zr_scene.h"
 #include "zohar/zr_views.h"
 #include "zohar/zreport.h"
 #include "zohar/zrt.h"
@@ -46,6 +52,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <cstring>
 #include <map>
@@ -56,6 +63,16 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 #include <xxhash.h>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -119,7 +136,10 @@ struct Session {
     /* video.pause_unfocused, followed in a session with a window that a person uses: never in
      * a hidden or a deterministic run, whose windows have no focus to lose. */
     ZcfgOption *pause_unfocused = nullptr;
-    bool unfocused = false; /* the window lost the focus and has not had it back */
+    ZcfgOption *background_gamepad_option = nullptr; /* input.background_gamepad */
+    bool unfocused = false;            /* the window lost the focus and has not had it back */
+    bool background_gamepad = false;   /* gamepad events allowed while the window has lost the focus */
+    bool background_execution = false; /* OS background CPU/timer throttling opted out while running unfocused */
     uint64_t shot_frame = 0; /* the logic frame at which a camera shot asked for in a pause is saved, 0 for none */
     bool pause_loop = false; /* a pause loop of the main turn holds the sound outputs paused */
     /* The window is one a person looks at: pictures are presented only while it can be seen. */
@@ -140,6 +160,10 @@ struct Session {
     std::vector<std::string> notices_shown;   /* what the overlay shows now */
     std::map<int, std::string> pad_names;     /* the connected gamepads by device, for the notice when one goes */
     AutosaveRuntime *game_autosave = nullptr; /* the automatic save of the game */
+    AchievementsRun *achievements = nullptr;  /* RetroAchievements, null while they are off */
+    const AchievementOptions *achievement_options = nullptr;
+    bool overlay_set = false;                 /* the render context currently holds a non-null overlay list */
+    bool debug_geometry_set = false;          /* the render context currently holds world debug geometry */
 };
 
 /* Whether a button of a gamepad drives a control of the game in the profile in effect for that
@@ -376,6 +400,13 @@ bool write_picture(const std::string &path, const Picture &picture, int log) {
     return written;
 }
 
+/* The name of a picture beside another: the suffix before the extension of the other's name. */
+std::string beside_name(const std::string &path, const char *suffix) {
+    const size_t slash = path.find_last_of("/\\"), dot = path.find_last_of('.');
+    const size_t at = dot != std::string::npos && (slash == std::string::npos || dot > slash) ? dot : path.size();
+    return path.substr(0, at) + suffix + path.substr(at);
+}
+
 /* The free camera's "Save camera shot". A paused game shows a moved camera only in the frames after it: it
  * runs two logic frames first, so that the picture and the pose belong together (camera_shot_turn). */
 int save_camera_shot(void *user, const ZdbgFreecamPose *pose, char *result, size_t size) {
@@ -394,7 +425,16 @@ int save_camera_shot(void *user, const ZdbgFreecamPose *pose, char *result, size
             s->game, *pose,
             [s](const std::string &path) {
                 const Picture picture = read_game_picture(s->render);
-                return !picture.rgba.empty() && write_picture(path, picture, s->log);
+                if (picture.rgba.empty() || !write_picture(path, picture, s->log))
+                    return false;
+                /* The world layers are drawn over the window, never into the game picture: with one on, the
+                 * window's picture goes beside it, with the layers (and the panels on screen). */
+                if (zdbg_world_any_on()) {
+                    const Picture window = read_window_picture(s->render);
+                    if (!window.rgba.empty())
+                        write_picture(beside_name(path, "-window"), window, s->log);
+                }
+                return true;
             },
             &text);
     std::snprintf(result, size, "%s", text.c_str());
@@ -556,6 +596,28 @@ uint64_t hash_game_memory(size_t bytes) {
     const uint8_t *base = static_cast<const uint8_t *>(zmem_range_base());
     uintptr_t first = reinterpret_cast<uintptr_t>(base);
     uintptr_t last = first + zmem_range_size();
+#ifdef _WIN32
+    /* On Windows x64, heap allocations (such as ZrImage * stored in frame records) commonly land
+     * between 4 GiB and 16 TiB (below 0x100000000000). Check mapped regions via VirtualQuery with
+     * a single-region cache so heap pointers are masked without false positives on plain integers. */
+    uintptr_t cached_base = 0;
+    uintptr_t cached_end = 0;
+    bool cached_committed = false;
+    auto is_low_host_pointer = [&](uint64_t w) -> bool {
+        if (w < 0x100000000ull || w >= 0x100000000000ull)
+            return false;
+        uintptr_t addr = static_cast<uintptr_t>(w);
+        if (addr >= cached_base && addr < cached_end)
+            return cached_committed;
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (VirtualQuery(reinterpret_cast<const void *>(addr), &mbi, sizeof(mbi)) == 0)
+            return false;
+        cached_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        cached_end = cached_base + mbi.RegionSize;
+        cached_committed = mbi.State == MEM_COMMIT;
+        return cached_committed;
+    };
+#endif
     XXH3_state_t *state = XXH3_createState();
     XXH3_64bits_reset(state);
     std::vector<uint64_t> words(8192);
@@ -568,6 +630,10 @@ uint64_t hash_game_memory(size_t bytes) {
                 words[i] = 0x5a4d454d00000000ull | (w - first); /* a pointer into the range */
             else if (w >= 0x100000000000ull && w < 0x800000000000ull)
                 words[i] = 0x5a484f5354000000ull; /* a pointer elsewhere */
+#ifdef _WIN32
+            else if (is_low_host_pointer(w))
+                words[i] = 0x5a484f5354000000ull; /* a Windows heap/image pointer below 16 TiB */
+#endif
         }
         XXH3_64bits_update(state, words.data(), n);
     }
@@ -576,15 +642,36 @@ uint64_t hash_game_memory(size_t bytes) {
     return hash;
 }
 
+/* Hide the mouse cursor over the game window during gameplay (in windowed, borderless, and
+ * exclusive fullscreen modes) whenever the window has focus and neither the settings menu nor the
+ * debug overlay is open. Restore it immediately on focus loss or when opening UI. */
+void update_cursor(Session *s) {
+    if (!s->window || !s->follow_window)
+        return;
+    if (zp_window_relative_mouse(s->window))
+        return;
+    const bool ui_open = game_menu_is_open(s->menu) || (s->overlay && zdbg_overlay_active(s->overlay));
+    const bool focused = !s->unfocused && zp_window_focused(s->window);
+    zp_set_cursor_visible(ui_open || !focused);
+}
+
 /* One event of the platform layer. Returns false for the request to quit. */
 bool handle_event(Session *s, ZpEvent &event) {
-    if (event.type == ZP_EVENT_FOCUS_LOST)
+    if (event.type == ZP_EVENT_FOCUS_LOST) {
         s->unfocused = true;
-    if (event.type == ZP_EVENT_FOCUS_GAINED)
+        update_cursor(s);
+    }
+    if (event.type == ZP_EVENT_FOCUS_GAINED) {
         s->unfocused = false;
+        update_cursor(s);
+    }
+    if (s->unfocused && !s->background_gamepad && event.type == ZP_EVENT_GAMEPAD_BUTTON && event.c)
+        return true;
     const bool press = event.type == ZP_EVENT_KEY_DOWN || event.type == ZP_EVENT_TEXT ||
                        event.type == ZP_EVENT_MOUSE_WHEEL || (event.type == ZP_EVENT_MOUSE_BUTTON && event.b) ||
                        (event.type == ZP_EVENT_GAMEPAD_BUTTON && event.c);
+    const bool release = event.type == ZP_EVENT_KEY_UP || (event.type == ZP_EVENT_MOUSE_BUTTON && !event.b) ||
+                         (event.type == ZP_EVENT_GAMEPAD_BUTTON && !event.c);
     /* A row of the settings that waits for a new binding takes the presses first. */
     if (game_menu_capturing(s->menu) &&
         (press || event.type == ZP_EVENT_KEY_UP || event.type == ZP_EVENT_MOUSE_BUTTON ||
@@ -592,23 +679,52 @@ bool handle_event(Session *s, ZpEvent &event) {
          event.type == ZP_EVENT_GAMEPAD_AXIS)) {
         if (event.type != ZP_EVENT_MOUSE_MOVE)
             zi_handle_event(&event);
+        if (s->overlay && (event.type == ZP_EVENT_KEY_UP || (event.type == ZP_EVENT_MOUSE_BUTTON && !event.b)))
+            zdbg_overlay_event(s->overlay, &event);
+        if (s->controls && release)
+            program_controls_event(s->controls, &event, true);
         return true;
     }
     /* The free camera's mouse look and orbit keep the mouse until the button is let go. */
-    if (zdbg_freecam_event(&event, ZDBG_FREECAM_BEFORE_OVERLAY))
+    if (zdbg_freecam_event(&event, ZDBG_FREECAM_BEFORE_OVERLAY)) {
+        /* The overlay and program controls saw the button go down before the camera took the drag:
+         * let them see the release too, or ImGui keeps that button held as an external click and
+         * program_controls keeps it stuck held. */
+        if (event.type == ZP_EVENT_MOUSE_BUTTON && !event.b) {
+            if (s->overlay)
+                zdbg_overlay_event(s->overlay, &event);
+            if (s->controls)
+                program_controls_event(s->controls, &event, true);
+        }
         return true;
-    bool used = s->overlay && zdbg_overlay_event(s->overlay, &event);
+    }
+    bool used = false;
+    if (s->overlay) {
+        if (!game_menu_is_open(s->menu) || zdbg_overlay_page_open(s->overlay))
+            used = zdbg_overlay_event(s->overlay, &event);
+        else if (release)
+            zdbg_overlay_event(s->overlay, &event);
+    }
     /* Then the settings over the game. The game gets no press while they are open, also none that they have no use
      * for; what is let go and the sticks' travel go on, so that nothing stays held. */
-    if (!used && game_menu_is_open(s->menu)) {
-        if (game_menu_event(s->menu, &event) && press)
-            return true;
-        used = press;
+    if (game_menu_is_open(s->menu)) {
+        if (!used) {
+            if (game_menu_event(s->menu, &event) && press)
+                return true;
+            used = press || event.type == ZP_EVENT_GAMEPAD_AXIS;
+        } else if (release) {
+            /* Releases still reach the settings overlay even if a debug panel captured the pointer or
+             * keyboard, so a held value arrow or RmlUi button cannot stay stuck repeating. */
+            game_menu_event(s->menu, &event);
+        }
     }
     if (event.type == ZP_EVENT_RESIZED)
         zr_context_resize(s->render, event.a, event.b);
-    if (event.type == ZP_EVENT_DISPLAY_CHANGED && s->display)
-        display_on_display_changed(s->display);
+    if (event.type == ZP_EVENT_DISPLAY_CHANGED) {
+        if (s->display)
+            display_on_display_changed(s->display);
+        speed_on_display_changed();
+    }
     /* The program's own controls (program_controls.h): the overlay, the settings page, the window mode,
      * the tester tools' speed keys and the free camera, and whatever else is registered there. A press
      * that one of them uses goes no further. */
@@ -622,27 +738,24 @@ bool handle_event(Session *s, ZpEvent &event) {
         char name[128] = "";
         zp_gamepad_name(event.a, name, sizeof(name));
         s->pad_names[event.a] = name;
-        zlog_write(s->log, ZLOG_INFO, "gamepad connected: %s (device %d)", name, event.a);
     }
     if (event.type == ZP_EVENT_GAMEPAD_REMOVED) {
         zlog_write(s->log, ZLOG_INFO, "gamepad disconnected (device %d)", event.a);
         gone = s->pad_names.count(event.a) ? s->pad_names[event.a] : "";
         s->pad_names.erase(event.a);
     }
-    /* Device changes always reach the input module. Presses do not while the overlay uses them. */
-    if (!used || event.type == ZP_EVENT_GAMEPAD_ADDED || event.type == ZP_EVENT_GAMEPAD_REMOVED ||
-        event.type == ZP_EVENT_KEY_UP || event.type == ZP_EVENT_FOCUS_LOST)
+    /* Device changes, releases, stick travel and focus loss always reach the input module so no
+     * key, button or axis can stay stuck held when the overlay or settings close. */
+    if (!used || release || event.type == ZP_EVENT_GAMEPAD_ADDED || event.type == ZP_EVENT_GAMEPAD_REMOVED ||
+        event.type == ZP_EVENT_GAMEPAD_AXIS || event.type == ZP_EVENT_FOCUS_LOST)
         zi_handle_event(&event);
     /* A line over the picture says which gamepad came or went, and for a new one which pad it drives. */
     if (event.type == ZP_EVENT_GAMEPAD_ADDED) {
-        ZiDeviceInfo pads[16];
-        int count = std::min(zi_gamepad_list(pads, 16), 16);
-        int port = -1;
-        for (int i = 0; i < count; i++) {
-            if (pads[i].device == event.a)
-                port = pads[i].port;
-        }
+        const int port = zi_gamepad_port(event.a);
+        const int player = zp_gamepad_player_index(event.a);
         const std::string &name = s->pad_names[event.a];
+        zlog_write(s->log, ZLOG_INFO, "gamepad connected: %s (device %d, model %s, player %d, pad %d)", name.c_str(),
+                   event.a, event.text[0] ? event.text : "unknown", player, port >= 0 ? port + 1 : 0);
         show_notice(s, port >= 0 ? ui_format("session.gamepad.connected", {name, std::to_string(port + 1)})
                                  : ui_format("session.gamepad.connected_free", {name}));
     } else if (event.type == ZP_EVENT_GAMEPAD_REMOVED) {
@@ -650,6 +763,24 @@ bool handle_event(Session *s, ZpEvent &event) {
                                     : ui_format("session.gamepad.disconnected", {gone}));
     }
     return event.type != ZP_EVENT_QUIT;
+}
+
+/* While the game keeps running in the background (video.pause_unfocused is off), opt out of OS
+ * background CPU/timer throttling (e.g. Windows 11 EcoQoS) and, when the player has opted in
+ * (input.background_gamepad), keep delivering controller inputs for multi-monitor setups. Keyboard
+ * and mouse still follow window focus. */
+void update_background_gamepad(Session *s) {
+    const bool run_unfocused = s->pause_unfocused && !zcfg_get_bool(s->pause_unfocused);
+    if (run_unfocused != s->background_execution) {
+        s->background_execution = run_unfocused;
+        zp_set_background_execution(run_unfocused);
+    }
+    const bool allow = run_unfocused && s->background_gamepad_option && !s->no_input && !s->replay &&
+                       zcfg_get_bool(s->background_gamepad_option);
+    if (allow == s->background_gamepad)
+        return;
+    s->background_gamepad = allow;
+    zp_gamepad_set_background_events(allow);
 }
 
 /* While the window has lost the focus and video.pause_unfocused is on, the game stops here, on
@@ -660,6 +791,8 @@ bool handle_event(Session *s, ZpEvent &event) {
 bool pause_while_unfocused(Session *s) {
     if (!s->pause_unfocused || !s->unfocused || !zcfg_get_bool(s->pause_unfocused))
         return true;
+    update_background_gamepad(s);
+    update_cursor(s);
     zlog_write(s->log, ZLOG_INFO, "the window lost the focus: the game pauses until it has it back");
     za_dev_pause_outputs(true);
     detectors_pause(true, "paused while the window has lost the focus");
@@ -673,7 +806,8 @@ bool pause_while_unfocused(Session *s) {
         settings_autosave_flush(s->autosave);
     }
     s->pause_loop = false;
-    za_dev_pause_outputs(false);
+    if (!zrt_clock_paused())
+        za_dev_pause_outputs(false);
     detectors_pause(false, nullptr);
     zrt_clock_restart();
     zlog_write(s->log, ZLOG_INFO, "the game goes on");
@@ -696,7 +830,7 @@ void window_held(void *user, bool held) {
         detectors_pause(true, "paused while the window is moved or resized");
         return;
     }
-    if (!s->pause_loop)
+    if (!s->pause_loop && !zrt_clock_paused())
         za_dev_pause_outputs(false);
     detectors_pause(false, nullptr);
     zrt_clock_restart();
@@ -741,12 +875,30 @@ void set_picture_rect(Session *s) {
 }
 
 /* Builds the overlay and gives it to the renderer, with the world drawing's geometry that the
- * scene in front hides. Both go with the next frame the game draws, from the camera this turn sees. */
+ * scene in front hides. Both go with the next frame the game draws, from the camera this turn sees.
+ * When only passive status/notice text is shown and unchanged, keep the cached overlay list on the
+ * renderer without calling zr_context_finish() or rebuilding ImGui every turn. */
 void set_overlay(Session *s) {
-    if (zdbg_overlay_drawn(s->overlay))
-        zr_context_finish(s->render);
-    zr_context_set_overlay(s->render, zdbg_overlay_build(s->overlay));
-    zr_context_set_debug_geometry(s->render, zdbg_world_any_on() ? zdbg_world_geometry() : nullptr);
+    const bool drawn = zdbg_overlay_drawn(s->overlay);
+    if (!drawn) {
+        if (s->overlay_set) {
+            zr_context_set_overlay(s->render, nullptr);
+            s->overlay_set = false;
+        }
+    } else {
+        const bool needs_build = zdbg_overlay_needs_build(s->overlay);
+        if (needs_build || !s->overlay_set) {
+            if (needs_build)
+                zr_context_finish(s->render);
+            zr_context_set_overlay(s->render, zdbg_overlay_build(s->overlay));
+            s->overlay_set = true;
+        }
+    }
+    const bool world_on = zdbg_world_any_on();
+    if (world_on || s->debug_geometry_set) {
+        zr_context_set_debug_geometry(s->render, world_on ? zdbg_world_geometry() : nullptr);
+        s->debug_geometry_set = world_on;
+    }
 }
 
 /* While the game is paused (the Speed panel, its keys or a speed action), the game's threads wait
@@ -765,16 +917,13 @@ bool hold_while_paused(Session *s) {
     bool keep_running = true;
     while (keep_running) {
         const uint64_t start = zp_time_ns();
+        update_background_gamepad(s);
         ZpEvent event;
         while (zp_poll_event(&event))
             keep_running = handle_event(s, event) && keep_running;
-        camera_shot_turn(s);
-        debug_hold_turn(s->debug);
         detectors_held_turn();
         bug_note_turn(s);
         zdbg_freecam_turn(zp_time_ns(), input_taken(s));
-        if (!debug_holding(s->debug))
-            break;
         if (s->overlay) {
             zi_set_blocked(s->no_input || input_taken(s));
             set_picture_rect(s);
@@ -783,6 +932,13 @@ bool hold_while_paused(Session *s) {
             set_overlay(s);
             zr_context_present_last(s->render);
         }
+        /* After the overlay: a camera shot saved after the frames of a step reads the window of the frame
+         * the game holds at, with the world layers of that frame. */
+        camera_shot_turn(s);
+        debug_hold_turn(s->debug);
+        if (!debug_holding(s->debug))
+            break;
+        update_cursor(s);
         /* A capture asked for at the frame the game holds at shows the window while paused. */
         if (!s->capture_path.empty())
             take_captures(s, zr_context_submitted(s->render));
@@ -825,10 +981,12 @@ bool save_anywhere_on(void *user) {
     return g_save_anywhere && zcfg_get_bool(g_save_anywhere);
 }
 
-/* ZGameRunArgs.quick_heal_on and quick_heal_priority. */
+/* ZGameRunArgs.quick_heal_on, quick_heal_priority, quick_heal_confirm_on, fast_text_on. */
 ZcfgOption *g_quick_heal = nullptr;
 ZcfgOption *g_quick_heal_priority = nullptr;
 ZcfgOption *g_quick_heal_notice = nullptr;
+ZcfgOption *g_quick_heal_confirm = nullptr;
+ZcfgOption *g_fast_text = nullptr;
 
 /* The cheats of the settings (Gameplay -> Cheats). Each is the game's own tester action, asked for again
  * about once a second while its setting is on: the party restored as a save point restores it, the money
@@ -891,6 +1049,14 @@ int quick_heal_priority(void *user) {
                ? ZGAME_QUICK_HEAL_SKILLS_FIRST
                : ZGAME_QUICK_HEAL_ITEMS_FIRST;
 }
+bool quick_heal_confirm_on(void *user) {
+    (void)user;
+    return g_quick_heal_confirm && zcfg_get_bool(g_quick_heal_confirm);
+}
+bool fast_text_on(void *user) {
+    (void)user;
+    return g_fast_text && zcfg_get_bool(g_fast_text);
+}
 
 /* ZGameRunArgs.quick_heal_notice: formats the outcome in the interface language and queues it for
  * the overlay on the next main turn, when field.quick_heal_notice is on. */
@@ -936,6 +1102,57 @@ void quick_heal_notice(void *user, int outcome, int items_used, int ep_spent) {
     s->pending_notices.push_back(std::move(text));
 }
 
+/* ZGameRunArgs.quick_heal_notice_detail: richer post-heal notice naming actual items and skills used. */
+void quick_heal_notice_detail(void *user, const ZGameQuickHealPreview *preview) {
+    Session *s = static_cast<Session *>(user);
+    if (!s || !s->overlay || !preview || (g_quick_heal_notice && !zcfg_get_bool(g_quick_heal_notice)))
+        return;
+    if (preview->outcome != ZGAME_QUICK_HEAL_FULL && preview->outcome != ZGAME_QUICK_HEAL_PARTIAL) {
+        quick_heal_notice(user, preview->outcome, preview->items_used, preview->ep_spent);
+        return;
+    }
+    std::vector<std::string> parts;
+    for (int i = 0; i < preview->item_count; i++) {
+        const ZGameQuickHealItemPreview &it = preview->items[i];
+        if (!it.name[0])
+            continue;
+        std::string entry = it.name;
+        if (it.used > 1)
+            entry += " \xC3\x97" + std::to_string(it.used);
+        parts.push_back(std::move(entry));
+    }
+    for (int i = 0; i < preview->skill_count; i++) {
+        const ZGameQuickHealSkillPreview &sk = preview->skills[i];
+        if (!sk.name[0])
+            continue;
+        std::string entry = sk.caster[0] ? (std::string(sk.caster) + " \xC2\xB7 " + sk.name) : std::string(sk.name);
+        if (sk.casts > 1)
+            entry += " \xC3\x97" + std::to_string(sk.casts);
+        if (sk.ep_cost > 0)
+            entry += " (-" + std::to_string(sk.ep_cost) + " EP)";
+        parts.push_back(std::move(entry));
+    }
+    if (parts.empty()) {
+        quick_heal_notice(user, preview->outcome, preview->items_used, preview->ep_spent);
+        return;
+    }
+    std::string detail;
+    const size_t shown = std::min<size_t>(parts.size(), 3);
+    for (size_t i = 0; i < shown; i++) {
+        if (i > 0)
+            detail += ", ";
+        detail += parts[i];
+    }
+    if (parts.size() > shown)
+        detail += ", " + ui_format("quick_heal.notice.more", {std::to_string(parts.size() - shown)});
+    std::string text = ui_format(
+        preview->outcome == ZGAME_QUICK_HEAL_FULL ? "quick_heal.notice.healed_detail"
+                                                  : "quick_heal.notice.partial_detail",
+        {detail});
+    std::lock_guard<std::mutex> lock(s->pending_notices_mutex);
+    s->pending_notices.push_back(std::move(text));
+}
+
 /* The automatic save's notice goes through the session's own, with the profile switches and the gamepads. */
 void autosave_notify(void *user, const char *text) {
     show_notice(static_cast<Session *>(user), text);
@@ -947,19 +1164,32 @@ bool autosave_on(void *user) {
     return s->game_autosave && autosave_enabled(s->game_autosave);
 }
 
+/* The achievements' popups and indicators of this turn. */
+void achievement_popup_turn_session(Session *s) {
+    const uint64_t now = zp_time_ns();
+    if (!s->achievement_options)
+        return;
+    AchievementIndicators indicators = achievements_indicators(s->achievements);
+    indicators.indicator_place = zcfg_get_int(s->achievement_options->indicator_position);
+    indicators.progress_place = zcfg_get_int(s->achievement_options->progress_position);
+    achievement_popup_turn(s->overlay, now, zcfg_get_int(s->achievement_options->position), indicators);
+}
 /* The main thread's turn, once per round of the game's threads. */
 bool service(void *user) {
     Session *s = static_cast<Session *>(user);
     bool keep_running = true;
     ZpEvent event;
     zreport_frame();
+    update_background_gamepad(s);
     while (zp_poll_event(&event))
         keep_running = handle_event(s, event) && keep_running;
     refresh_notices(s);
     /* A minimised or covered window is given no pictures: the game goes on and draws, and the
      * picture comes back with the window. */
-    if (s->follow_window && s->window && s->render)
+    if (s->follow_window && s->window && s->render) {
         zr_context_set_window_shown(s->render, zp_window_shown(s->window));
+        zr_context_set_window_focused(s->render, !s->unfocused && zp_window_focused(s->window));
+    }
     if (keep_running)
         keep_running = pause_while_unfocused(s);
     if (keep_running)
@@ -974,11 +1204,13 @@ bool service(void *user) {
          * panels read the device's counters: the render thread is idle for it. No frame can be
          * submitted meanwhile, since the game's threads wait for this turn to end. The overlay
          * set here goes with every frame after the one just shown, never with half of one. */
+        achievement_popup_turn_session(s);
         set_picture_rect(s);
         game_menu_turn(s->menu);
         keep_running = keep_running && !game_menu_quits(s->menu);
         set_overlay(s);
     }
+    update_cursor(s);
     perf_stats_turn(s->stats);
     cheats_turn();
     {
@@ -993,6 +1225,11 @@ bool service(void *user) {
     debug_turn(s->debug, s->step || s->replay, s->unfocused, game_menu_is_open(s->menu));
     if (s->game_autosave)
         autosave_turn(s->game_autosave);
+    if (s->achievements) {
+        achievements_turn(s->achievements, zrt_clock_frame_count());
+        for (const AchievementPopup &popup : achievements_take_popups(s->achievements))
+            achievement_popup_add(popup, zcfg_get_bool(s->achievement_options->sound));
+    }
     detectors_turn();
     audio_turn(s->audio, s->unfocused);
     /* In a deterministic run the sound follows the frames: what they have lasted is mixed now. */
@@ -1060,10 +1297,14 @@ bool control_settings(void *user, bool down) {
      * go. The key closes the note. */
     if (s->bug_note_open)
         zdbg_overlay_set_page_open(s->overlay, false);
-    else if (!game_menu_is_open(s->menu) && zdbg_overlay_takes_input(s->overlay))
+    else if (!game_menu_is_open(s->menu) && s->overlay &&
+             (zdbg_overlay_page_open(s->overlay) || zdbg_overlay_wants_text_input(s->overlay)))
         return false;
-    else
+    else {
+        if (!game_menu_is_open(s->menu) && s->overlay)
+            zdbg_overlay_set_nav_focus(s->overlay, false);
         game_menu_press(s->menu);
+    }
     return true;
 }
 
@@ -1345,6 +1586,11 @@ int app_run_session(const AppArgs &args) {
     autosave_register_options(settings, &autosave_options);
     FieldOptions field_options;
     field_register_options(settings, &field_options);
+    AchievementOptions achievement_options;
+    achievement_register_options(settings, &achievement_options);
+    /* The launcher's update check: registered here too, so that a save of the settings in a game keeps it. */
+    UpdateOptions update_options;
+    update_register_options(settings, &update_options);
     std::vector<std::string> game_ids;
     for (const ZGameModule *known : app_games()) {
         game_ids.push_back(known->id);
@@ -1354,11 +1600,21 @@ int app_run_session(const AppArgs &args) {
             zcfg_owned_elsewhere(settings, (std::string("game.") + known->id + ".").c_str());
     }
     mods_register_options(settings, game_ids);
+    data_folder_register_options(settings, game_ids);
     ZcfgOption *texture_dump_setting = texture_dump_register_option(settings);
     if (!settings_path.empty())
         zcfg_load(settings, settings_path.c_str());
-    /* Settings from the command line hold for this run and do not reach the file. */
-    std::vector<std::string> overrides = args.settings;
+    /* Settings from the command line hold for this run and do not reach the file.
+     * In --step mode (deterministic runs / --audio-out), hold 100% volumes and unmuted state
+     * unless explicitly overridden on the command line so user settings.toml never alters output. */
+    std::vector<std::string> overrides;
+    if (args.step) {
+        overrides = {
+            "audio.volume.master=100", "audio.volume.music=100",  "audio.volume.effects=100",
+            "audio.volume.voices=100", "audio.volume.movies=100", "audio.mute_unfocused=false",
+        };
+    }
+    overrides.insert(overrides.end(), args.settings.begin(), args.settings.end());
     if (!args.backend.empty())
         overrides.push_back("video.backend=" + args.backend);
     DisplayOverrides overridden;
@@ -1372,7 +1628,7 @@ int app_run_session(const AppArgs &args) {
     const uint64_t resident_before_packs = perf_resident_kib();
     ZfsSystem *files = zfs_create(2);
     zfs_set_reads_complete_at_poll(files, args.step);
-    std::string pack = args.pack.empty() ? app_pack_path(game) : args.pack;
+    std::string pack = args.pack.empty() ? app_pack_path(game, settings) : args.pack;
     int mounted = zfs_mount_pack(files, pack.c_str(), 0, nullptr);
     if (mounted != Z_OK) {
         zlog_write(s.log, ZLOG_ERROR, "the game data is missing or damaged: %s (%d)", pack.c_str(), mounted);
@@ -1436,7 +1692,11 @@ int app_run_session(const AppArgs &args) {
     /* The player's mods go above every pack, and the layer generated from them above the mods
      * (mods.cpp). */
     const ZcfgOption *active_mods = mods_active_option(settings, game->id);
-    mods_mount_session(files, game, active_mods ? zcfg_get_string(active_mods) : "", args.mods, pack, s.log);
+    bool mod_font_shadow = true;
+    int mod_font_margin = 0;
+    int mod_caption_background = 0;
+    mods_mount_session(files, game, active_mods ? zcfg_get_string(active_mods) : "", args.mods, pack, s.log,
+                       &mod_font_shadow, &mod_font_margin, &mod_caption_background);
     if (args.stats_every > 0)
         zlog_write(s.log, ZLOG_INFO,
                    "stats: the packs opened in %.1f ms, %.1f ms after the session started, resident "
@@ -1521,6 +1781,7 @@ int app_run_session(const AppArgs &args) {
     speed_start_args.options = speed_options;
     speed_start_args.game = game;
     speed_start_args.render = s.render;
+    speed_start_args.window = s.window;
     speed_start_args.log = s.log;
     speed_start_args.player_layers = !args.step && args.replay.empty();
     speed_start(speed_start_args);
@@ -1538,13 +1799,32 @@ int app_run_session(const AppArgs &args) {
     detectors_start(detector_start);
     /* The automatic save, with its debug action, before the actions of the command line are queued. */
     s.game_autosave = autosave_start(game, autosave_options, detector_start.deterministic, autosave_notify, &s, s.log);
+    /* RetroAchievements, never in a run that replays, steps, is hidden, takes no input, limits
+     * frames, skips presentation, breaks on a script or starts with debug actions: what it would
+     * send is no play. */
+    if (!detector_start.deterministic && !args.hidden && !args.no_input && args.debug_actions.empty() &&
+        args.frame_limit <= 0 && !args.no_present && args.script_break.empty()) {
+        AchievementsStart achievements;
+        achievements.options = &achievement_options;
+        achievements.game = game;
+        achievements.variant = data_identity.variant;
+        achievements.program = data_identity.program;
+        achievements.dump_path = args.achievements_dump;
+        achievements.log = zlog_channel("achievements");
+        s.achievements = achievements_start(achievements);
+    }
     /* Early exit after background threads (watchdog, render) have started: stop and join them
      * before returning and tearing down stack state they reference. */
     auto abort_start = [&]() {
+        achievements_stop(s.achievements); /* its worker thread ends with it */
+        s.achievements = nullptr;
         detectors_end();
         speed_stop();
         if (s.input)
             input_stop(s.input);
+        zp_gamepad_set_background_events(false);
+        zp_set_background_execution(false);
+        zp_set_cursor_visible(true);
         zdbg_freecam_set_platform(nullptr, nullptr);
         zdbg_freecam_set_save(nullptr, nullptr);
         if (s.render)
@@ -1637,8 +1917,76 @@ int app_run_session(const AppArgs &args) {
      * display and keeps the clock and the sound of the step mode. */
     s.display = display_start(display_options, s.window, s.render, game->discs[0].field_rate_millihertz,
                               game->fields_per_frame, args.step, s.log);
+    /* The draw programs those settings can need, compiled now, beside the vertex stage's, instead of
+     * in the frame that first draws with one. Automated hidden or stepped runs skip the warm-up so
+     * short tests do not pay seconds of compilation up front, unless ZOHAR_GPU_WARM=1 asks for it.
+     * Between two of them the window takes its events, so that it answers the system during the
+     * seconds this can take, and its close button ends the warm-up (the session's first turn then
+     * sees the request to quit). */
+    const char *warm_env = std::getenv("ZOHAR_GPU_WARM");
+    const bool warm_forced = warm_env && std::strcmp(warm_env, "1") == 0;
+    if ((!args.hidden && !args.step) || warm_forced) {
+        const bool show_progress = s.follow_window && s.window && s.overlay && !args.hidden && !args.no_present;
+        if (show_progress) {
+            char base[1024];
+            if (zp_path(ZP_PATH_EXECUTABLE, base, sizeof(base)) == Z_OK) {
+                zdbg_overlay_set_popup_fonts(s.overlay, (std::string(base) + "ui/fonts/Orbitron-Bold.ttf").c_str(),
+                                             (std::string(base) + "ui/fonts/SairaSemiCondensed-SemiBold.ttf").c_str());
+            }
+        }
+        struct WarmUi {
+            Session *session = nullptr;
+            bool show = false;
+            std::string title;
+            uint64_t last_present_ns = 0;
+            int width = 0, height = 0;
+            bool shown_any = false;
+        } ui;
+        ui.session = &s;
+        ui.show = show_progress;
+        ui.title = show_progress ? zstr_get("session.compiling_shaders") : "";
+        if (show_progress)
+            zp_window_get_drawable(s.window, &ui.width, &ui.height, nullptr);
+        zr_context_warm_programs(
+            s.render, (game->picture_additions & ZGAME_PICTURE_REFLECTIONS) != 0,
+            (game->picture_additions & ZGAME_PICTURE_GLOW) != 0,
+            [](int done, int total, void *user) -> bool {
+                WarmUi *u = static_cast<WarmUi *>(user);
+                if (zp_quit_waiting())
+                    return false;
+                if (!u->show || total <= 0)
+                    return true;
+                const uint64_t now = zp_time_ns();
+                const bool edge = done == 0 || done >= total;
+                if (!edge && u->last_present_ns != 0 && now - u->last_present_ns < 50000000ull)
+                    return true;
+                int w = 0, h = 0;
+                zp_window_get_drawable(u->session->window, &w, &h, nullptr);
+                if (w > 0 && h > 0 && (w != u->width || h != u->height)) {
+                    u->width = w;
+                    u->height = h;
+                    zr_context_resize_quietly(u->session->render, w, h);
+                }
+                char detail[48];
+                std::snprintf(detail, sizeof(detail), "%d / %d", std::min(done, total), total);
+                const float frac = static_cast<float>(std::clamp(done, 0, total)) / static_cast<float>(total);
+                zdbg_overlay_set_loading(u->session->overlay, u->title.c_str(), detail, frac);
+                zr_context_set_overlay(u->session->render, zdbg_overlay_build(u->session->overlay));
+                zr_context_present_overlay(u->session->render);
+                u->last_present_ns = zp_time_ns();
+                u->shown_any = true;
+                return true;
+            },
+            &ui);
+        if (ui.shown_any) {
+            zdbg_overlay_set_loading(s.overlay, nullptr, nullptr, -1.0f);
+            zr_context_set_overlay(s.render, nullptr);
+        }
+    }
     if (!args.hidden && !args.step)
         s.pause_unfocused = display_options.pause_unfocused;
+    s.background_gamepad_option = input_options.background_gamepad;
+    update_background_gamepad(&s);
     /* The sound options, after the choice of a silent or a stepped output above. */
     s.audio = audio_start(audio_options, s.log);
     /* A deterministic run follows no wall time, so a hold of the window changes nothing in it. */
@@ -1658,9 +2006,27 @@ int app_run_session(const AppArgs &args) {
         rows.registry = settings;
         rows.input = input;
         rows.running_game = game->id;
-        for (const ZGameModule *each : app_games())
+        for (const ZGameModule *each : app_games()) {
             rows.games.push_back({each->id, each->label});
-        s.menu = game_menu_create(s.window, s.render, rows, s.log);
+            if (each->achievements)
+                rows.achievement_games.push_back(each->id);
+        }
+        const std::string program = data_identity.program[0] ? data_identity.program : "";
+        if (game->save_transfer) {
+            rows.saves = [game, program]() {
+                SettingsSaves saves;
+                saves.id = game->id;
+                saves.label = game->label;
+                saves.ready = true;
+                saves.readable = save_files_list(game->save_transfer, program, &saves.slots);
+                return std::vector<SettingsSaves>{std::move(saves)};
+            };
+        }
+        GameMenuSaves menu_saves;
+        menu_saves.game = game;
+        menu_saves.program = program;
+        menu_saves.main_pack = pack;
+        s.menu = game_menu_create(s.window, s.render, rows, menu_saves, s.log);
         zdbg_overlay_set_settings(s.overlay, [](void *menu) { game_menu_open(static_cast<GameMenu *>(menu), ""); }, s.menu);
         if (args.settings_page)
             game_menu_open(s.menu, args.settings_category);
@@ -1685,6 +2051,8 @@ int app_run_session(const AppArgs &args) {
     g_quick_heal = field_options.quick_heal;
     g_quick_heal_priority = field_options.quick_heal_priority;
     g_quick_heal_notice = field_options.quick_heal_notice;
+    g_quick_heal_confirm = field_options.quick_heal_confirm;
+    g_fast_text = field_options.fast_text;
     g_cheat_health = field_options.cheat_health;
     g_cheat_money = field_options.cheat_money;
     g_cheat_points = field_options.cheat_points;
@@ -1694,6 +2062,12 @@ int app_run_session(const AppArgs &args) {
     run.quick_heal_on = quick_heal_on;
     run.quick_heal_priority = quick_heal_priority;
     run.quick_heal_notice = quick_heal_notice;
+    run.quick_heal_confirm_on = quick_heal_confirm_on;
+    run.quick_heal_notice_detail = quick_heal_notice_detail;
+    run.fast_text_on = fast_text_on;
+    run.disable_font_shadow = !mod_font_shadow;
+    run.font_margin = mod_font_margin;
+    run.caption_background = mod_caption_background;
     run.program = data_identity.program[0] ? data_identity.program : nullptr;
     /* The game's own arguments, after its id in the place of a program name. */
     std::vector<const char *> game_argv;
@@ -1705,20 +2079,30 @@ int app_run_session(const AppArgs &args) {
     run.report_path = args.report.empty() ? nullptr : args.report.c_str();
     /* The run report collects from here on and is written when the game's run returns, before
      * the renderer finishes, so that its draw counters are those of the last executed frame. */
-    if (run.report_path)
+    if (run.report_path) {
+        zr_scene_set_debug_stats(1);
         zreport_start(run.report_path, s.render);
+    }
     if (args.float_trap && float_trap_start())
         float_trap_report();
     HeapTrim *heap_trim = heap_trim_start(s.log);
+    s.achievement_options = &achievement_options;
     int reason = game->run(&run);
+    achievements_stop(s.achievements);
+    achievement_popup_clear();
+    s.achievements = nullptr;
     g_quick_heal = nullptr;
     g_quick_heal_priority = nullptr;
     g_quick_heal_notice = nullptr;
+    g_quick_heal_confirm = nullptr;
+    g_fast_text = nullptr;
     heap_trim_stop(heap_trim);
     zdbg_freecam_set_save(nullptr, nullptr);
     detectors_end();
-    if (run.report_path)
+    if (run.report_path) {
         zreport_write(reason);
+        zr_scene_set_debug_stats(-1);
+    }
     /* The game's threads are parked now. The render thread draws and shows the last frame
      * and then waits for the end of the process, holding nothing a frame still needs. */
     zr_context_finish(s.render);
@@ -1746,7 +2130,9 @@ int app_run_session(const AppArgs &args) {
      * must reach the disk. The process ends right after. */
     int status = reason;
     if (game_menu_quits(s.menu) && status == Z_EXIT_QUIT)
-        status = Z_EXIT_TO_LAUNCHER;
+        status = !game_menu_quits_to_desktop(s.menu) ? Z_EXIT_TO_LAUNCHER
+                 : zp_parent_running()               ? Z_EXIT_TO_DESKTOP /* the launcher closes too */
+                                                     : Z_EXIT_QUIT;
     if (args.frame_limit > 0) {
         uint64_t errors = zr_gpu_error_count(zr_context_gpu(s.render));
         uint64_t frames = zr_context_frames(s.render);
@@ -1760,6 +2146,9 @@ int app_run_session(const AppArgs &args) {
     disc_packs_destroy(s.disc_packs);
     s.disc_packs = nullptr;
     display_stop(s.display);
+    zp_gamepad_set_background_events(false);
+    zp_set_background_execution(false);
+    zp_set_cursor_visible(true);
     zp_set_window_hold_callback(nullptr, nullptr);
     zp_set_surface_callback(nullptr, nullptr);
     audio_stop(s.audio);

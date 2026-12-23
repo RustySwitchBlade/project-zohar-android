@@ -206,6 +206,10 @@ class TextureSetSource : public zgc::TextureSetSource {
      * palette chunks as 32-bit rectangles, each at the block the image mapper gave it. An
      * image or a palette that cannot be written is listed with its reason and left out. */
     bool load_effect(const uint8_t *data, size_t size, std::string &error);
+    /* True when every block of the window stays inside the texture memory, at least one texel
+     * block was written, and (for an indexed window) every block of its palette was written.
+     * Used for cropped monitor sheets that omit blank regions of the 512 x 448 sheet. */
+    bool covers_partial(const TextureWindow &window) const;
     const std::vector<EffectEntry> &effect_entries() const { return effect_entries_; }
 
   private:
@@ -214,15 +218,17 @@ class TextureSetSource : public zgc::TextureSetSource {
 
 /* The sheets of the monitor units, data\texture\fmNNNN.xtx (src/main/unit6003.c).
  *
- * Such a set is one upload of 256 by 256 32-bit pixels that the monitor reads as a sheet of
- * 512 by 448 8-bit texels from the set's first block with a buffer width of 8, through one
- * of 32 palettes that lie behind the sheet in the same upload: frame n of the monitor uses
- * the palette at block 0x380 plus entry n of the unit's table clut_1 and the cell n of the
- * sheet, whose size the scene script gives. The windows are one per palette that holds a
- * color: the cell of the default size (128 by 112, four across) when the set has 12 or more
- * such palettes, which is the default grid's count of frames, and the whole sheet otherwise
- * (the scripts give those sheets one or a few large frames). False, with no windows, when
- * path is not such a sheet or none of its palettes holds a color. */
+ * Such a set is normally one upload of 256 by 256 32-bit pixels (or cropped uploads of its
+ * occupied regions and palette strip, as in fm8009.xtx, fm8020.xtx and fm8022.xtx) that the
+ * monitor reads as a sheet of 512 by 448 8-bit texels from the set's first block with a
+ * buffer width of 8, through one of 32 palettes that lie behind the sheet: frame n of the
+ * monitor uses the palette at block 0x380 plus entry n of the unit's table clut_1 and the
+ * cell n of the sheet, whose size the scene script gives. The windows are one per covered
+ * palette that holds a color: the cell of the default size (128 by 112, four across) when the
+ * set has 12 or more such palettes, which is the default grid's count of frames, and the whole
+ * sheet otherwise (the scripts give those sheets one or a few large frames; unwritten regions
+ * of a cropped sheet decode to palette index 0). False, with no windows, when path is not such
+ * a sheet or none of its palettes holds a color. */
 bool monitor_sheet_windows(const TextureSetSource &source, const char *path, std::vector<TextureWindow> &windows);
 
 /* Finds the embedded texture set of a model file: where it starts and how many bytes its

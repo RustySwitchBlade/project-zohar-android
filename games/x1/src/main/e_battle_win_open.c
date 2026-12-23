@@ -29,26 +29,6 @@ typedef struct BattleWinConditionLabelTable {
     const unsigned short *rows[10];
 } BattleWinConditionLabelTable;
 
-typedef struct BattleWinAnalysisParams {
-    int x;
-    int y;
-    int style;
-    const char *name;
-    short current_hp;
-    short max_hp;
-    unsigned short weakness_flags;
-    unsigned char unmodeled_16[2];
-    int tech_points;
-    int ether_points;
-    int skill_points;
-    int experience;
-    x1_s64 money;
-    unsigned short item;
-    unsigned short rare_item;
-    const char *item_text;
-    const char *rare_item_text;
-} BattleWinAnalysisParams;
-
 typedef struct BattleWinOpenParams {
     int x;
     int y;
@@ -423,8 +403,7 @@ void x1_eBattleWinClose2(void) {
  * Opens the analysis windows for an analysis record: the name and labels,
  * the condition labels, the point numbers and the code rows.
  */
-void x1_eBattleWinOpen3(void *data) {
-    const BattleWinAnalysisParams *param = data;
+void x1_eBattleWinOpen3(const BattleWinAnalysisParams *param) {
     BattleWinConditionLabelTable condition_labels = x1_conditionLabelTable;
     unsigned char code_ids[2];
     unsigned char code_kinds[2];

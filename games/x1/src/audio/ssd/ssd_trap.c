@@ -223,7 +223,7 @@ unsigned char *x1_SsdSeqTempoAbsolute(SsdSequence *sequence, SsdTrack *track, un
 }
 
 unsigned char *x1_SsdSeqTempoRelative(SsdSequence *sequence, SsdTrack *track, unsigned char *events) {
-    int tempo = sequence->tempo.value + (*events << 16);
+    int tempo = sequence->tempo.value + ((int)(signed char)*events * 65536);
     int scaled_tempo = ((tempo >> 16) * SSD_TEMPO_CLOCK_SCALE) >> 8;
     sequence->tempo.value = tempo;
     sequence->clock_step = (scaled_tempo * sequence->master_tempo.current.parts.integer) >> 8;
@@ -1090,6 +1090,8 @@ unsigned char *x1_SsdSeqLFOProcess(SsdSequence *sequence, SsdTrack *track, unsig
     unsigned short mode_flags = SsdLfoSingleCycleFlag(waveform);
     int waveform_index;
     SsdLfoState *lfo;
+    if (index >= SSD_LFO_STATE_COUNT)
+        return events + 3;
     channel->lfo.selected = index;
     index = channel->lfo.selected;
     lfo = &channel->lfo.states[index];
@@ -1102,6 +1104,7 @@ unsigned char *x1_SsdSeqLFOProcess(SsdSequence *sequence, SsdTrack *track, unsig
     lfo->param.delay = 0;
     lfo->param.fade_step = SSD_LFO_FADE_FULL;
     lfo->process = x1_WaveformTable[waveform_index];
+    channel->lfo.active |= 1 << index;
     return events + 3;
 }
 

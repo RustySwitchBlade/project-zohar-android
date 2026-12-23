@@ -3,6 +3,8 @@
 #include "autosave.h"
 #include "debug_wiring.h"
 #include "audio_options.h"
+#include "achievement_options.h"
+#include "data_folder.h"
 #include "display.h"
 #include "field_options.h"
 #include "input_options.h"
@@ -10,6 +12,7 @@
 #include "texture_dump.h"
 #include "speed_control.h"
 #include "ui_strings.h"
+#include "update_options.h"
 
 #include "x1_module.h"
 #include "x2_module.h"
@@ -51,11 +54,8 @@ const ZGameModule *app_find_game(const std::string &id) {
     return nullptr;
 }
 
-std::string app_pack_path(const ZGameModule *game) {
-    char folder[1024];
-    if (zp_path(ZP_PATH_USER_DATA, folder, sizeof(folder)) != Z_OK)
-        return game->main_pack;
-    return std::string(folder) + game->id + "/" + game->main_pack;
+std::string app_pack_path(const ZGameModule *game, const ZcfgRegistry *settings) {
+    return data_folder_pack_path(game, settings);
 }
 
 namespace {
@@ -80,6 +80,7 @@ void register_all_strings() {
     for (const ZGameModule *game : app_games())
         game_ids.push_back(game->id);
     mods_register_options(r, game_ids);
+    data_folder_register_options(r, game_ids);
     texture_dump_register_option(r);
     DebugOptions debug;
     debug_register_options(r, &debug);
@@ -87,6 +88,10 @@ void register_all_strings() {
     autosave_register_options(r, &autosave);
     FieldOptions field;
     field_register_options(r, &field);
+    AchievementOptions achievements;
+    achievement_register_options(r, &achievements);
+    UpdateOptions update;
+    update_register_options(r, &update);
     for (const ZGameModule *game : app_games()) {
         if (game->register_options)
             game->register_options(r);
@@ -168,6 +173,10 @@ const char kHelp[] = "Usage: zohar [options]\n"
                      "                         chooser had returned it, remove=ID asks to remove that\n"
                      "                         mod, yes answers the question that follows with Replace\n"
                      "                         or Remove\n"
+                     "  --no-update-check      do not look for a new release when the launcher opens, even\n"
+                     "                         with the setting launcher.check_updates on\n"
+                     "  --update-source FILE   tests of the update check: FILE's first line is taken as the\n"
+                     "                         address GitHub's latest release redirects to\n"
                      "  --overlay-settings L   open the settings over the game at the start (Escape or a gamepad's\n"
                      "                         guide button opens and closes them) at the category L: display,\n"
                      "                         graphics, sound, controls, gameplay, saves, advanced, an older\n"
@@ -241,6 +250,9 @@ const char kHelp[] = "Usage: zohar [options]\n"
                      "  --line-blend M         game, off or on (video.line_blend)\n"
                      "  --resolution R         internal resolution: 240p, original, 480p, 720p, 1080p, 1440p, 4k\n"
                      "                         or window (video.resolution)\n"
+                     "  --achievements-dump FILE\n"
+                     "                         with achievements on, write the definitions of the disc's\n"
+                     "                         achievement set to FILE when it loads (for developers)\n"
                      "  --help                 show this text\n"
                      "\n"
                      "Example of a fast check of a recording:\n"
@@ -274,6 +286,10 @@ int main(int argc, char **argv) {
             args.launcher_open = value();
         else if (!std::strcmp(argv[i], "--from-launcher")) /* the launcher's own, not in the help */
             args.from_launcher = true;
+        else if (!std::strcmp(argv[i], "--no-update-check"))
+            args.no_update_check = true;
+        else if (!std::strcmp(argv[i], "--update-source"))
+            args.update_source = value();
         else if (!std::strcmp(argv[i], "--overlay-settings")) {
             args.settings_page = true;
             args.settings_category = value();
@@ -361,6 +377,8 @@ int main(int argc, char **argv) {
             args.settings.push_back("video.window_height=" + (x == std::string::npos ? "" : size.substr(x + 1)));
         } else if (const char *key = display_option_key(argv[i]))
             args.settings.push_back(std::string(key) + "=" + value());
+        else if (!std::strcmp(argv[i], "--achievements-dump"))
+            args.achievements_dump = value();
         else if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h")) {
             std::fputs(kHelp, stdout);
             for (const ZGameModule *game : app_games()) {

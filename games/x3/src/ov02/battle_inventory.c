@@ -7,6 +7,7 @@
 #include "main/gameLoopRuntime.h"
 #include "main/battle_shared.h"
 #include "ov02/battle_inventory.h"
+#include "x3_cheats.h"
 
 /* Item counts run 0..INVENTORY_ITEM_MAX; the add path stops below INVENTORY_ITEM_MAX + 1. */
 #define INVENTORY_ITEM_MAX 99
@@ -35,6 +36,9 @@ void x3_battleInventoryTakeOne(s32 category, s32 itemId) {
     s32 categoryIndex;
     s32 battleItemTotal;
 
+    if (x3_cheat_no_item_consume()) {
+        return;
+    }
     categoryIndex = category - 1;
     battleItemTotal = x3_itemCountGet(categoryIndex, itemId) - 1;
     if (battleItemTotal >= 0) {

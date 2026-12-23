@@ -237,6 +237,40 @@ void x1_GameCfPlayerMoveInit(void) {
 /* 1 while the player moves by its own steps on every piece: set by the logic frame's move. */
 static int sPlayerSteps;
 
+/* 1 while the player's step of the logic frame is complete and its pieces take none: the logic
+ * frame took her whole step (PlayerWholeStep), or a script held her after the logic frame's move
+ * and put her elsewhere (PlayerEndStep). */
+static int sPlayerStepDone;
+
+/* The floor that the player's last step found under her (GROUND_HEIGHT_NONE: none), and her fall
+ * speed, turn and heading as that step left them: what PlayerEndStep ends the step with. */
+static float sPlayerFloor;
+static float sPlayerFallLeft;
+static float sPlayerTurnLeft;
+static float sPlayerHeadingLeft;
+
+/*
+ * PORT: whether the logic frame takes the player's whole step, as the original does, and the
+ * picture shows it along the frame as it shows the steps of the other movers (field_step.c). The
+ * steps on every piece are there for the stick, which each piece reads again. While a script holds
+ * the player (GAME_LOOP_FLAG_INPUT_DISABLED: Runtime.setPlayerControl(false), a talk, the scene's
+ * player_lock) no piece reads the stick, so the original's whole step misses no reading of it, and
+ * the steps on the pieces only met what the logic frame changes once: a lift writes its floor into
+ * the floor height table once per logic frame (tya_elevator_task.c), and the player's steps on the
+ * pieces jumped up to that floor on one piece of each logic frame while the lift was shown
+ * gliding, and fell onto it in bursts on the way down. When the player already overlaps a map unit
+ * or actor (such as an entrance that places her slightly inside a closed door's collision box,
+ * e.g. cf0220 / Segment Address 10 and cf2150 / Segment Address 3), a full logic-frame step is
+ * needed to clear the overlap as on the original console; shorter piece steps remain inside the
+ * collision box and are rejected back to the starting position on every piece. The choice is made
+ * once per logic frame, at the player's move. The developer's switch X1_STEP_PLAYER_WHOLE takes
+ * whole steps always.
+ */
+static int PlayerWholeStep(Actor *player) {
+    return x1_step_player_whole() || (x1_GameLoopState.flags & GAME_LOOP_FLAG_INPUT_DISABLED) != 0 ||
+           x1_HitCheckMapUnit(player) != -1 || HitCheckActor(player) != -1;
+}
+
 /* What the stick asks of the player in a frame: the logic frame's choice of motion reads it. */
 typedef struct PlayerDrive {
     float speed;
@@ -256,11 +290,23 @@ static void PlayerSteer(Actor *player, signed char stick_x, signed char stick_y,
     float length;
     float angle;
 
-    if (buttons & (PAD_LEFT | PAD_RIGHT)) {
-        stick_x = (buttons & PAD_LEFT) ? -STICK_DIGITAL_MAGNITUDE : STICK_DIGITAL_MAGNITUDE;
-    }
-    if (buttons & (PAD_UP | PAD_DOWN)) {
-        stick_y = (buttons & PAD_UP) ? -STICK_DIGITAL_MAGNITUDE : STICK_DIGITAL_MAGNITUDE;
+    if (buttons & (PAD_LEFT | PAD_RIGHT | PAD_UP | PAD_DOWN)) {
+        stick_x = (buttons & PAD_LEFT) ? -STICK_DIGITAL_MAGNITUDE
+                  : (buttons & PAD_RIGHT) ? STICK_DIGITAL_MAGNITUDE
+                  : 0;
+        stick_y = (buttons & PAD_UP) ? -STICK_DIGITAL_MAGNITUDE
+                  : (buttons & PAD_DOWN) ? STICK_DIGITAL_MAGNITUDE
+                  : 0;
+    } else {
+        float raw_x = x1_I2F(stick_x);
+        float raw_y = x1_I2F(stick_y);
+
+        /* Radial deadzone matching WALK_THRESHOLD_F: removes per-axis cardinal snapping
+         * while preventing sub-threshold stick drift (including in camera_mode == 2). */
+        if (raw_x * raw_x + raw_y * raw_y < WALK_THRESHOLD_F * WALK_THRESHOLD_F) {
+            stick_x = 0;
+            stick_y = 0;
+        }
     }
     if (x1_GameLoopState.flags & GAME_LOOP_FLAG_REUSE_STICK) {
         stick_x = player->stick_x;
@@ -274,7 +320,7 @@ static void PlayerSteer(Actor *player, signed char stick_x, signed char stick_y,
         float y = x1_I2F(stick_y);
 
         length = __builtin_sqrtf(x * x + y * y);
-        angle = floorf((atan2f(x, y) + 0.19634955f) / 0.3926991f) * 0.3926991f + x1_CfCameraDefine[0].angles.values[1];
+        angle = atan2f(x, y) + x1_CfCameraDefine[0].angles.values[1];
     } else {
         length = -x1_I2F(stick_y);
         angle = player->rotation.y - x1_I2F(stick_x) * 0.001f;
@@ -337,6 +383,7 @@ static void PlayerSteer(Actor *player, signed char stick_x, signed char stick_y,
  */
 static void PlayerAdvance(Actor *player, float dt) {
     AlignedVector4 position_before_move;
+    UnduParam query_before_move;
     const Vector4 *before_move;
     float fall;
     float speed_after_fall;
@@ -350,6 +397,7 @@ static void PlayerAdvance(Actor *player, float dt) {
     speed_after_fall = dt == 1.0f ? fall : player->velocity.y + player->acceleration.y * dt;
     player->velocity.y = fall;
     position_before_move = player->position;
+    query_before_move = player->ground_query;
     before_move = &position_before_move;
     /* From here to the ground check the velocity is the way of the part, as it is the way of the
      * whole step in the original: the pushes out of units and actors take it back from the
@@ -379,13 +427,24 @@ static void PlayerAdvance(Actor *player, float dt) {
             player->velocity.z = zgs_console_div(player->velocity.z, dt);
             player->velocity.y = speed_after_fall;
         }
-        if (floor_height != GROUND_HEIGHT_NONE && player->position.y < floor_height) {
-            player->position.y = floor_height;
-            player->velocity.y = 0.0f;
+        /* Reject an overhead-ceiling snap when the player was already on a known floor (not a script warp). */
+        if (floor_height != GROUND_HEIGHT_NONE && query_before_move.queryCursor != 0 &&
+            (query_before_move.attrMask & UNDU_QUERY_SAME_LEVEL) && !(query_before_move.attrMask & 0x1000) &&
+            floor_height > position_before_move.y + query_before_move.limit) {
+            player->position = position_before_move;
+            player->ground_query = query_before_move;
+            sPlayerFloor = position_before_move.y;
+        } else {
+            sPlayerFloor = floor_height;
+            if (floor_height != GROUND_HEIGHT_NONE && player->position.y < floor_height) {
+                player->position.y = floor_height;
+                player->velocity.y = 0.0f;
+            }
         }
     }
     if (x1_HitCheckMapUnit(player) != -1) {
         player->position = position_before_move;
+        player->ground_query = query_before_move;
     }
     /* Turn toward the target heading, then rebuild the player's transform. */
     player->rotation.y = x1_Get_Cursol_by_Reduce_Speed_Angle_Loop(
@@ -434,9 +493,11 @@ void x1_GameCfPlayerMove(void) {
     int stick_speed;
     int terrain_bits;
     int ground_effect;
+    int whole;
     PlayerDrive drive = {0.0f, 0, 1.0f};
 
     sPlayerSteps = 0;
+    sPlayerStepDone = 0;
     x1_ActStepBegin(player);
     if (x1_Check_EnemyBurn() == 0 && x1_xglSoundEffectCheckID(SE_ID_DAMAGE_EXPLOSION) != 0) {
         x1_xglSoundEffectStopID(SE_ID_DAMAGE_EXPLOSION, 0);
@@ -474,8 +535,9 @@ void x1_GameCfPlayerMove(void) {
         return;
     }
     /* On the ground the player's own steps move it on every piece: nothing is left to show
-     * along a recorded step. */
-    if (!x1_step_player_whole()) {
+     * along a recorded step. A whole step is shown along the record (PlayerWholeStep). */
+    whole = PlayerWholeStep(player);
+    if (!whole) {
         x1_ActStepCancel(player);
     }
     speed = 0.0f;
@@ -491,7 +553,7 @@ void x1_GameCfPlayerMove(void) {
     if (!(x1_GameLoopState.flags & GAME_LOOP_FLAG_INPUT_DISABLED) && x1_SCRIPT_getCfTime() >= 3) {
         XglPadRecord *pad = &x1_PadData[0];
 
-        PlayerSteer(player, pad->axis[PLAYER_STICK_X], pad->axis[PLAYER_STICK_Y], pad->buttons, &drive);
+        PlayerSteer(player, pad->position[PLAYER_STICK_X], pad->position[PLAYER_STICK_Y], pad->buttons, &drive);
         speed = drive.speed;
         stick_speed = drive.stick_speed;
         run_scale = drive.run_scale;
@@ -542,16 +604,21 @@ void x1_GameCfPlayerMove(void) {
             player->effect_timer = ground_effect;
         }
     }
-    /* The step of this piece of the logic frame. The pieces that follow take theirs from
+    /* A whole step: the logic frame's, which the record shows along the frame. Otherwise the step
+     * of this piece of the logic frame, and the pieces that follow take theirs from
      * x1_GameCfPlayerPiece, each with the stick as it is then. */
-    if (x1_step_player_whole()) {
+    if (whole) {
         PlayerAdvance(player, 1.0f);
+        sPlayerStepDone = 1;
     } else {
         PlayerAdvance(player, x1_Step.dt);
         sPlayerSteps = 1;
         sPlayerChecked = player->position;
         sPlayerLeft = player->position;
         sPlayerWho = player;
+        sPlayerFallLeft = player->velocity.y;
+        sPlayerTurnLeft = player->rotation.y;
+        sPlayerHeadingLeft = player->target_angle;
     }
     if (x1_GameLoopState.shoot_control & 1) {
         x1_ShootMapUnit();
@@ -571,18 +638,88 @@ void x1_GameCfPlayerMove(void) {
  * would walk on with a frozen motion while the logic frame stands still. */
 void x1_GameCfPlayerPieceStop(void) {
     sPlayerSteps = 0;
+    sPlayerStepDone = 0;
+}
+
+/* PORT: how near her turn is to the one her last step left when a script has not set it: a turn
+ * written back through degrees can differ in its last bits (PlayerEndStep). */
+#define PLAYER_TURN_KEPT 1e-5f
+
+/*
+ * PORT: ends the player's step of the logic frame after a script has held her and put her
+ * elsewhere: she is held and no longer stands where her last step left her, which is all that is
+ * known here, so whatever moved her counts as such a placement. The scripts run after
+ * the player's move (x1_GameModeCfMain), and the original took her whole step at the move: she
+ * stays where the script has put her until the next logic frame, where the steps of the remaining
+ * pieces would carry her on from there, against a floor that the original's step did not meet.
+ * What the original's step did before the script and her steps on the pieces have not done yet is
+ * added here at once: the rest of the fall and of its speed, ending on the floor that her last
+ * step found under her where she stood then, and the rest of the turn towards the heading she had
+ * then (zstep_fall and zstep_blend add up over the pieces).
+ * A height, a fall speed or a turn that differs from what her last step left counts as set by the
+ * script and stays as it is. The turn is compared within PLAYER_TURN_KEPT, because a script that
+ * reads her turn and writes it back passes it through degrees (Chr.getRotate, Chr.setRotate),
+ * which can move the value's last bits: such a turn is the one her step left, not a new one. A
+ * turn that a script sets that near to it is taken for her step's as well.
+ * A value that was set cannot be told from one that was changed by some amount (Chr.setTranslate
+ * writes all of the script object's position either way). Had something changed her height while
+ * she fell, her turn or her fall speed by some amount in such a logic frame instead, the rest of
+ * the logic frame's fall, turn or gain in speed would be missing from that value, where the steps
+ * on the remaining pieces made it.
+ */
+static void PlayerEndStep(Actor *player) {
+    const float rest = 1.0f - x1_StepPhase;
+    float fall;
+    int landed;
+
+    if (!(rest > 0.0f)) {
+        return;
+    }
+    fall = zstep_fall(sPlayerFallLeft, player->acceleration.y, rest);
+    landed = sPlayerFloor != GROUND_HEIGHT_NONE && sPlayerLeft.y + fall < sPlayerFloor;
+    if (player->position.y == sPlayerLeft.y) {
+        player->position.y = landed ? sPlayerFloor : sPlayerLeft.y + fall;
+    }
+    if (player->velocity.y == sPlayerFallLeft) {
+        player->velocity.y = landed ? 0.0f : sPlayerFallLeft + player->acceleration.y * rest;
+    }
+    if (__builtin_fabsf(player->rotation.y - sPlayerTurnLeft) < PLAYER_TURN_KEPT) {
+        player->rotation.y = x1_Get_Cursol_by_Reduce_Speed_Angle_Loop(player->rotation.y, sPlayerHeadingLeft,
+                                                                      zgs_console_div(1.0f, zstep_blend(0.25f, rest)));
+    }
 }
 
 /*
  * A piece of a frame that starts no logic frame: the player goes on by the piece's length, with
  * the stick as it is now. What the logic frame decides once (the motion, the ground effects,
- * the triggers) stays its own.
+ * the triggers) stays its own. After a whole step (PlayerWholeStep) the record shows the player,
+ * and the piece takes no step; nor does it after a script has held her and put her elsewhere
+ * since the logic frame's move (PlayerEndStep).
  */
 void x1_GameCfPlayerPiece(void) {
     Actor *player = x1_GameLoopState.controlled_actor;
     PlayerDrive drive = {0.0f, 0, 1.0f};
 
-    if (!sPlayerSteps || player == 0 || !(x1_Step.dt > 0.0f)) {
+    if (player == 0 || !(x1_Step.dt > 0.0f)) {
+        return;
+    }
+    if (sPlayerSteps && (x1_GameLoopState.flags & GAME_LOOP_FLAG_INPUT_DISABLED) && sPlayerWho == player &&
+        !PlayerStandsWhereLeft(player)) {
+        PlayerEndStep(player);
+        sPlayerSteps = 0;
+        sPlayerStepDone = 1;
+    }
+    if (sPlayerStepDone) {
+        /* PORT: the blends of the lights at the part of the logic frame reached (none with
+         * X1_STEP_PLAYER_WHOLE, x1_GameIdLightSet), and the shadow towards the nearest enemy that
+         * casts one, as the steps on the pieces update them. After a whole step both run before
+         * x1_FieldStepPiece, on the positions that the piece before showed: the shadow's
+         * direction lags one piece. */
+        x1_GameIdLightSet(player, 0);
+        x1_Set_Shadow(player);
+        return;
+    }
+    if (!sPlayerSteps) {
         return;
     }
     if (!PlayerStandsWhereLeft(player)) {
@@ -604,6 +741,12 @@ void x1_GameCfPlayerPiece(void) {
     }
     PlayerAdvance(player, x1_Step.dt);
     sPlayerLeft = player->position;
+    sPlayerFallLeft = player->velocity.y;
+    sPlayerTurnLeft = player->rotation.y;
+    sPlayerHeadingLeft = player->target_angle;
+    if (player->look_at_target != -1) {
+        x1_Actor_LookAt(player);
+    }
     x1_GameIdLightSet(player, 0);
     x1_Set_Shadow(player);
 }

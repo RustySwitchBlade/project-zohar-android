@@ -12,7 +12,8 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-feature android:name="android.hardware.type.pc" android:required="false" />
 
-    <!-- Gamepad rumble. The program has no network code and asks for no network permission. -->
+    <!-- Gamepad rumble. No network permission: the achievements and the check for a new release, the two
+         parts of the program that use the network, are left out on Android. -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
     <!-- allowNativeHeapPointerTagging: the game code is that of a 32-bit console, carried to 64 bits.

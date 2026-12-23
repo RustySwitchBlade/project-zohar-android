@@ -17,6 +17,7 @@
 #include "main/pxy_packet_state.h"
 #include "main/xgl_thread.h"
 #include "ov04/main_calls.h"
+#include "zohar/zlog.h"
 #include "zohar/zstep.h"
 
 /* Text placement: the width of the record coordinate space (text centres on it), and the default-position sentinels
@@ -222,8 +223,21 @@ void x3_placedRecordFadeOutRange(s16 firstSprite, s16 lastSprite) {
     }
 }
 
+/* PORT: logs once for each character that a text of the sprites holds and x3_gRecordImages has no sprite for. */
+static void missing_sprite_report(const char *text, unsigned char character) {
+    static u8 reported[256];
+
+    if (!reported[character]) {
+        reported[character] = 1;
+        zlog_write(zlog_channel("x3.puzzle"), ZLOG_WARN,
+                   "no sprite for the character 0x%02x in \"%s\": its place stays empty", character, text);
+    }
+}
+
 /* Shows text as one record per glyph (A-Z, digits and a few signs; a space only advances x), each flying in from a
-   random position. glyphSet 0 and any other value pick the two digit and colon glyph sets. */
+   random position. glyphSet 0 and any other value pick the two digit and colon glyph sets.
+   PORT: a mod can write any text here, so a small ASCII letter takes the sprite of its capital, a character without a
+   sprite is logged and only advances x (the original exits), and the text ends with the last record of the table. */
 void x3_recordTextShow(char *text, s16 glyphRecord, s16 x, s16 y, s16 glyphWidth, f32 glyphScale, signed char glyphSet,
                        s16 lifetimeFrames) {
     s16 digitBase;
@@ -245,6 +259,10 @@ void x3_recordTextShow(char *text, s16 glyphRecord, s16 x, s16 y, s16 glyphWidth
         do {
             if (text[i] >= 'A' && text[i] <= 'Z') {
                 glyphKind = text[i] - GLYPH_LETTER_ASCII_OFFSET;
+                break;
+            }
+            if (text[i] >= 'a' && text[i] <= 'z') {
+                glyphKind = text[i] - 'a' + 'A' - GLYPH_LETTER_ASCII_OFFSET;
                 break;
             }
             if (text[i] >= '0' && text[i] <= '9') {
@@ -299,9 +317,14 @@ void x3_recordTextShow(char *text, s16 glyphRecord, s16 x, s16 y, s16 glyphWidth
                 glyphKind = -1;
                 break;
             }
-            exit(1);
+            missing_sprite_report(text, (unsigned char)text[i]);
+            glyphKind = -1;
         } while (0);
         if (glyphKind != -1) {
+            if (glyphRecord >= PLACED_RECORD_COUNT) {
+                zlog_write(zlog_channel("x3.puzzle"), ZLOG_WARN, "no record left for the end of \"%s\"", text);
+                return;
+            }
             randomX = x3_Get_Rnd(0, RECORD_SPACE_WIDTH);
             randomY = x3_Get_Rnd(0, 488);
             x3_placedRecordSetup(glyphRecord, glyphKind, randomX, randomY, 4.0f, 0, lifetimeFrames);

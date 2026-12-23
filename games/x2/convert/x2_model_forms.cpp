@@ -15,6 +15,7 @@
 
 #include "engine/zgc_font_twin.h"
 #include "engine/zgc_texture_twin.h"
+#include "engine/zgc_xhr.h"
 #include "x2_convert.h"
 #include "x2_model_twin.h"
 #include "x2_pxy.h"
@@ -22,11 +23,13 @@
 #include "zohar/zgame.h"
 #include "zohar/zr.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <algorithm>
 #include <map>
+#include <set>
 
 namespace x2 {
 
@@ -105,8 +108,37 @@ bool model_twin(ZfsSystem *files, const PxyFile &file, const uint8_t *at, zgc::M
     return build_model_twin(file, at, twin, error);
 }
 
+std::string file_stem(const std::string &path) {
+    const size_t slash = path.find_last_of("\\/");
+    const size_t start = slash == std::string::npos ? 0 : slash + 1;
+    const size_t dot = path.rfind('.');
+    if (dot != std::string::npos && dot > start)
+        return path.substr(start, dot - start);
+    return path.substr(start);
+}
+
+std::string strip_digits_and_grade(const std::string &stem, bool strip_grade) {
+    size_t end = stem.size();
+    while (end > 0 && std::isdigit(static_cast<unsigned char>(stem[end - 1])))
+        end--;
+    if (strip_grade && end > 1 && (stem[end - 1] == 'H' || stem[end - 1] == 'h' || stem[end - 1] == 'L' ||
+                                   stem[end - 1] == 'l'))
+        end--;
+    return stem.substr(0, end);
+}
+
+bool lower_starts(const std::string &text, const char *prefix) {
+    const size_t n = std::strlen(prefix);
+    if (text.size() < n)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (std::tolower(static_cast<unsigned char>(text[i])) != prefix[i])
+            return false;
+    return true;
+}
+
 zgc::ModelGltfDescription describe(ZfsSystem *files, const std::string &path, uint32_t offset, const PxyFile &file,
-                                   const zgc::ModelTwin &twin) {
+                                   const zgc::ModelTwin &twin, bool include_animations) {
     zgc::ModelGltfDescription d;
     d.game = "x2";
     d.path = path;
@@ -126,9 +158,67 @@ zgc::ModelGltfDescription describe(ZfsSystem *files, const std::string &path, ui
         char name[32];
         std::snprintf(name, sizeof(name), "joint %02u", k);
         j.name = name;
-        if ((k + 1) * 16ull <= file.joint_default.size())
+        if ((k + 1) * 16ull <= file.joint_base.size() &&
+            zgc::invert_affine_matrix(&file.joint_base[k * 16ull], j.matrix)) {
+            std::memcpy(j.inverse_bind, &file.joint_base[k * 16ull], sizeof(j.inverse_bind));
+            j.has_inverse_bind = true;
+        } else if ((k + 1) * 16ull <= file.joint_default.size()) {
             std::memcpy(j.matrix, &file.joint_default[k * 16ull], sizeof(j.matrix));
+        }
         d.joints.push_back(j);
+    }
+
+    /* Reconstruct the skeleton hierarchy from the paired .xhr file when present, and optionally
+     * bake animations from the character's paired .xap motion packs. */
+    const size_t dot = path.rfind('.');
+    if (offset == 0 && file.joint_count > 0 && lower_ends(path, ".pxy") && dot != std::string::npos) {
+        std::vector<uint8_t> xhr_bytes;
+        const std::string xhr_path = path.substr(0, dot) + (path[dot + 1] == 'P' ? ".XHR" : ".xhr");
+        zgc::XhrFile xhr;
+        if ((read_file(files, xhr_path, xhr_bytes) ||
+             read_file(files, path.substr(0, dot) + ".xhr", xhr_bytes)) &&
+            zgc::parse_xhr(xhr_bytes.data(), xhr_bytes.size(), zgc::XhrLayout::X2, xhr)) {
+            zgc::apply_xhr_parents(xhr, file.joint_count, static_cast<int32_t>(geometries), d.joints);
+            if (include_animations) {
+                const std::string stem = file_stem(path);
+                const std::string base = strip_digits_and_grade(stem, false);
+                const std::string base_plain = strip_digits_and_grade(stem, true);
+                std::set<std::string> seen;
+                auto try_xap = [&](const std::string &xap_path, const std::string &label) -> bool {
+                    std::string low = xap_path;
+                    for (char &c : low)
+                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (!seen.insert(low).second)
+                        return false;
+                    std::vector<uint8_t> xap_bytes;
+                    if (!read_file(files, xap_path, xap_bytes))
+                        return false;
+                    const size_t before = d.animations.size();
+                    zgc::append_xap_animations(xhr, xap_bytes.data(), xap_bytes.size(), label, false,
+                                               file.joint_count, static_cast<int32_t>(geometries), d.joints,
+                                               d.animations);
+                    return d.animations.size() > before;
+                };
+                bool found_field = false;
+                found_field |= try_xap("motion\\" + stem + ".xap", stem);
+                if (!found_field && !base.empty())
+                    found_field |= try_xap("motion\\" + base + "00.xap", base + "00");
+                if (!found_field && !base_plain.empty()) {
+                    found_field |= try_xap("motion\\" + base_plain + "00.xap", base_plain + "00");
+                    if (!found_field)
+                        found_field |= try_xap("motion\\" + base_plain + ".xap", base_plain);
+                }
+                bool found_battle = false;
+                found_battle |= try_xap("yamamoto\\mot\\" + stem + ".xap", "bat_" + stem);
+                if (!found_battle && !base_plain.empty()) {
+                    found_battle |= try_xap("yamamoto\\mot\\" + base_plain + "00.xap", "bat_" + base_plain + "00");
+                    if (!found_battle && base_plain == "kosmos")
+                        found_battle |= try_xap("yamamoto\\mot\\kosm00.xap", "bat_kosm00");
+                }
+                if (!found_field && !found_battle && lower_starts(path, "model\\char\\"))
+                    try_xap("motion\\man.xap", "man");
+            }
+        }
     }
     std::vector<int32_t> first_part(file.meshes.size(), -1);
     for (size_t p = 0; p < file.parts.size(); p++)
@@ -155,7 +245,6 @@ zgc::ModelGltfDescription describe(ZfsSystem *files, const std::string &path, ui
 
     /* The pictures: each material's window among the images of the set of the first block that draws it. */
     d.images.assign(twin.materials.size() * 2, std::string());
-    const size_t dot = path.rfind('.');
     if (!lower_ends(path, ".pxy") || dot == std::string::npos)
         return d;
     const std::string textures = path.substr(0, dot) + (path[dot + 1] == 'P' ? ".TXY" : ".txy");
@@ -238,7 +327,7 @@ int export_model_forms(ZfsSystem *files, const std::string &path, const uint8_t 
             error = path + "@" + std::to_string(offset) + ": " + error;
             return Z_ERROR_FORMAT;
         }
-        const zgc::ModelGltfDescription d = describe(files, path, static_cast<uint32_t>(offset), file, twin);
+        const zgc::ModelGltfDescription d = describe(files, path, static_cast<uint32_t>(offset), file, twin, true);
         zgc::FormFile gltf, bin;
         gltf.name = zgc::model_form_name(static_cast<uint32_t>(offset), ".gltf");
         bin.name = zgc::model_form_name(static_cast<uint32_t>(offset), ".bin");
@@ -302,7 +391,7 @@ int import_model_forms(ZfsSystem *files, const std::string &path, const uint8_t 
             error = path + ": " + error;
             return Z_ERROR_FORMAT;
         }
-        const zgc::ModelGltfDescription d = describe(files, path, offset, file, original);
+        const zgc::ModelGltfDescription d = describe(files, path, offset, file, original, false);
         zgc::ModelGltfImport imported;
         if (!zgc::read_model_gltf(original, d, form.data.data(), form.data.size(), resource, imported, error,
                                   rebuild_all)) {

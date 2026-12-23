@@ -10,6 +10,7 @@
 #include "ov02/battle_drops.h"
 #include "ov02/calc_hit.h"
 #include "ov02/robo.h"
+#include "x3_cheats.h"
 #include "shared.h"
 
 /* unitPoolBonusGet kind of the drop bonuses. Its sub kinds pick the experience (2), the first value (1), the skill
@@ -85,18 +86,32 @@ void x3_unitRollDrops(BattleUnit *defeatedUnit) {
         bonusValue += dropValue * amount / 100;
     }
     spoils->skillPoints += dropValue + bonusValue;
-    bonusValue = dropRecord->chanceA;
-    if (x3_unitPoolBonusGet(owner, POOL_BONUS_KIND_DROP, DROP_BONUS_SUB_ITEM_CHANCE, &amount) != 0) {
-        bonusValue += bonusValue * amount / 100;
-    }
-    if (x3_battleRollPercent(bonusValue) != 0 && dropRecord->categoryA != 0) {
-        spoils->itemCategories[spoils->itemCount] = dropRecord->categoryA;
-        spoils->itemNumbers[spoils->itemCount] = dropRecord->itemNumberA;
-        spoils->itemCount++;
-    } else if (x3_battleRollPercent(dropRecord->chanceB) != 0 && dropRecord->categoryB != 0) {
-        spoils->itemCategories[spoils->itemCount] = dropRecord->categoryB;
-        spoils->itemNumbers[spoils->itemCount] = dropRecord->itemNumberB;
-        spoils->itemCount++;
+    if (x3_cheat_guaranteed_drops()) {
+        if (dropRecord->categoryA != 0 && dropRecord->itemNumberA != 0 && spoils->itemCount < 10) {
+            spoils->itemCategories[spoils->itemCount] = dropRecord->categoryA;
+            spoils->itemNumbers[spoils->itemCount] = dropRecord->itemNumberA;
+            spoils->itemCount++;
+        }
+        if (dropRecord->categoryB != 0 && dropRecord->itemNumberB != 0 && spoils->itemCount < 10) {
+            spoils->itemCategories[spoils->itemCount] = dropRecord->categoryB;
+            spoils->itemNumbers[spoils->itemCount] = dropRecord->itemNumberB;
+            spoils->itemCount++;
+        }
+    } else {
+        bonusValue = dropRecord->chanceA;
+        if (x3_unitPoolBonusGet(owner, POOL_BONUS_KIND_DROP, DROP_BONUS_SUB_ITEM_CHANCE, &amount) != 0) {
+            bonusValue += bonusValue * amount / 100;
+        }
+        if (x3_battleRollPercent(bonusValue) != 0 && dropRecord->categoryA != 0 && spoils->itemCount < 10) {
+            spoils->itemCategories[spoils->itemCount] = dropRecord->categoryA;
+            spoils->itemNumbers[spoils->itemCount] = dropRecord->itemNumberA;
+            spoils->itemCount++;
+        } else if (x3_battleRollPercent(dropRecord->chanceB) != 0 && dropRecord->categoryB != 0 &&
+                   spoils->itemCount < 10) {
+            spoils->itemCategories[spoils->itemCount] = dropRecord->categoryB;
+            spoils->itemNumbers[spoils->itemCount] = dropRecord->itemNumberB;
+            spoils->itemCount++;
+        }
     }
 }
 

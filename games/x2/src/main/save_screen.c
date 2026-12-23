@@ -1828,12 +1828,9 @@ static void save_thumbnail_emit_copy(unsigned int drawBufferBase, int width, int
     x2_picture_area_set(SAVE_THUMBNAIL_AREA_BASE, saveThumbnailCopy, SAVE_THUMBNAIL_WIDTH, SAVE_THUMBNAIL_HEIGHT);
 }
 
-/* Encodes an 88x77 thumbnail of the frame into output_buffer with luma and chroma quality from quality (the
- * fallback when it is not positive) and 4:4:4 sampling. Returns the encoded size. */
-unsigned int x2_saveThumbnailEncode(int quality, void *output_buffer) {
+/* Encodes the already-copied 88x77 thumbnail at SAVE_THUMBNAIL_AREA_BASE into output_buffer. */
+static unsigned int save_thumbnail_encode_from_copy(int quality, void *output_buffer) {
     JpegEncodeRequest params;
-
-    save_thumbnail_emit_copy(x2_sRender.draw_buffer_base, SAVE_THUMBNAIL_WIDTH, SAVE_THUMBNAIL_HEIGHT);
 
     memset(&params, 0, sizeof(params));
     params.outputBuffer = output_buffer;
@@ -1853,6 +1850,25 @@ unsigned int x2_saveThumbnailEncode(int quality, void *output_buffer) {
     params.samplingMode = JPEG_SAMPLING_444;
     x2_xglJpegEncode(&params);
     return params.outputSize;
+}
+
+/* Captures the framebuffer once and retries JPEG encoding at decreasing qualities until it fits. */
+static void save_thumbnail_capture_and_encode(void *output_buffer) {
+    int jpegQuality = 100;
+    int encodedSize;
+
+    save_thumbnail_emit_copy(x2_sRender.draw_buffer_base, SAVE_THUMBNAIL_WIDTH, SAVE_THUMBNAIL_HEIGHT);
+    do {
+        encodedSize = (int)save_thumbnail_encode_from_copy(jpegQuality, output_buffer);
+        jpegQuality -= 25;
+    } while (encodedSize >= 0x1001);
+}
+
+/* Encodes an 88x77 thumbnail of the frame into output_buffer with luma and chroma quality from quality (the
+ * fallback when it is not positive) and 4:4:4 sampling. Returns the encoded size. */
+unsigned int x2_saveThumbnailEncode(int quality, void *output_buffer) {
+    save_thumbnail_emit_copy(x2_sRender.draw_buffer_base, SAVE_THUMBNAIL_WIDTH, SAVE_THUMBNAIL_HEIGHT);
+    return save_thumbnail_encode_from_copy(quality, output_buffer);
 }
 
 /*
@@ -1892,16 +1908,10 @@ void x2_saveAutosaveBuild(unsigned char *image) {
     static unsigned char live[SAVE_IMAGE_SIZE];
     static unsigned char thumbnail[SAVE_SLOT_THUMBNAIL_BYTES];
     const int mapFlag = x2_ptState.progress->mapFlag;
-    int jpegQuality;
-    int encodedSize;
 
     memcpy(live, &x2_SaveData, SAVE_IMAGE_SIZE);
     memset(thumbnail, 0, sizeof(thumbnail));
-    jpegQuality = 100;
-    do {
-        encodedSize = x2_saveThumbnailEncode(jpegQuality, thumbnail);
-        jpegQuality -= 25;
-    } while (encodedSize >= 0x1001);
+    save_thumbnail_capture_and_encode(thumbnail);
     zgs_save_picture_take(x2_save_picture_game(), thumbnail);
     x2_SaveData.thumbnail = *(SaveThumbnail *)thumbnail;
     x2_saveWriteImage();
@@ -1918,15 +1928,8 @@ static int preCaptureValid;
 static int saveFromMenu;
 
 void x2_savePreCaptureFieldThumbnail(void) {
-    int jpegQuality;
-    int encodedSize;
-
     memset(preCaptureThumb, 0, sizeof(preCaptureThumb));
-    jpegQuality = 100;
-    do {
-        encodedSize = x2_saveThumbnailEncode(jpegQuality, preCaptureThumb);
-        jpegQuality -= 25;
-    } while (encodedSize >= 0x1001);
+    save_thumbnail_capture_and_encode(preCaptureThumb);
     zgs_save_picture_take(x2_save_picture_game(), preCaptureThumb);
     preCaptureValid = 1;
 }
@@ -1948,8 +1951,6 @@ int x2_MenuFileMain(int entryMode) {
     unsigned char mode;
     int handlerResult;
     int (*handler)(void);
-    int jpegQuality;
-    int encodedSize;
     int i;
     int fromMenu;
 
@@ -2018,11 +2019,7 @@ int x2_MenuFileMain(int entryMode) {
         } else {
             preCaptureValid = 0;
             memset(saveThumbnailBuffer, 0, SAVE_SLOT_THUMBNAIL_BYTES);
-            jpegQuality = 100;
-            do {
-                encodedSize = x2_saveThumbnailEncode(jpegQuality, saveThumbnailBuffer);
-                jpegQuality -= 25;
-            } while (encodedSize >= 0x1001);
+            save_thumbnail_capture_and_encode(saveThumbnailBuffer);
             /* PORT: the sharper picture of the same frame, written beside the image that holds this thumbnail
              * (engine/zgs_save_picture.h). */
             zgs_save_picture_take(x2_save_picture_game(), saveThumbnailBuffer);
@@ -2782,6 +2779,13 @@ signed char x2_oldDataMaximaCopy(SaveTextMaximaBytes *dst) {
     return configNoticeShown;
 }
 
+static int configScreenOpen;
+
+/* The achievement set reads the message of an earned swimsuit, which this screen prints in state 16. */
+int x2_achSwimsuitShown(void) {
+    return configScreenOpen && configState == 16;
+}
+
 void x2_configScreenRun(void) {
     int done;
     int countdown;
@@ -2794,6 +2798,7 @@ void x2_configScreenRun(void) {
     x2_xglRenderClearFrame();
     x2_xglCdArenaOpen(x2_GameResourceArea(), 0x200000);
     saveScanBuffer = x2_xglCdSectorAlloc(0x19000);
+    configScreenOpen = 1;
     /* PORT: the options as the settings hold them now (x2_options.h), which the screen shows and changes. */
     x2_padApplySaveSettings();
     x2_configScreenStateReset();
@@ -2873,6 +2878,7 @@ void x2_configScreenRun(void) {
     x2_gameWork.control &= 0xFBFFFFFF;
     x2_xglPadSetRepeat(0, PAD_L1 | PAD_R1 | PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT, 8, 1);
     x2_pxyTickScaleDoubleOverride(0);
+    configScreenOpen = 0;
 }
 
 /* Save-screen flags and indexes (small data, read through $gp), in address order. */

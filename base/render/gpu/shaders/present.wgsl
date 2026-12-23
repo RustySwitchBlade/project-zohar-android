@@ -21,7 +21,7 @@ fn vs_blit(@builtin(vertex_index) index: u32) -> BlitOut {
 
 struct Blit {
     source_size: vec4f, // width, height of the game target
-    dest: vec4f,        // width, height of the picture in the window, filter (2 = sharp), hardware srgb view (1 on)
+    dest: vec4f,        // width, height of the picture in the window, filter (2 = sharp, 3 = bicubic, 4 = lanczos), hardware srgb view (1 on)
     blend: vec4f,       // rows the mixed copy is moved up by, its share, the dither's levels, rows of one line
     hdr: vec4f,         // surface mode (0 = 8-bit, 1 = 10-bit RGB10A2, 2 = 16-bit linear scRGB), scRGB white scale
 }
@@ -66,7 +66,7 @@ fn encode_present(color: vec3f, pos: vec2f) -> vec3f {
 // it moves, so the linear sampler blends just there.
 fn source_point(uv: vec2f) -> vec2f {
     let t = uv * blit.source_size.xy;
-    if (blit.dest.z < 1.5) {
+    if (blit.dest.z < 1.5 || blit.dest.z > 2.5) {
         return t;
     }
     let k = max(floor(blit.dest.xy / blit.source_size.xy), vec2f(1.0));
@@ -75,6 +75,111 @@ fn source_point(uv: vec2f) -> vec2f {
     let a = floor((i0 + 0.5) / k);
     let b = floor((i0 + 1.5) / k);
     return a + 0.5 + select(vec2f(0.0), p - i0, b > a);
+}
+
+fn present_mitchell_w(x_in: f32) -> f32 {
+    let x = abs(x_in);
+    let x2 = x * x;
+    let x3 = x2 * x;
+    if (x < 1.0) {
+        return (7.0 * x3 - 12.0 * x2 + 16.0 / 3.0) / 6.0;
+    }
+    if (x < 2.0) {
+        return ((-7.0 / 3.0) * x3 + 12.0 * x2 - 20.0 * x + 32.0 / 3.0) / 6.0;
+    }
+    return 0.0;
+}
+
+fn present_lanczos3_w(x_in: f32) -> f32 {
+    let x = abs(x_in);
+    if (x < 1e-4) {
+        return 1.0;
+    }
+    if (x >= 3.0) {
+        return 0.0;
+    }
+    let px = 3.14159265 * x;
+    return (sin(px) * sin(px / 3.0)) / (px * px / 3.0);
+}
+
+fn sample_present_bicubic(point: vec2f, size: vec2f) -> vec3f {
+    let last = vec2i(size) - vec2i(1);
+    let p = point - vec2f(0.5);
+    let base = vec2i(floor(p));
+    let f = p - vec2f(base);
+    let wx = array<f32, 4>(
+        present_mitchell_w(f.x + 1.0),
+        present_mitchell_w(f.x),
+        present_mitchell_w(f.x - 1.0),
+        present_mitchell_w(f.x - 2.0),
+    );
+    let wy = array<f32, 4>(
+        present_mitchell_w(f.y + 1.0),
+        present_mitchell_w(f.y),
+        present_mitchell_w(f.y - 1.0),
+        present_mitchell_w(f.y - 2.0),
+    );
+    var sum = vec3f(0.0);
+    var wsum = 0.0;
+    for (var j = 0; j < 4; j = j + 1) {
+        let py = clamp(base.y + j - 1, 0, last.y);
+        var row = vec3f(0.0);
+        var rw = 0.0;
+        for (var i = 0; i < 4; i = i + 1) {
+            let px = clamp(base.x + i - 1, 0, last.x);
+            let c = max(textureLoad(tex, vec2i(px, py), 0).rgb, vec3f(0.0));
+            row = row + c * wx[i];
+            rw = rw + wx[i];
+        }
+        sum = sum + row * wy[j];
+        wsum = wsum + rw * wy[j];
+    }
+    return max(sum / max(wsum, 1e-6), vec3f(0.0));
+}
+
+fn sample_present_lanczos3(point: vec2f, size: vec2f) -> vec3f {
+    let last = vec2i(size) - vec2i(1);
+    let p = point - vec2f(0.5);
+    let base = vec2i(floor(p));
+    let f = p - vec2f(base);
+    let wx = array<f32, 6>(
+        present_lanczos3_w(f.x + 2.0),
+        present_lanczos3_w(f.x + 1.0),
+        present_lanczos3_w(f.x),
+        present_lanczos3_w(f.x - 1.0),
+        present_lanczos3_w(f.x - 2.0),
+        present_lanczos3_w(f.x - 3.0),
+    );
+    let wy = array<f32, 6>(
+        present_lanczos3_w(f.y + 2.0),
+        present_lanczos3_w(f.y + 1.0),
+        present_lanczos3_w(f.y),
+        present_lanczos3_w(f.y - 1.0),
+        present_lanczos3_w(f.y - 2.0),
+        present_lanczos3_w(f.y - 3.0),
+    );
+    var sum = vec3f(0.0);
+    var wsum = 0.0;
+    var lo = vec3f(1e9);
+    var hi = vec3f(-1e9);
+    for (var j = 0; j < 6; j = j + 1) {
+        let py = clamp(base.y + j - 2, 0, last.y);
+        var row = vec3f(0.0);
+        var rw = 0.0;
+        for (var i = 0; i < 6; i = i + 1) {
+            let px = clamp(base.x + i - 2, 0, last.x);
+            let c = max(textureLoad(tex, vec2i(px, py), 0).rgb, vec3f(0.0));
+            row = row + c * wx[i];
+            rw = rw + wx[i];
+            if ((j == 2 || j == 3) && (i == 2 || i == 3)) {
+                lo = min(lo, c);
+                hi = max(hi, c);
+            }
+        }
+        sum = sum + row * wy[j];
+        wsum = wsum + rw * wy[j];
+    }
+    return clamp(sum / max(wsum, 1e-6), lo, hi);
 }
 
 // Extended-range linear area mean for scRGB HDR downscaling: averages texels in linear light via
@@ -170,11 +275,16 @@ fn fs_blit(in: BlitOut) -> @location(0) vec4f {
     }
     let one_to_one = all(size == blit.dest.xy);
     let point = select(source_point(in.uv), in.uv * size, one_to_one);
-    var color = max(select(
-        textureSampleLevel(tex, samp, point / size, 0.0).rgb,
-        textureLoad(tex, clamp(vec2i(point), vec2i(0), vec2i(size) - vec2i(1)), 0).rgb,
-        one_to_one,
-    ), vec3f(0.0));
+    var color: vec3f;
+    if (one_to_one) {
+        color = max(textureLoad(tex, clamp(vec2i(point), vec2i(0), vec2i(size) - vec2i(1)), 0).rgb, vec3f(0.0));
+    } else if (blit.dest.z > 3.5) {
+        color = sample_present_lanczos3(point, size);
+    } else if (blit.dest.z > 2.5) {
+        color = sample_present_bicubic(point, size);
+    } else {
+        color = max(textureSampleLevel(tex, samp, point / size, 0.0).rgb, vec3f(0.0));
+    }
     if (blit.blend.x > 0.0) {
         // The copy moved up: this row shows the rows below it, and black past the last one.
         let pieces = blend_pieces();

@@ -41,6 +41,8 @@ struct GlowInputs {
     /* Normalized window (x0, y0, x1, y1) of the picture that the glow reads and writes: outside it
      * (such as cutscene letterbox bars) the work page is ignored and no bloom or light is added. */
     float rect[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    /* Optional zero-copy target swap for RGBA16F safe-screen glow light compositing. */
+    ZrGpuTexture **target_swap = nullptr;
 };
 
 /* The copies of zr_fx_add_copies: the page drawn into, the picture copied, and the parameters of
@@ -55,6 +57,21 @@ struct State;
 
 State *create();
 void destroy(ZrGpuDevice *gpu, State *state);
+/* What prepare() precompiles ahead of the first frame, without allocating full-size targets. */
+struct WarmOptions {
+    int target_format = ZR_GPU_FORMAT_RGBA16F;
+    bool occlusion = false;
+    bool glow = false;
+    int antialiasing = ZR_ANTIALIASING_OFF;
+    int tone_mapping = ZR_TONE_MAPPING_CLASSIC;
+    bool area = false;
+    bool helpers = true; /* copy_format, glow_copies, downsample_rgba8 */
+};
+/* Precompiles the image/compute programs needed for opt without allocating full-size targets.
+ * Calls between(user) after each newly built group when provided, stopping early if it returns
+ * false. Returns the number of programs built. */
+int prepare(ZrGpuDevice *gpu, State *state, const WarmOptions &opt, bool (*between)(void *user) = nullptr,
+            void *user = nullptr);
 /* Records the passes of the occlusion into the device's work, outside any pass. False when they
  * could not run (a program the device cannot build, or a view without a depth that is known). */
 bool occlusion(ZrGpuDevice *gpu, State *state, const OcclusionInputs &in);

@@ -676,41 +676,66 @@ static inline int gsPrimitiveY(int y) {
     return y;
 }
 
-/* The picture mixed back by its own alpha over the rectangle: after the sprite wrote the picture with its alpha, this
- * draws the earlier frame again where the alpha lets it through ((Cs - Cd) * Ad + Cd). The corners are in sixteenths
- * of a pixel with the drawing origin taken away. */
-static void saveBlendBackByDestAlpha(int x0, int y0, int x1, int y1) {
-    ZrFrame *frame = x3_frame_current();
-    float pictureWidth = (float)x3_frame_picture_width();
-    int shift = x3_frame_anchor_shift(x3_frame_anchor());
-    ZrFxRect rect;
-    ZrState back;
+/* Tracks which save-thumbnail buffers have already been uploaded to their ZrImage since last decode. */
+#define SAVE_ICON_CACHE_SLOTS 16
 
-    if (frame == 0 || pictureWidth <= 0.0f) {
-        return;
+typedef struct SaveIconCacheEntry {
+    const void *buffer;
+    ZrImage *image;
+    uint64_t generation;
+} SaveIconCacheEntry;
+
+static SaveIconCacheEntry saveIconCache[SAVE_ICON_CACHE_SLOTS];
+static int saveIconCacheNext;
+
+static void saveIconCacheInvalidate(const void *buffer) {
+    int i;
+
+    for (i = 0; i < SAVE_ICON_CACHE_SLOTS; i++) {
+        if (saveIconCache[i].buffer == buffer) {
+            saveIconCache[i].buffer = 0;
+            saveIconCache[i].image = 0;
+            saveIconCache[i].generation = 0;
+        }
     }
-    x3_draw_state(&back);
-    x3_draw_depth_write(&back, 0);
-    x3_draw_test(&back, 0, 0, 0, 0, 0, 0, 1, 1);
-    back.blend = ZR_BLEND_DEST_ALPHA;
-    rect.x0 = x0;
-    rect.y0 = y0;
-    rect.x1 = x1;
-    rect.y1 = y1;
-    rect.u0 = ((float)x0 / 16.0f + (float)shift) / pictureWidth;
-    rect.u1 = ((float)x1 / 16.0f + (float)shift) / pictureWidth;
-    rect.v0 = (float)y0 / 16.0f / ZR_GAME_HEIGHT;
-    rect.v1 = (float)y1 / 16.0f / ZR_GAME_HEIGHT;
-    rect.rgba = 0x80808080u;
-    rect.z = 0;
-    zr_fx_draw_capture_rects(frame, X3_FRAME_CAPTURE_WORK, &back, &rect, 1);
+}
+
+static int saveIconCacheIsUploaded(const void *buffer, ZrImage *image, uint64_t generation) {
+    int i;
+
+    if (generation == 0) {
+        return 0;
+    }
+    for (i = 0; i < SAVE_ICON_CACHE_SLOTS; i++) {
+        if (saveIconCache[i].buffer == buffer && saveIconCache[i].image == image &&
+            saveIconCache[i].generation == generation) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void saveIconCacheRecord(const void *buffer, ZrImage *image, uint64_t generation) {
+    int i;
+
+    for (i = 0; i < SAVE_ICON_CACHE_SLOTS; i++) {
+        if (saveIconCache[i].buffer == buffer || saveIconCache[i].buffer == 0) {
+            saveIconCache[i].buffer = buffer;
+            saveIconCache[i].image = image;
+            saveIconCache[i].generation = generation;
+            return;
+        }
+    }
+    saveIconCache[saveIconCacheNext].buffer = buffer;
+    saveIconCache[saveIconCacheNext].image = image;
+    saveIconCache[saveIconCacheNext].generation = generation;
+    saveIconCacheNext = (saveIconCacheNext + 1) % SAVE_ICON_CACHE_SLOTS;
 }
 
 /* Draws the 128 x 112 save-icon sprite of pictureData (decoded pixels of 32 bits) at (screenX, screenY), 80 x 70
  * pixels large: first a black sprite of the fade alpha behind it, then the picture as one bilinearly filtered, clamped
- * sprite with the fade alpha in its colour, mixed with the picture by its own alpha. The original sent the pixels to
- * texture memory first, here they go to an image of the render services named by the buffer (x3_picture_image),
- * filled at each draw since the buffer's picture changes with the slot. */
+ * sprite blended by the fixed fade alpha (equivalent to the original's destination-alpha blend without a full-screen
+ * GPU capture or per-slot font flush). */
 void x3_saveScreenDrawIcon(int screenX, int screenY, void *pictureData, unsigned char alpha) {
     ZrFrame *frame;
     ZrImage *image;
@@ -725,7 +750,6 @@ void x3_saveScreenDrawIcon(int screenX, int screenY, void *pictureData, unsigned
     x3_fontQueueSprite((gsPrimitiveX(screenX) - 0x28) & 0xFFF8, (gsPrimitiveY(screenY) - 0x28) & 0xFFF8,
                        (gsPrimitiveX(screenX) + 0x518) & 0xFFF8, (gsPrimitiveY(screenY) + 0x478) & 0xFFF8);
     x3_fontQueueColorState((int)(((unsigned int)alpha << 24) | 0x808080u));
-    x3_xglFontFlush();
     frame = x3_frame_current();
     if (frame == 0 || pictureData == 0) {
         return;
@@ -733,28 +757,44 @@ void x3_saveScreenDrawIcon(int screenX, int screenY, void *pictureData, unsigned
     /* PORT: above the original resolution, the save's sharper picture where it has one (x3_save_picture.h). */
     image = zgs_save_picture_image(x3_save_picture_game(), pictureData, &width, &height);
     if (image == 0) {
+        uint64_t generation;
+
         width = SAVE_THUMBNAIL_WIDTH;
         height = SAVE_THUMBNAIL_HEIGHT;
         image = x3_picture_image(pictureData, SAVE_THUMBNAIL_WIDTH, SAVE_THUMBNAIL_HEIGHT);
         if (image == 0) {
             return;
         }
-        zr_image_update(image, pictureData);
+        generation = x3_picture_image_generation(pictureData);
+        if (!saveIconCacheIsUploaded(pictureData, image, generation)) {
+            zr_image_update(image, pictureData);
+            saveIconCacheRecord(pictureData, image, generation);
+        }
     }
-    x0 = X3_DRAW_X(gsPrimitiveX(screenX));
-    y0 = X3_DRAW_Y(gsPrimitiveY(screenY));
-    zr_target_capture(frame, X3_FRAME_CAPTURE_WORK);
-    x3_draw_state(&state);
-    x3_draw_test(&state, 0, 0, 0, 0, 0, 0, 1, 1);
-    x3_draw_depth_write(&state, 0);
-    x3_draw_blend(&state, 0, 0, 0, 0, 0);
+    {
+        const int scaledAlpha = x3_xglFontScaleAlpha(alpha);
+
+        if (scaledAlpha <= 0) {
+            return;
+        }
+        x0 = X3_DRAW_X(gsPrimitiveX(screenX));
+        y0 = X3_DRAW_Y(gsPrimitiveY(screenY));
+        x3_draw_state(&state);
+        x3_draw_test(&state, 0, 0, 0, 0, 0, 0, 1, 1);
+        x3_draw_depth_write(&state, 0);
+        if (scaledAlpha >= 0x80) {
+            x3_draw_blend(&state, 0, 0, 0, 0, 0);
+        } else {
+            x3_draw_blend(&state, 0, 1, 2, 1, scaledAlpha);
+        }
+    }
     x3_draw_filter(&state, 1);
     state.color_mask = ZR_WRITE_RGB;
     state.clamp_u = 1;
     state.clamp_v = 1;
     state.texture.kind = ZR_TEXTURE_IMAGE;
     state.texture.image = image;
-    state.texture_alpha = 1;
+    state.texture_alpha = 0;
     state.texture_function = ZR_TFX_MODULATE;
     memset(corners, 0, sizeof(corners));
     corners[0].x = x0;
@@ -764,8 +804,9 @@ void x3_saveScreenDrawIcon(int screenX, int screenY, void *pictureData, unsigned
     corners[1].u = width << 4;
     corners[1].v = height << 4;
     corners[0].rgba = corners[1].rgba = ((unsigned int)alpha << 24) | 0x808080u;
+    x3_frame_layer_begin(ZR_LAYER_INTERFACE);
     x3_draw_primitives(&state, X3_DRAW_SPRITES, corners, 2, width, height);
-    saveBlendBackByDestAlpha(x0, y0, x0 + 0x500, y0 + 0x460);
+    x3_frame_layer_end();
 }
 
 /* Decodes the thumbnail JPEG stored at +0x58 of the save image saveImage into the slot buffer decodedDestination (128 x
@@ -778,6 +819,7 @@ void x3_saveThumbnailDecode(unsigned char *decodedDestination, SaveImage *saveIm
     decode.jpegBytes = saveImage->thumbnail;
     decode.decodedBuffer = decodedDestination;
     x3_xglJpegDecode(&decode);
+    saveIconCacheInvalidate(decodedDestination);
     zgs_save_picture_load(x3_save_picture_game(), decodedDestination, storeSlot, saveImage->thumbnail);
 }
 
@@ -2032,7 +2074,7 @@ s32 x3_saveScreenSession(s32 mode) {
             x3_pagedTableAppend(fileMenu, (void *)3, 2);
             x3_pagedTableAppend(fileMenu, (void *)6, 2);
             x3_pagedTableSetTextBox(fileMenu, 0, 0xC0, 0x16);
-            fileMenu->navOptions |= 0x80;
+            fileMenu->navOptions |= 0x180;
             x3_saveScreenSetMenuAndDraw(x3_saveOptionsMenuUpdate, x3_saveOptionsDraw);
         }
     }

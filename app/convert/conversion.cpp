@@ -4,8 +4,12 @@
 
 #include "zohar/zfs.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 
 DiscMatch::~DiscMatch() {
     if (disc)
@@ -43,6 +47,7 @@ void job_start(ZGameConvertJob &job, const std::string &folder, const ConvertCon
     job = ZGameConvertJob{};
     job.folder = folder.c_str();
     job.skip_checks = control.skip_checks;
+    job.compression_level = control.compression_level;
     job.progress = job_progress;
     job.stop_requested = job_stop_requested;
     job.user = const_cast<ConvertControl *>(&control);
@@ -140,26 +145,59 @@ int verify_pack(const std::string &pack_path, const ConvertControl &control, std
         error = "cannot open " + pack_path;
         return open_error ? open_error : Z_ERROR_IO;
     }
-    uint64_t count = zpk_entry_count(pack), total_bytes = 0, bytes_done = 0;
+    uint64_t count = zpk_entry_count(pack), total_bytes = 0, bytes_done = 0, files_done = 0;
     for (uint64_t i = 0; i < count; i++) {
         ZpkEntryInfo info;
         zpk_entry_info(pack, i, &info);
         total_bytes += info.size;
     }
     int result = Z_OK;
-    for (uint64_t i = 0; i < count && result == Z_OK; i++) {
-        ZpkEntryInfo info;
-        zpk_entry_info(pack, i, &info);
-        bytes_done += info.size;
-        if (control.progress)
-            control.progress({"verify", info.key, i + 1, count, bytes_done, total_bytes});
-        if (control.stop_requested && control.stop_requested()) {
-            result = Z_ERROR_BUSY;
-            break;
-        }
-        result = zpk_verify_entry(pack, i);
-        if (result != Z_OK)
-            error = std::string("damaged entry: ") + info.key;
+    if (count > 0) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t thread_count =
+            std::min<size_t>(std::min<size_t>(hw ? hw : 4u, 16u), static_cast<size_t>(count));
+        std::atomic<uint64_t> next_index{0};
+        std::atomic<bool> stop_flag{false};
+        std::mutex state_mutex;
+        auto worker = [&]() {
+            for (;;) {
+                if (stop_flag.load(std::memory_order_relaxed))
+                    return;
+                if (control.stop_requested && control.stop_requested()) {
+                    std::lock_guard<std::mutex> lock(state_mutex);
+                    if (result == Z_OK)
+                        result = Z_ERROR_BUSY;
+                    stop_flag.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                const uint64_t i = next_index.fetch_add(1, std::memory_order_relaxed);
+                if (i >= count)
+                    return;
+                ZpkEntryInfo info;
+                zpk_entry_info(pack, i, &info);
+                const int r = zpk_verify_entry(pack, i);
+                std::lock_guard<std::mutex> lock(state_mutex);
+                if (r != Z_OK) {
+                    if (result == Z_OK) {
+                        result = r;
+                        error = std::string("damaged entry: ") + info.key;
+                    }
+                    stop_flag.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                files_done++;
+                bytes_done += info.size;
+                if (control.progress && !stop_flag.load(std::memory_order_relaxed))
+                    control.progress({"verify", info.key, files_done, count, bytes_done, total_bytes});
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(thread_count > 1 ? thread_count - 1 : 0);
+        for (size_t t = 1; t < thread_count; t++)
+            threads.emplace_back(worker);
+        worker();
+        for (std::thread &t : threads)
+            t.join();
     }
     if (result == Z_OK) {
         /* The manifest's entry count against the pack: every file plus the manifest itself. */
@@ -174,7 +212,12 @@ int verify_pack(const std::string &pack_path, const ConvertControl &control, std
             zpk_read(pack, static_cast<uint64_t>(index), 0, text.data(), text.size());
             size_t at = text.find("entry_count = ");
             uint64_t expected = at == std::string::npos ? 0 : std::strtoull(text.c_str() + at + 14, nullptr, 10);
-            if (expected + 1 != count) {
+            /* Earlier Episode III disc render packs wrote .twins1/.twins2 without counting it in
+             * entry_count; accept both the fixed count and those existing packs. */
+            const bool has_twins_mark =
+                zpk_kind(pack) == ZPK_KIND_RENDER &&
+                (zpk_find(pack, ".twins1", 1) >= 0 || zpk_find(pack, ".twins2", 2) >= 0);
+            if (expected + 1 != count && !(has_twins_mark && expected + 2 == count)) {
                 error = "the manifest lists " + std::to_string(expected) + " files, the pack holds " +
                         std::to_string(count - 1);
                 result = Z_ERROR_CORRUPT;

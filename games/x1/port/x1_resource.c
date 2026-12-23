@@ -13,7 +13,7 @@
 static ZmemScope *sScope;
 static unsigned int sLimitCount;
 
-X1ResourceOptions x1_resource_options = {.reload_after_borrow = 1};
+X1ResourceOptions x1_resource_options = {.reload_after_borrow = 0};
 
 ZmemScope *x1_resource_scope(void) {
     if (!sScope)

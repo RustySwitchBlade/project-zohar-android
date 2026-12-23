@@ -1084,6 +1084,76 @@ static void test_camera(void) {
     CHECK(x1_xglStudioSelectGetActiveCamera(2) != 0 && x1_xglStudioSelectGetActiveCamera(2) != studio_camera);
 }
 
+static void test_camera_widescreen_guard_band(void) {
+    /* Episode I's 512x448 mode (MAGH = 4 -> 5 dots/pixel) across 4:3 (512), 16:9 (682), and 21:9 (906):
+     * widescreen must keep the exact original PS2 camera-space guard band on both axes (±2048 X, ±1792 Y)
+     * while preserving identical projected screen coordinates for visible points. Widening X past ±2048
+     * lets close walls right against the camera (e.g. ev1430 MC_VOK15 naka(10)) slip past the guard band;
+     * shrinking Y past ±1792 drops close floors/panes vertically in widescreen. */
+    x1_sRender.width = 512;
+    x1_sRender.height = 448;
+    x1_DispEnv.display = (int64_t)4 << 23;
+    pad_clear();
+
+    x1_xglStudioInit();
+    x1_xglStudioMainCameraInit();
+    StudioCamera *studio_camera = x1_xglStudioGetCamera2(0);
+    XglCamera *camera = (XglCamera *)studio_camera;
+    x1_xglCameraMove(studio_camera);
+    x1_xglCameraMove(studio_camera);
+
+    Vec sample = {0.5f, 1.3f, 0.0f, 1.0f};
+    Vec projected_43;
+    (void)x1_xglRotTransPers(&projected_43, 0, &sample, 0);
+
+    /* Close side wall vertex at z_cam = -0.15 that lies just outside the 4:3 horizontal guard band
+     * (|clip.x| / clip.w ~= 1.15 > 1.0), and a close floor vertex inside the 4:3 vertical guard band
+     * (|clip.y| / clip.w ~= 0.87 < 1.0). */
+    const double wall_world[4] = {0.65, 1.0, 3.85, 1.0};
+    const double floor_world[4] = {0.0, 0.62, 3.85, 1.0};
+
+    DMat view_43;
+    FMat fview;
+    memcpy(fview, camera->volume[0].viewMatrix, sizeof(FMat));
+    d_from(view_43, fview);
+    double wall_43[4], floor_43[4];
+    d_apply(wall_43, view_43, wall_world);
+    d_apply(floor_43, view_43, floor_world);
+    CHECK(fabs(wall_43[0]) > wall_43[3]);
+    CHECK(fabs(floor_43[1]) < floor_43[3]);
+    CHECK(close_to(camera->screen.screenScale.x, 2048.0, 1e-3));
+    CHECK(close_to(camera->screen.screenScale.y, -1792.0, 1e-3));
+
+    const int widths[2] = {682, 906};
+    int prev = 512;
+    for (int i = 0; i < 2; i++) {
+        x1_sRender.width = (short)widths[i];
+        x1_xglCameraPictureWidth(studio_camera, prev, widths[i]);
+        x1_xglCameraMove(studio_camera);
+        prev = widths[i];
+
+        CHECK(close_to(camera->screen.screenScale.x, 2048.0, 1e-3));
+        CHECK(close_to(camera->screen.screenScale.y, -1792.0, 1e-3));
+
+        Vec projected_wide;
+        (void)x1_xglRotTransPers(&projected_wide, 0, &sample, 0);
+        CHECK(abs(int_bits(projected_wide.x) - int_bits(projected_43.x)) <= 1);
+        CHECK(abs(int_bits(projected_wide.y) - int_bits(projected_43.y)) <= 1);
+
+        DMat view_wide;
+        memcpy(fview, camera->volume[0].viewMatrix, sizeof(FMat));
+        d_from(view_wide, fview);
+        double wall_wide[4], floor_wide[4];
+        d_apply(wall_wide, view_wide, wall_world);
+        d_apply(floor_wide, view_wide, floor_world);
+        /* Both clip ratios must match 4:3: the close side wall stays outside X, and the floor stays inside Y. */
+        CHECK(fabs(wall_wide[0]) > wall_wide[3]);
+        CHECK(close_to(wall_wide[0] / wall_wide[3], wall_43[0] / wall_43[3], 1e-4));
+        CHECK(fabs(floor_wide[1]) < floor_wide[3]);
+        CHECK(close_to(floor_wide[1] / floor_wide[3], floor_43[1] / floor_43[3], 1e-4));
+    }
+}
+
 /* ---- The small geometry files ---- */
 
 static void test_geometry_files(void) {
@@ -1140,6 +1210,7 @@ int main(void) {
     test_matrix_stack_push_pop();
     test_lights();
     test_camera();
+    test_camera_widescreen_guard_band();
     test_geometry_files();
 
     printf("test_x1_math: %d checks, %d failures\n", checks, failures);

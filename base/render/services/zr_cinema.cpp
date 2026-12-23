@@ -39,7 +39,7 @@ bool compute_view_projection(const ZrViewParams &view, int width, int height, in
         return false;
     const float to_x = static_cast<float>(width) / static_cast<float>(space_width);
     const float to_y = static_cast<float>(height) / static_cast<float>(ZR_GAME_HEIGHT);
-    out->half[0] = std::fabs(view.screen_scale[0]) / camera.guard * to_x;
+    out->half[0] = std::fabs(view.screen_scale[0]) / zr_view_guard(&camera, 0) * to_x;
     out->half[1] = std::fabs(view.screen_scale[1]) / camera.guard * to_y;
     out->centre[0] = (view.screen_offset[0] - view.draw_origin[0]) * to_x;
     out->centre[1] = (view.screen_offset[1] - view.draw_origin[1]) * to_y;
@@ -158,7 +158,60 @@ void release_flare(ZrGpuDevice *gpu, State *s) {
     free_texture(gpu, s->flare_b);
 }
 
+void ensure_dof_programs(ZrGpuDevice *gpu, State *s) {
+    if (s->dof_tried)
+        return;
+    s->dof_tried = true;
+    const int F = ZR_GPU_IMAGE_FLOAT;
+    const int U = ZR_GPU_IMAGE_UNFILTERED;
+    const int D = ZR_GPU_IMAGE_DEPTH;
+    const int S16 = ZR_GPU_IMAGE_STORAGE_RGBA16F;
+    s->cs_dof_autofocus = make_compute(gpu, "cs_dof_autofocus", {D, U, U, S16});
+    s->cs_dof_coc = make_compute(gpu, "cs_dof_coc", {U, D, U, S16});
+    s->cs_dof_bokeh = make_compute(gpu, "cs_dof_bokeh", {F, U, S16});
+}
+
+void ensure_flare_programs(ZrGpuDevice *gpu, State *s) {
+    if (s->flare_tried)
+        return;
+    s->flare_tried = true;
+    const int F = ZR_GPU_IMAGE_FLOAT;
+    const int S16 = ZR_GPU_IMAGE_STORAGE_RGBA16F;
+    s->cs_flare_extract = make_compute(gpu, "cs_flare_extract", {F, S16});
+    s->cs_flare_streak = make_compute(gpu, "cs_flare_streak", {F, S16});
+}
+
+void ensure_composite_programs(ZrGpuDevice *gpu, State *s) {
+    if (s->comp_tried)
+        return;
+    s->comp_tried = true;
+    const int F = ZR_GPU_IMAGE_FLOAT;
+    const int U = ZR_GPU_IMAGE_UNFILTERED;
+    const int D = ZR_GPU_IMAGE_DEPTH;
+    const int S16 = ZR_GPU_IMAGE_STORAGE_RGBA16F;
+    s->cs_cinema_composite = make_compute(gpu, "cs_cinema_composite", {U, D, F, U, F, S16});
+}
+
 } // namespace
+
+int prepare(ZrGpuDevice *gpu, State *s, bool dof, bool lens_flare, bool (*between)(void *user), void *user) {
+    if (!gpu || !s || (!dof && !lens_flare))
+        return 0;
+    const int start = zr_gpu_image_program_count(gpu);
+    auto step = [&](auto fn) {
+        const int before = zr_gpu_image_program_count(gpu);
+        fn();
+        if (zr_gpu_image_program_count(gpu) != before && between && !between(user))
+            return false;
+        return true;
+    };
+    if (dof && !step([&] { ensure_dof_programs(gpu, s); }))
+        return zr_gpu_image_program_count(gpu) - start;
+    if (lens_flare && !step([&] { ensure_flare_programs(gpu, s); }))
+        return zr_gpu_image_program_count(gpu) - start;
+    step([&] { ensure_composite_programs(gpu, s); });
+    return zr_gpu_image_program_count(gpu) - start;
+}
 
 State *create() {
     return new State();
@@ -257,11 +310,6 @@ bool apply(ZrGpuDevice *gpu, State *s, const Inputs &in) {
     const bool history_cut = !view_ok || !s->camera_valid || cut_from_prev;
     const float dt = 1.0f / static_cast<float>(std::clamp(in.picture_rate > 0 ? in.picture_rate : 30, 15, 240));
 
-    const int F = ZR_GPU_IMAGE_FLOAT;
-    const int U = ZR_GPU_IMAGE_UNFILTERED;
-    const int D = ZR_GPU_IMAGE_DEPTH;
-    const int S16 = ZR_GPU_IMAGE_STORAGE_RGBA16F;
-
     bool dof_ran = false;
     int dof_hw = 0, dof_hh = 0;
     const int dof_div = h > 1620 ? 4 : (h > 1080 ? 3 : 2);
@@ -270,12 +318,7 @@ bool apply(ZrGpuDevice *gpu, State *s, const Inputs &in) {
 
     /* ---- 1. Depth of Field Bokeh HDR (#8) ---- */
     if (dof_on && view_ok && in.depth) {
-        if (!s->dof_tried) {
-            s->dof_tried = true;
-            s->cs_dof_autofocus = make_compute(gpu, "cs_dof_autofocus", {D, U, U, S16});
-            s->cs_dof_coc = make_compute(gpu, "cs_dof_coc", {U, D, U, S16});
-            s->cs_dof_bokeh = make_compute(gpu, "cs_dof_bokeh", {F, U, S16});
-        }
+        ensure_dof_programs(gpu, s);
         if (s->cs_dof_autofocus && s->cs_dof_coc && s->cs_dof_bokeh) {
             const int hw = std::max(1, (w + dof_div - 1) / dof_div);
             const int hh = std::max(1, (h + dof_div - 1) / dof_div);
@@ -387,11 +430,7 @@ bool apply(ZrGpuDevice *gpu, State *s, const Inputs &in) {
 
     /* ---- 2. Anamorphic Lens Flare (#9) ---- */
     if (flare_on && view_ok) {
-        if (!s->flare_tried) {
-            s->flare_tried = true;
-            s->cs_flare_extract = make_compute(gpu, "cs_flare_extract", {F, S16});
-            s->cs_flare_streak = make_compute(gpu, "cs_flare_streak", {F, S16});
-        }
+        ensure_flare_programs(gpu, s);
         if (s->cs_flare_extract && s->cs_flare_streak) {
             const int qw = std::max(1, (w + 3) / 4);
             const int qh = std::max(1, (h + 3) / 4);
@@ -460,10 +499,7 @@ bool apply(ZrGpuDevice *gpu, State *s, const Inputs &in) {
     bool wrote = false;
     bool used_scratch = false;
     if ((dof_ran || flare_ran) && in.depth) {
-        if (!s->comp_tried) {
-            s->comp_tried = true;
-            s->cs_cinema_composite = make_compute(gpu, "cs_cinema_composite", {U, D, F, U, F, S16});
-        }
+        ensure_composite_programs(gpu, s);
         ZrGpuTexture *dummy = nullptr;
         if (!dof_ran || !flare_ran) {
             if (!s->dummy_16f) {

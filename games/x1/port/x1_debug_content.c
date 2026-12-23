@@ -1,6 +1,7 @@
 /* The game's debug content, declared once per session (the module's register_debug). Each
  * part of it registers its panels, actions, watch values and detectors from here. */
 #include "x1_debug_content.h"
+#include "x1_cheats.h"
 #include "x1_debug_actions.h"
 #include "x1_debug_panels.h"
 #include "x1_detectors.h"
@@ -13,6 +14,7 @@ void x1_debug_register(void) {
     x1_debug_panels_register();
     x1_debug_actions_register();
     x1_debug_tester_register();
+    x1_cheats_register();
     x1_detectors_register();
     x1_debug_world_register();
     x1_debug_light_register();
