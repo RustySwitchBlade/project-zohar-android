@@ -298,6 +298,10 @@ uint64_t zpk_writer_entry_count(const ZpkWriter *w) {
 
 ZpkWriter *zpk_writer_create(const char *path, uint32_t kind, const uint8_t identity[16], int compression_level) {
     std::FILE *file = std::fopen(path, "wb");
+    /* A pack that another user put there can be replaced, although not written to: on Android the packs copied from a
+     * computer belong to the shell. */
+    if (!file && errno == EACCES && std::remove(path) == 0)
+        file = std::fopen(path, "wb");
     if (!file)
         return nullptr;
     ZpkWriter *w = new ZpkWriter();

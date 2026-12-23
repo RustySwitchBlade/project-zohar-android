@@ -556,6 +556,8 @@ struct ZrGpuDevice {
     WGPUSubmissionIndex pending_upload_submission = 0;
     bool has_pending_upload = false;
     std::deque<WGPUSubmissionIndex> frames_in_flight;
+    std::deque<uint64_t> frames_in_flight_ns; /* when each of them was handed to the device */
+    bool behind = false;                      /* the device is far behind the program (catch_up) */
     uint32_t live_textures = 0;
     uint64_t live_texture_bytes = 0;
     bool in_pass = false;
@@ -697,15 +699,25 @@ void on_device(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView
 }
 
 WGPUShaderModule make_shader(ZrGpuDevice *d, const char *source, const char *label) {
-#ifdef __ANDROID__
     /* The shader compiler of Mali's Vulkan driver ends the program on a function that reads a texture it was
-     * handed: every such function becomes copies that read the globals themselves (zr_wgsl_handles.h). */
-    std::string problem;
-    const std::string rewritten = zr_wgsl_without_handle_params(source, &problem);
-    if (!problem.empty())
-        zlog_write(log_channel(), ZLOG_WARN, "shader %s: %s", label ? label : "", problem.c_str());
-    source = rewritten.c_str();
+     * handed: on Android every such function becomes copies that read the globals themselves (zr_wgsl_handles.h).
+     * ZOHAR_GPU_REWRITE=1 does the same on a computer, to check the shaders of a new version. */
+#ifdef __ANDROID__
+    static const bool rewrite = true;
+#else
+    static const bool rewrite = [] {
+        const char *asked = std::getenv("ZOHAR_GPU_REWRITE");
+        return asked && asked[0] == '1';
+    }();
 #endif
+    std::string rewritten;
+    if (rewrite) {
+        std::string problem;
+        rewritten = zr_wgsl_without_handle_params(source, &problem);
+        if (!problem.empty())
+            zlog_write(log_channel(), ZLOG_WARN, "shader %s: %s", label ? label : "", problem.c_str());
+        source = rewritten.c_str();
+    }
     WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
     wgsl.code = sv(source);
     WGPUShaderModuleDescriptor desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
@@ -3575,6 +3587,24 @@ void encode_commands(ZrGpuDevice *d, WGPUCommandEncoder encoder) {
 /* Frames the device may work on while the next ones are recorded. */
 const size_t kFramesInFlight = 2;
 
+/* A device whose frames take longer than this is far behind the program (catch_up). */
+const uint64_t kBehindNs = 150000000ull;
+
+#if defined(__ANDROID__)
+/* Before a picture of the window is asked for. The graphics library gives the picture one second to be free and takes a
+ * longer wait for a lost device, which ends the program (wgpu-hal's acquire maps the timeout of its fence to an unexpected
+ * error). The picture is free once the frames before it are drawn: a device that is far behind finishes them first, where
+ * the wait has no such end. A device that keeps up never waits here. */
+void catch_up(ZrGpuDevice *d) {
+    const uint64_t start = zp_time_ns();
+    if (!d->behind && (d->frames_in_flight_ns.empty() || start - d->frames_in_flight_ns.front() < kBehindNs))
+        return;
+    PhaseTimer timer(ZR_GPU_PHASE_WAIT);
+    wgpuDevicePoll(d->device, true, nullptr);
+    d->behind = zp_time_ns() - start > kBehindNs;
+}
+#endif
+
 /* Ends a frame: waits until the device has finished the frame kFramesInFlight frames back.
  * Without the wait, a caller that never reads back (a hidden run) could queue work faster than
  * the device runs it, and the queued uploads would grow without bound. */
@@ -3583,11 +3613,17 @@ void end_frame(ZrGpuDevice *d) {
         return;
     d->submitted = false;
     d->frames_in_flight.push_back(d->last_submission);
+    d->frames_in_flight_ns.push_back(zp_time_ns());
+    while (d->frames_in_flight_ns.size() > d->frames_in_flight.size())
+        d->frames_in_flight_ns.pop_front(); /* the frames were waited for elsewhere */
     while (d->frames_in_flight.size() > kFramesInFlight) {
         WGPUSubmissionIndex index = d->frames_in_flight.front();
         d->frames_in_flight.pop_front();
+        d->frames_in_flight_ns.pop_front();
         PhaseTimer timer(ZR_GPU_PHASE_WAIT);
+        const uint64_t start = zp_time_ns();
         wgpuDevicePoll(d->device, true, &index);
+        d->behind = d->behind || zp_time_ns() - start > kBehindNs;
         if (d->has_pending_upload && index >= d->pending_upload_submission)
             d->has_pending_upload = false;
     }
@@ -7796,6 +7832,9 @@ int zr_gpu_present(ZrGpuDevice *d, ZrGpuTexture *game_target, const ZrGpuPresent
         d->timing_this_frame = every > 0 && (d->timing_frame_counter++ % every) == 0;
         d->timing_decided = true;
     }
+#if defined(__ANDROID__)
+    catch_up(d);
+#endif
     WGPUSurfaceTexture frame = WGPU_SURFACE_TEXTURE_INIT;
     {
         PhaseTimer timer(ZR_GPU_PHASE_ACQUIRE);
@@ -7813,10 +7852,16 @@ int zr_gpu_present(ZrGpuDevice *d, ZrGpuTexture *game_target, const ZrGpuPresent
         publish_stats(d);
         end_frame(d);
 #if defined(__ANDROID__)
-        /* Android took the window's surface away before the program heard of it. Setting up a surface
-         * that is gone is an error the graphics library does not come back from: nothing is shown until
-         * zr_gpu_set_window brings the window's new surface. */
-        d->surface_configured = false;
+        /* The picture was not ready in time (the device is busy) or cannot be seen: the surface is as it was, and
+         * the next frame tries again. Otherwise the surface changed, or Android took it away before the program heard
+         * of it. Setting up a surface that is gone is an error the graphics library does not come back from: nothing is
+         * shown until zr_gpu_resize or zr_gpu_set_window follows, one of which a change of the window brings. */
+        if (frame.status != WGPUSurfaceGetCurrentTextureStatus_Timeout &&
+            static_cast<int>(frame.status) != static_cast<int>(WGPUSurfaceGetCurrentTextureStatus_Occluded)) {
+            zlog_write(log_channel(), ZLOG_INFO, "the window's surface cannot be drawn on (%d): waiting for the window",
+                       static_cast<int>(frame.status));
+            d->surface_configured = false;
+        }
 #else
         configure_surface(d);
 #endif
