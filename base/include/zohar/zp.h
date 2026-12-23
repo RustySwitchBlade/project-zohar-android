@@ -44,7 +44,8 @@ enum {
     ZP_NATIVE_WIN32 = 1,   /* a = HWND, b = HINSTANCE */
     ZP_NATIVE_X11 = 2,     /* a = Display*, b = Window as integer */
     ZP_NATIVE_WAYLAND = 3, /* a = wl_display*, b = wl_surface* */
-    ZP_NATIVE_METAL = 4    /* a = CAMetalLayer* */
+    ZP_NATIVE_METAL = 4,   /* a = CAMetalLayer* */
+    ZP_NATIVE_ANDROID = 5  /* a = ANativeWindow* */
 };
 
 typedef struct ZpNativeHandle {
@@ -191,6 +192,16 @@ void zp_set_window_hold_callback(ZpWindowHoldFn fn, void *user);
  * removed before the window is destroyed. */
 typedef void (*ZpWindowRedrawFn)(void *user);
 void zp_set_window_redraw_callback(ZpWindow *w, ZpWindowRedrawFn fn, void *user);
+
+/* For a system that takes the surface of the window away while the program is not in front and gives it
+ * another when it returns (Android). The callback is called on the thread of the window, from inside
+ * zp_poll_event, zp_wait_event or zp_quit_waiting: with present false before the surface goes, when
+ * whatever draws on it must have let go of it by the time the callback returns, and with present true
+ * once zp_window_native_handle gives the new one. After the first call the system holds the thread of
+ * the window in the call that took the events until the program is in front again. Never called on a
+ * system whose windows keep their surface. Null ends it. */
+typedef void (*ZpSurfaceFn)(void *user, bool present);
+void zp_set_surface_callback(ZpSurfaceFn fn, void *user);
 /* Sleeps until an event of the platform is waiting or the time has gone by, without taking the
  * event (zp_poll_event takes it). Returns 1 when an event is waiting. */
 int zp_wait_event(uint64_t timeout_ns);
@@ -239,6 +250,17 @@ void zp_process_free(ZpProcess *process);
  * to the front (zp_window_raise). False without a watch. */
 void zp_parent_watch(void);
 bool zp_parent_running(void);
+/* Tells the one that started this program the status it ends with, where the system does not carry a
+ * program's exit status to it (Android, whose programs are activities). Called once, before main
+ * returns; does nothing elsewhere. */
+void zp_report_exit_status(int status);
+/* Tells the gamepad on the screen (Android) that the program's settings over the game are open or closed:
+ * while they are open it shows only its way back and lets every touch through. Does nothing elsewhere. */
+void zp_touch_controls_menu(bool open);
+/* The figures of the last second for the monitor on the screen (Android): pictures shown a second times 10,
+ * the processor's share in percent of one core, the graphics card's time for a picture in hundredths of a
+ * millisecond (0 when not measured), the program's memory in MiB. Does nothing elsewhere. */
+void zp_perf_monitor(int fps_tenths, int cpu_percent, int gpu_hundredths_ms, int memory_mib);
 
 /* Opens the system's file chooser for one existing file. The callback runs later, on the
  * main thread during event handling, with the chosen path or null when the user cancelled. */

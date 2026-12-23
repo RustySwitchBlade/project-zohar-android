@@ -1,6 +1,7 @@
 /* The GPU device layer on wgpu-native. The only file that includes the graphics library's header. */
 #include "zohar/zr_gpu.h"
 #include "zr_gpu_styled.h"
+#include "zr_wgsl_handles.h"
 
 #include "zohar/zdbg_content.h"
 #include "zohar/zdbg_problems.h"
@@ -626,6 +627,15 @@ void on_device(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView
 }
 
 WGPUShaderModule make_shader(ZrGpuDevice *d, const char *source, const char *label) {
+#ifdef __ANDROID__
+    /* The shader compiler of Mali's Vulkan driver ends the program on a function that reads a texture it was
+     * handed: every such function becomes copies that read the globals themselves (zr_wgsl_handles.h). */
+    std::string problem;
+    const std::string rewritten = zr_wgsl_without_handle_params(source, &problem);
+    if (!problem.empty())
+        zlog_write(log_channel(), ZLOG_WARN, "shader %s: %s", label ? label : "", problem.c_str());
+    source = rewritten.c_str();
+#endif
     WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
     wgsl.code = sv(source);
     WGPUShaderModuleDescriptor desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
@@ -3192,7 +3202,11 @@ void read_compute_caps(const WGPULimits &l, bool timestamps, ZrGpuComputeCaps &o
     out.max_bindings_per_group = u32(l.maxBindingsPerBindGroup);
     out.max_workgroup_size_x = u32(l.maxComputeWorkgroupSizeX);
     out.max_workgroup_invocations = u32(l.maxComputeInvocationsPerWorkgroup);
-    out.max_workgroups_per_dimension = u32(l.maxComputeWorkgroupsPerDimension);
+    /* An adapter may offer as many workgroups along an axis as the type holds (Mali: 4294967295), which is
+     * also the value that stands for "not said" in the limits a device is asked for: the device then gets
+     * the interface's default, 65535. An adapter without compute says 0. */
+    out.max_workgroups_per_dimension =
+        l.maxComputeWorkgroupsPerDimension == WGPU_LIMIT_U32_UNDEFINED ? 65535u : l.maxComputeWorkgroupsPerDimension;
     out.max_workgroup_storage_bytes = u32(l.maxComputeWorkgroupStorageSize);
     out.timestamps = timestamps;
 }
@@ -3282,7 +3296,7 @@ const char *missing_required_feature(const WGPULimits &l) {
     return nullptr;
 }
 
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
 /* The Vulkan loader opens every driver it finds, to ask each one for its adapters, and a driver it
  * closes again can leave its libraries in memory (Mesa's drivers of other cards and its software
  * driver bring a compiler library of about 24 MiB). The first attempt lets the loader open only the
@@ -3354,6 +3368,43 @@ bool limit_vulkan_drivers() {
 }
 #endif
 
+/* The surface of a window, or null. */
+WGPUSurface make_surface(WGPUInstance instance, const ZpNativeHandle *native_window) {
+    WGPUSurfaceDescriptor surface_desc = WGPU_SURFACE_DESCRIPTOR_INIT;
+    WGPUSurfaceSourceWaylandSurface wayland = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
+    WGPUSurfaceSourceXlibWindow xlib = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
+    WGPUSurfaceSourceWindowsHWND win32 = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;
+    WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
+    WGPUSurfaceSourceAndroidNativeWindow android = WGPU_SURFACE_SOURCE_ANDROID_NATIVE_WINDOW_INIT;
+    switch (native_window->kind) {
+    case ZP_NATIVE_WAYLAND:
+        wayland.display = native_window->a;
+        wayland.surface = reinterpret_cast<void *>(native_window->b);
+        surface_desc.nextInChain = &wayland.chain;
+        break;
+    case ZP_NATIVE_X11:
+        xlib.display = native_window->a;
+        xlib.window = native_window->b;
+        surface_desc.nextInChain = &xlib.chain;
+        break;
+    case ZP_NATIVE_WIN32:
+        win32.hwnd = native_window->a;
+        win32.hinstance = reinterpret_cast<void *>(native_window->b);
+        surface_desc.nextInChain = &win32.chain;
+        break;
+    case ZP_NATIVE_METAL:
+        metal.layer = native_window->a;
+        surface_desc.nextInChain = &metal.chain;
+        break;
+    case ZP_NATIVE_ANDROID:
+        android.window = native_window->a;
+        surface_desc.nextInChain = &android.chain;
+        break;
+    default: break;
+    }
+    return wgpuInstanceCreateSurface(instance, &surface_desc);
+}
+
 /* Makes the instance, the window's surface and the adapter. On failure releases what it made and
  * returns the ZR_GPU_FAIL_ reason; quiet keeps the adapter request from logging its refusal. */
 int open_adapter(ZrGpuDevice *d, const ZpNativeHandle *native_window, WGPUInstanceExtras &extras, bool quiet) {
@@ -3372,34 +3423,7 @@ int open_adapter(ZrGpuDevice *d, const ZpNativeHandle *native_window, WGPUInstan
         reason = ZR_GPU_FAIL_NO_ADAPTER;
 
     if (!reason && native_window && native_window->kind != ZP_NATIVE_NONE) {
-        WGPUSurfaceDescriptor surface_desc = WGPU_SURFACE_DESCRIPTOR_INIT;
-        WGPUSurfaceSourceWaylandSurface wayland = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
-        WGPUSurfaceSourceXlibWindow xlib = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
-        WGPUSurfaceSourceWindowsHWND win32 = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;
-        WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
-        switch (native_window->kind) {
-        case ZP_NATIVE_WAYLAND:
-            wayland.display = native_window->a;
-            wayland.surface = reinterpret_cast<void *>(native_window->b);
-            surface_desc.nextInChain = &wayland.chain;
-            break;
-        case ZP_NATIVE_X11:
-            xlib.display = native_window->a;
-            xlib.window = native_window->b;
-            surface_desc.nextInChain = &xlib.chain;
-            break;
-        case ZP_NATIVE_WIN32:
-            win32.hwnd = native_window->a;
-            win32.hinstance = reinterpret_cast<void *>(native_window->b);
-            surface_desc.nextInChain = &win32.chain;
-            break;
-        case ZP_NATIVE_METAL:
-            metal.layer = native_window->a;
-            surface_desc.nextInChain = &metal.chain;
-            break;
-        default: break;
-        }
-        d->surface = wgpuInstanceCreateSurface(d->instance, &surface_desc);
+        d->surface = make_surface(d->instance, native_window);
         if (!d->surface)
             reason = ZR_GPU_FAIL_SURFACE;
     }
@@ -3492,12 +3516,12 @@ static ZrGpuDevice *create_device(const ZpNativeHandle *native_window, int width
     }
 #endif
     bool limited = false;
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
     if (extras.backends & WGPUInstanceBackend_Vulkan)
         limited = limit_vulkan_drivers();
 #endif
     int reason = open_adapter(d, native_window, extras, limited);
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
     /* No adapter among the limited drivers: every driver, the software ones too. */
     if (limited) {
         unsetenv("VK_LOADER_DRIVERS_SELECT");
@@ -3932,6 +3956,34 @@ void zr_gpu_resize(ZrGpuDevice *d, int width, int height) {
     d->surface_width = width;
     d->surface_height = height;
     configure_surface(d);
+}
+
+bool zr_gpu_set_window(ZrGpuDevice *d, const ZpNativeHandle *native_window, int width, int height) {
+    if (!d || !d->instance || !d->device)
+        return false;
+    if (d->surface) {
+        /* The frames in flight end before the surface they were made for goes. */
+        wgpuDevicePoll(d->device, true, nullptr);
+        d->frames_in_flight.clear();
+        if (d->surface_configured)
+            wgpuSurfaceUnconfigure(d->surface);
+        wgpuSurfaceRelease(d->surface);
+        d->surface = nullptr;
+        d->surface_configured = false;
+        zlog_write(log_channel(), ZLOG_INFO, "the window's surface was let go of");
+    }
+    if (!native_window || native_window->kind == ZP_NATIVE_NONE)
+        return true;
+    d->surface = make_surface(d->instance, native_window);
+    if (!d->surface) {
+        zlog_write(log_channel(), ZLOG_ERROR, "the window's new surface could not be made");
+        return false;
+    }
+    d->surface_width = width;
+    d->surface_height = height;
+    configure_surface(d);
+    zlog_write(log_channel(), ZLOG_INFO, "the window's new surface is %d x %d", width, height);
+    return d->surface_configured;
 }
 
 void zr_gpu_set_vsync(ZrGpuDevice *d, bool enabled) {
@@ -6255,7 +6307,14 @@ int zr_gpu_present(ZrGpuDevice *d, ZrGpuTexture *game_target, const ZrGpuPresent
         submit(d, present_encoder);
         publish_stats(d);
         end_frame(d);
+#if defined(__ANDROID__)
+        /* Android took the window's surface away before the program heard of it. Setting up a surface
+         * that is gone is an error the graphics library does not come back from: nothing is shown until
+         * zr_gpu_set_window brings the window's new surface. */
+        d->surface_configured = false;
+#else
         configure_surface(d);
+#endif
         return Z_ERROR_BUSY;
     }
     WGPUTextureView view = wgpuTextureCreateView(frame.texture, nullptr);

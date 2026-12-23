@@ -33,6 +33,9 @@
 #include <cstdlib>
 #include <pthread.h>
 #endif
+#if defined(__ANDROID__)
+#include <jni.h>
+#endif
 
 struct ZpWindow {
     SDL_Window *window = nullptr;
@@ -64,9 +67,21 @@ struct State {
     bool redrawing = false;
     SDL_Cursor *cursors[3] = {};
     int cursor = ZP_CURSOR_DEFAULT;
+    /* zp_set_surface_callback */
+    ZpSurfaceFn surface_fn = nullptr;
+    void *surface_user = nullptr;
 };
 
 State g;
+
+/* Sees the library's notice that the program leaves the front or is back there, as it is made: the
+ * library holds the thread once the first is queued, so the surface is let go of from in here. */
+bool SDLCALL surface_watch(void *, SDL_Event *e) {
+    if (!g.surface_fn || (e->type != SDL_EVENT_DID_ENTER_BACKGROUND && e->type != SDL_EVENT_DID_ENTER_FOREGROUND))
+        return true;
+    g.surface_fn(g.surface_user, e->type == SDL_EVENT_DID_ENTER_FOREGROUND);
+    return true;
+}
 
 /* Sees the library's events as they are made, also inside the system's loop, where the program cannot
  * poll them. The library sends an exposure with data1 set for each turn of its timer in that loop. */
@@ -109,6 +124,120 @@ int log_channel() {
     static const int channel = zlog_channel("platform");
     return channel;
 }
+
+/* The key of an event as the program knows it. On Android the system's back gesture or button comes
+ * as a key of its own: it stands for Escape, which opens and closes the settings over the game and
+ * leaves a screen of the launcher, on a device without a keyboard. */
+int key_scancode(SDL_Scancode code) {
+#if defined(__ANDROID__)
+    if (code == SDL_SCANCODE_AC_BACK)
+        return static_cast<int>(SDL_SCANCODE_ESCAPE);
+#endif
+    return static_cast<int>(code);
+}
+
+#if defined(__ANDROID__)
+/* Android: the program is a library inside the application's package, and its own files (the
+ * project packs, the interface language files, the launcher's documents and fonts) are assets of the
+ * package, which only the system's asset reader opens. The program reads its files by path, so they
+ * are written once to the folder program/ of the application's private storage, and again whenever
+ * the package brings another list of them (zohar/manifest.txt, whose first line names the build). */
+std::string android_load_text(const char *path) {
+    std::string text;
+    size_t size = 0;
+    if (void *data = SDL_LoadFile(path, &size)) {
+        text.assign(static_cast<const char *>(data), size);
+        SDL_free(data);
+    }
+    return text;
+}
+
+void android_unpack_program_files(const std::string &dir) {
+    const std::string wanted = android_load_text("zohar/manifest.txt");
+    if (wanted.empty()) {
+        zlog_write(log_channel(), ZLOG_WARN, "the package has no zohar/manifest.txt: the program's own files are missing");
+        return;
+    }
+    if (android_load_text((dir + "manifest.txt").c_str()) == wanted)
+        return;
+    int written = 0, failed = 0;
+    size_t line_start = wanted.find('\n');
+    while (line_start != std::string::npos && line_start + 1 < wanted.size()) {
+        line_start++;
+        size_t line_end = wanted.find('\n', line_start);
+        if (line_end == std::string::npos)
+            line_end = wanted.size();
+        std::string name = wanted.substr(line_start, line_end - line_start);
+        while (!name.empty() && (name.back() == '\r' || name.back() == ' '))
+            name.pop_back();
+        line_start = line_end < wanted.size() ? line_end : std::string::npos;
+        if (name.empty() || name.find("..") != std::string::npos)
+            continue;
+        size_t size = 0;
+        void *data = SDL_LoadFile(("zohar/" + name).c_str(), &size);
+        const std::string target = dir + name;
+        const size_t slash = target.rfind('/');
+        bool ok = data != nullptr;
+        if (ok && slash != std::string::npos)
+            SDL_CreateDirectory(target.substr(0, slash).c_str());
+        ok = ok && SDL_SaveFile(target.c_str(), data, size);
+        SDL_free(data);
+        if (ok)
+            written++;
+        else {
+            failed++;
+            zlog_write(log_channel(), ZLOG_WARN, "could not write the program's file %s: %s", name.c_str(), SDL_GetError());
+        }
+    }
+    /* The list is kept only when every file is there, so that a failed run is tried again. */
+    if (failed == 0)
+        SDL_SaveFile((dir + "manifest.txt").c_str(), wanted.data(), wanted.size());
+    zlog_write(log_channel(), ZLOG_INFO, "the program's files were written to %s (%d files, %d failed)", dir.c_str(),
+               written, failed);
+}
+
+/* The folder of the program's own files, written from the package at the first call: whoever asks
+ * for the folder finds the files, also before zp_init. */
+std::string android_program_dir() {
+    static std::mutex mutex;
+    static std::string dir;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (dir.empty()) {
+        const char *internal = SDL_GetAndroidInternalStoragePath();
+        dir = std::string(internal ? internal : ".") + "/program/";
+        SDL_CreateDirectory(dir.c_str());
+        android_unpack_program_files(dir);
+    }
+    return dir;
+}
+
+/* The activity (android/: ZoharActivity) and the environment of the calling thread. The caller lets
+ * go of the activity's reference. */
+bool android_activity(JNIEnv **env, jobject *activity) {
+    *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+    *activity = *env ? static_cast<jobject>(SDL_GetAndroidActivity()) : nullptr;
+    return *env && *activity;
+}
+
+/* Calls a method of the activity that takes one int and returns one. missing when it cannot be called. */
+int android_call_int(const char *method, int argument, int missing) {
+    JNIEnv *env = nullptr;
+    jobject activity = nullptr;
+    if (!android_activity(&env, &activity))
+        return missing;
+    int result = missing;
+    jclass cls = env->GetObjectClass(activity);
+    if (jmethodID id = env->GetMethodID(cls, method, "(I)I"))
+        result = env->CallIntMethod(activity, id, static_cast<jint>(argument));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        result = missing;
+    }
+    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    return result;
+}
+#endif
 
 int millihertz(const SDL_DisplayMode *mode) {
     if (!mode)
@@ -196,17 +325,27 @@ int zp_init(const char *app_name) {
 #endif
     SDL_SetAppMetadata(g.app_name.c_str(), nullptr, nullptr);
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+#if defined(__ANDROID__)
+    /* The game is played with the screen lying on its side, either way up. */
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    /* The back gesture comes as a key (key_scancode) and does not close the program. */
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS)) {
         /* Tools and tests run without a display: time and folders still work. */
         zlog_write(log_channel(), ZLOG_WARN, "video start failed (%s), continuing without a display", SDL_GetError());
         if (!SDL_Init(SDL_INIT_EVENTS))
             return Z_ERROR_GENERIC;
     }
+#if defined(__ANDROID__)
+    android_program_dir();
+#else
     const char *base = SDL_GetBasePath();
     if (base) {
         std::string marker = std::string(base) + "portable.txt";
         g.portable = SDL_GetPathInfo(marker.c_str(), nullptr);
     }
+#endif
     g.started = true;
     return Z_OK;
 }
@@ -239,6 +378,10 @@ ZpWindow *zp_window_create(const ZpWindowDesc *desc) {
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (desc->hidden)
         flags |= SDL_WINDOW_HIDDEN;
+#if defined(__ANDROID__)
+    /* The window is the screen: as a full-screen window it also covers the system's bars. */
+    flags |= SDL_WINDOW_FULLSCREEN;
+#endif
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, desc->title ? desc->title : "");
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, desc->width);
@@ -252,6 +395,12 @@ ZpWindow *zp_window_create(const ZpWindowDesc *desc) {
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER,
                           placed ? desc->y : static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(display)));
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, static_cast<Sint64>(flags));
+#if defined(__ANDROID__)
+    /* The graphics library draws on the system's window itself: the platform library must not make an
+     * OpenGL ES surface on it, which a window gets by default on Android and which would keep the
+     * graphics library's own surface from being made. */
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, true);
+#endif
     SDL_Window *window = SDL_CreateWindowWithProperties(props);
     SDL_DestroyProperties(props);
     if (!window) {
@@ -424,6 +573,13 @@ int zp_window_native_handle(ZpWindow *w, ZpNativeHandle *out) {
     out->a = w->metal_view ? SDL_Metal_GetLayer(w->metal_view) : nullptr;
     if (out->a)
         out->kind = ZP_NATIVE_METAL;
+#elif defined(SDL_PLATFORM_ANDROID)
+    /* The system's window, which Android takes away while the program is in the background and gives
+     * anew when it comes back: the handle is that of the present one. */
+    SDL_PropertiesID props = SDL_GetWindowProperties(w->window);
+    out->a = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+    if (out->a)
+        out->kind = ZP_NATIVE_ANDROID;
 #else
     SDL_PropertiesID props = SDL_GetWindowProperties(w->window);
     const char *driver = SDL_GetCurrentVideoDriver();
@@ -630,6 +786,14 @@ void zp_set_window_hold_callback(ZpWindowHoldFn fn, void *user) {
 #endif
 }
 
+void zp_set_surface_callback(ZpSurfaceFn fn, void *user) {
+    SDL_RemoveEventWatch(surface_watch, nullptr);
+    g.surface_fn = fn;
+    g.surface_user = user;
+    if (fn && !SDL_AddEventWatch(surface_watch, nullptr))
+        zlog_write(log_channel(), ZLOG_WARN, "the window's surface is not followed: %s", SDL_GetError());
+}
+
 void zp_set_window_redraw_callback(ZpWindow *w, ZpWindowRedrawFn fn, void *user) {
     SDL_RemoveEventWatch(redraw_watch, nullptr);
     g.redraw_fn = fn;
@@ -647,7 +811,12 @@ int zp_wait_event(uint64_t timeout_ns) {
 }
 
 bool zp_quit_waiting(void) {
+#if !defined(__ANDROID__)
     SDL_PumpEvents();
+#endif
+    /* Not on Android: taking the system's events there is also what lets it take the window's surface away
+     * and hold this thread (zp_set_surface_callback), which may only happen in the program's own turn, not
+     * while a game thread still draws. Android has no close button to look for either. */
     end_window_hold();
     return SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED);
 }
@@ -674,13 +843,13 @@ int zp_poll_event(ZpEvent *out) {
         case SDL_EVENT_DISPLAY_REMOVED: out->type = ZP_EVENT_DISPLAY_CHANGED; return 1;
         case SDL_EVENT_KEY_DOWN:
             out->type = ZP_EVENT_KEY_DOWN;
-            out->a = static_cast<int>(e.key.scancode);
+            out->a = key_scancode(e.key.scancode);
             out->b = e.key.repeat ? 1 : 0;
             out->c = (e.key.mod & SDL_KMOD_ALT) ? 1 : 0;
             return 1;
         case SDL_EVENT_KEY_UP:
             out->type = ZP_EVENT_KEY_UP;
-            out->a = static_cast<int>(e.key.scancode);
+            out->a = key_scancode(e.key.scancode);
             return 1;
         case SDL_EVENT_TEXT_INPUT:
             out->type = ZP_EVENT_TEXT;
@@ -867,8 +1036,20 @@ void zp_wall_clock(ZpDateTime *out) {
 }
 
 int zp_path(int which, char *out, size_t size) {
+#if defined(__ANDROID__)
+    /* The program's own files lie where android_unpack_program_files wrote them. The user's folders
+     * lie in the application's folder of the shared storage (Android/data/<package>/files), which
+     * needs no permission and which a computer reaches over USB, to bring converted game data and to
+     * take saves and logs: the private storage is closed to it. */
+    const std::string exe_dir = android_program_dir();
+    if (g.data_root.empty()) {
+        if (const char *shared = SDL_GetAndroidExternalStoragePath())
+            g.data_root = std::string(shared) + "/";
+    }
+#else
     const char *base = SDL_GetBasePath();
     std::string exe_dir = base ? base : "./";
+#endif
     if (which == ZP_PATH_EXECUTABLE)
         return copy_path(exe_dir, out, size);
 
@@ -928,6 +1109,132 @@ void zp_attach_console(void) {
 #endif
 }
 
+#if defined(__ANDROID__)
+/* Android has no program file to start again: the launcher and a game session are two activities of
+ * the application, each in a process of its own (android/: ZoharActivity and ZoharGameActivity), and
+ * the activity of this process starts the other one with the arguments. A handle holds the number the
+ * activity gave that start. A run without a window (--hidden) has no activity to be in, and is not
+ * started: the launcher's artwork runs are left out on Android. */
+struct ZpProcess {
+    int token;
+};
+
+/* What the activity's programStatus answers while the other one still runs. */
+constexpr int kAndroidRunning = -1000;
+
+ZpProcess *zp_spawn_self_start(const char *const *argv) {
+    int count = 0;
+    for (; argv && argv[count]; count++) {
+        if (!std::strcmp(argv[count], "--hidden"))
+            return nullptr;
+    }
+    JNIEnv *env = nullptr;
+    jobject activity = nullptr;
+    if (!android_activity(&env, &activity))
+        return nullptr;
+    jint token = 0;
+    jclass cls = env->GetObjectClass(activity);
+    jclass string_class = env->FindClass("java/lang/String");
+    jmethodID start = env->GetMethodID(cls, "startProgram", "([Ljava/lang/String;)I");
+    if (start && string_class) {
+        jobjectArray list = env->NewObjectArray(count, string_class, nullptr);
+        for (int i = 0; i < count; i++) {
+            jstring text = env->NewStringUTF(argv[i]);
+            env->SetObjectArrayElement(list, i, text);
+            env->DeleteLocalRef(text);
+        }
+        token = env->CallIntMethod(activity, start, list);
+        env->DeleteLocalRef(list);
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        token = 0;
+    }
+    if (string_class)
+        env->DeleteLocalRef(string_class);
+    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    if (token <= 0) {
+        zlog_write(log_channel(), ZLOG_ERROR, "the activity could not start the program again");
+        return nullptr;
+    }
+    return new ZpProcess{token};
+}
+
+bool zp_process_finished(ZpProcess *process, int *exit_code) {
+    const int status = android_call_int("programStatus", process->token, kAndroidRunning);
+    if (status == kAndroidRunning)
+        return false;
+    if (exit_code)
+        *exit_code = status;
+    return true;
+}
+
+void zp_process_kill(ZpProcess *process) {
+    android_call_int("endProgram", process->token, 0);
+}
+
+void zp_process_lower(ZpProcess *) {
+}
+
+bool zp_on_battery(void) {
+    return SDL_GetPowerInfo(nullptr, nullptr) == SDL_POWERSTATE_ON_BATTERY;
+}
+
+void zp_process_free(ZpProcess *process) {
+    delete process;
+}
+
+/* A session that the launcher's activity started lies above it: when the session's activity ends,
+ * the system shows the launcher's again, and makes it anew when it had to close it meanwhile. */
+static bool g_started_by_program = false;
+
+void zp_parent_watch(void) {
+    g_started_by_program = android_call_int("startedByProgram", 0, 0) != 0;
+}
+
+bool zp_parent_running(void) {
+    return g_started_by_program;
+}
+
+void zp_report_exit_status(int status) {
+    android_call_int("reportExitStatus", status, 0);
+}
+
+void zp_touch_controls_menu(bool open) {
+    android_call_int("menuState", open ? 1 : 0, 0);
+}
+
+void zp_perf_monitor(int fps_tenths, int cpu_percent, int gpu_hundredths_ms, int memory_mib) {
+    JNIEnv *env = nullptr;
+    jobject activity = nullptr;
+    if (!android_activity(&env, &activity))
+        return;
+    jclass cls = env->GetObjectClass(activity);
+    if (jmethodID id = env->GetMethodID(cls, "perfStats", "(IIII)V"))
+        env->CallVoidMethod(activity, id, static_cast<jint>(fps_tenths), static_cast<jint>(cpu_percent),
+                            static_cast<jint>(gpu_hundredths_ms), static_cast<jint>(memory_mib));
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
+    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+}
+
+int zp_spawn_self(const char *const *argv, int *exit_code) {
+    ZpProcess *process = zp_spawn_self_start(argv);
+    if (!process)
+        return Z_ERROR_IO;
+    int code = -1;
+    while (!zp_process_finished(process, &code)) {
+        SDL_PumpEvents();
+        SDL_Delay(50);
+    }
+    zp_process_free(process);
+    if (exit_code)
+        *exit_code = code;
+    return Z_OK;
+}
+#else
 ZpProcess *zp_spawn_self_start(const char *const *argv) {
     const char *base = SDL_GetBasePath();
     if (!base)
@@ -1078,6 +1385,16 @@ int zp_spawn_self(const char *const *argv, int *exit_code) {
         *exit_code = code;
     return Z_OK;
 }
+
+void zp_report_exit_status(int) {
+}
+
+void zp_touch_controls_menu(bool) {
+}
+
+void zp_perf_monitor(int, int, int, int) {
+}
+#endif
 
 namespace {
 struct DialogRequest {

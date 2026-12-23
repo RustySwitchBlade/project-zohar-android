@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 namespace {
 
 constexpr int kMaxChannels = 64;
@@ -59,8 +63,18 @@ const char *level_name(int level) {
 }
 
 void console_sink(void *, int channel, int level, const char *text) {
+#ifdef __ANDROID__
+    /* Android shows no terminal: the lines go to the system's log under the tag zohar
+     * (adb logcat -s zohar). */
+    const int priority = level >= ZLOG_ERROR  ? ANDROID_LOG_ERROR
+                         : level == ZLOG_WARN ? ANDROID_LOG_WARN
+                         : level == ZLOG_INFO ? ANDROID_LOG_INFO
+                                              : ANDROID_LOG_DEBUG;
+    __android_log_print(priority, "zohar", "%s: %s", zlog_channel_name(channel), text);
+#else
     std::fprintf(level >= ZLOG_WARN ? stderr : stdout, "[%s] %s: %s\n", level_name(level), zlog_channel_name(channel),
                  text);
+#endif
 }
 
 void file_sink(void *user, int channel, int level, const char *text) {

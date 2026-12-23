@@ -1464,9 +1464,14 @@ int start_session(Launcher *l, const ZGameModule *game, bool wait) {
         l->session = zp_spawn_self_start(argv.data());
         l->session_ns = zp_time_ns();
         l->hide_for_game = false;
+#if !defined(__ANDROID__)
+        /* Not on Android: the game's activity covers the launcher, whose surface the system takes away
+         * (surface_changed) and whose thread it holds until the game has ended. A hide would only be
+         * carried out then, over the picture the launcher has just got back. */
         for (size_t i = 0; l->session && !l->args.hidden && i < l->data.size(); i++)
             if (app_games()[i] == game)
                 l->hide_for_game = l->data[i].every_disc();
+#endif
         return l->session ? Z_EXIT_QUIT : Z_EXIT_ERROR;
     }
     if (zp_spawn_self(argv.data(), &exit_code) != Z_OK)
@@ -2316,6 +2321,26 @@ void redraw_held(void *user) {
     zr_context_finish(l->render);
 }
 
+/* zp_set_surface_callback: Android takes the window's surface away while the launcher is not in front (also
+ * while a game it started plays, whose activity lies over it) and holds this thread until it is back. The
+ * launcher lets go of the surface and takes the window's new one afterwards. Without a device (hidden for a
+ * game) there is nothing to do: the device that session_ended makes takes the window's surface of then. */
+void surface_changed(void *user, bool present) {
+    Launcher *l = static_cast<Launcher *>(user);
+    if (!l->render)
+        return;
+    if (!present) {
+        zr_context_set_window(l->render, nullptr, 0, 0);
+        return;
+    }
+    ZpNativeHandle native = {};
+    int w = 0, h = 0;
+    zp_window_get_drawable(l->window, &w, &h, nullptr);
+    if (zp_window_native_handle(l->window, &native) != Z_OK || !zr_context_set_window(l->render, &native, w, h))
+        zlog_write(l->log, ZLOG_ERROR, "the window's surface did not come back");
+    l->width = l->height = 0; /* the next frame lays the screen out again */
+}
+
 /* The program control Window mode, and Alt+Enter: the launcher's full screen on or off. A press that is being
  * captured for a binding is not one. */
 bool switch_fullscreen(void *user, bool down) {
@@ -2612,6 +2637,7 @@ int app_run_launcher(const AppArgs &args) {
     l.width = w;
     l.height = h;
     zp_set_window_redraw_callback(l.window, redraw_held, &l);
+    zp_set_surface_callback(surface_changed, &l);
 
     int status = l.quit ? Z_EXIT_ERROR : Z_EXIT_QUIT;
     /* The launcher draws when something can have changed: for the first second, after an event
@@ -2741,6 +2767,7 @@ int app_run_launcher(const AppArgs &args) {
         }
     }
     zp_set_window_redraw_callback(nullptr, nullptr, nullptr);
+    zp_set_surface_callback(nullptr, nullptr);
     if (args.launcher_frames > 0 && l.render && zr_gpu_error_count(zr_context_gpu(l.render)) != 0)
         status = Z_EXIT_ERROR;
     l.conversion.cancel.store(true);

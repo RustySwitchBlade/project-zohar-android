@@ -226,7 +226,12 @@ void stats_clear(PerfStats *s) {
 void stats_turn(PerfStats *s) {
     /* The figures are gathered for the log line (--stats-every) and for the Performance panel
      * while the debug panels are shown, which takes a period of one second without the line. */
+#if defined(__ANDROID__)
+    /* The monitor on the screen (zp_perf_monitor) takes the figures every second, as the panel does. */
+    const bool panel = true;
+#else
     const bool panel = s->overlay && zdbg_overlay_visible(s->overlay);
+#endif
     if (!s->stats_log && !panel && !s->bench) {
         zr_gpu_set_pass_timing(0);
         if (s->stats_start_ns)
@@ -554,6 +559,9 @@ void stats_turn(PerfStats *s) {
                 row("perf.row.game", state_text, "perf.tip.game", ZDBG_STATE_PLAIN);
         }
     }
+    zp_perf_monitor(static_cast<int>(static_cast<double>(pictures) * 1e10 / static_cast<double>(now - s->stats_start_ns)),
+                    static_cast<int>(cpu_share * 100.0), static_cast<int>(timed_all_ms * 100.0),
+                    static_cast<int>(resident_kib() / 1024));
     if (s->stats_log)
         zlog_write(
             s->log, ZLOG_INFO,

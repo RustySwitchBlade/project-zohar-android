@@ -1,0 +1,75 @@
+plugins {
+    id 'com.android.application'
+}
+
+// The Java part of the platform library, from the source the CMake build fetched at its pinned
+// commit: the Java part and the native library must be of the same version.
+def sdlJavaDir = project.findProperty('zoharSdlJavaDir') ?:
+        "${rootDir}/../build/android-arm64/_deps/sdl3-src/android-project/app/src/main/java"
+
+android {
+    namespace 'io.github.projectzohar.android'
+    compileSdk 36
+    buildToolsVersion '35.0.0'
+    ndkVersion '27.2.12479018'
+
+    defaultConfig {
+        applicationId 'io.github.projectzohar.android'
+        // Android 10: the first version whose devices all have the Vulkan 1.1 the graphics library asks for.
+        minSdk 29
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.1-android1'
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    signingConfigs {
+        debug {
+            // One key for every machine that builds this package, so that a build of one installs over
+            // a build of another and keeps the data on the device. Without the file: the machine's own.
+            def shared = rootProject.file('zohar-debug.keystore')
+            if (shared.exists()) {
+                storeFile shared
+                storePassword 'android'
+                keyAlias 'androiddebugkey'
+                keyPassword 'android'
+            }
+        }
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs += sdlJavaDir
+            // libmain.so and libSDL3.so, put there by android/build.ps1.
+            jniLibs.srcDirs = ['src/main/jniLibs']
+        }
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+            jniDebuggable true
+        }
+        release {
+            minifyEnabled false
+            // A build for one's own device: signed with the debug key of this machine.
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+
+    androidResources {
+        // The project packs are compressed already.
+        noCompress 'zpk'
+    }
+
+    lint {
+        abortOnError false
+    }
+}

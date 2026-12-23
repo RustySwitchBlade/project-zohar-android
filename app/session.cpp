@@ -703,6 +703,35 @@ void window_held(void *user, bool held) {
     zlog_write(s->log, ZLOG_INFO, "the game goes on");
 }
 
+/* zp_set_surface_callback: Android takes the window's surface away while the program is not in front,
+ * and holds this thread until it is back. The renderer lets go of the surface before it goes and takes
+ * the window's new one afterwards. In between the game stands still as during a hold of the window:
+ * the sound outputs stop and, afterwards, the frame clock forgets the time. */
+void surface_changed(void *user, bool present) {
+    Session *s = static_cast<Session *>(user);
+    if (!s->render)
+        return;
+    if (!present) {
+        zlog_write(s->log, ZLOG_INFO, "the program leaves the front: the game pauses and lets go of the window's surface");
+        if (!s->pause_loop)
+            za_dev_pause_outputs(true);
+        detectors_pause(true, "paused while the program is not in front");
+        zr_context_set_window(s->render, nullptr, 0, 0);
+        return;
+    }
+    ZpNativeHandle native = {};
+    int width = 0, height = 0;
+    zp_window_get_drawable(s->window, &width, &height, nullptr);
+    if (zp_window_native_handle(s->window, &native) != Z_OK ||
+        !zr_context_set_window(s->render, &native, width, height))
+        zlog_write(s->log, ZLOG_ERROR, "the window's surface did not come back: the game goes on without a picture");
+    if (!s->pause_loop)
+        za_dev_pause_outputs(false);
+    detectors_pause(false, nullptr);
+    zrt_clock_restart();
+    zlog_write(s->log, ZLOG_INFO, "the program is in front again: the game goes on");
+}
+
 /* Tells the overlay where the game picture is in the window, for the world layers. */
 void set_picture_rect(Session *s) {
     int x = 0, y = 0, width = 0, height = 0;
@@ -800,6 +829,58 @@ bool save_anywhere_on(void *user) {
 ZcfgOption *g_quick_heal = nullptr;
 ZcfgOption *g_quick_heal_priority = nullptr;
 ZcfgOption *g_quick_heal_notice = nullptr;
+
+/* The cheats of the settings (Gameplay -> Cheats). Each is the game's own tester action, asked for again
+ * about once a second while its setting is on: the party restored as a save point restores it, the money
+ * set to the game's cap. A game without the action answers that it has none, which is ignored. */
+ZcfgOption *g_cheat_health = nullptr;
+ZcfgOption *g_cheat_money = nullptr;
+ZcfgOption *g_cheat_points = nullptr;
+ZcfgOption *g_cheat_level = nullptr;
+ZcfgOption *g_cheat_items = nullptr;
+const char *g_cheat_game = "";
+
+void cheats_turn() {
+    static uint64_t last_ns = 0;
+    static int next_item = 0; /* the next item to give, 0 while the items' cheat rests */
+    static bool items_were_on = false;
+    const auto on = [](ZcfgOption *o) { return o && zcfg_get_bool(o); };
+    const bool health = on(g_cheat_health), money = on(g_cheat_money), points = on(g_cheat_points),
+               level = on(g_cheat_level), items = on(g_cheat_items);
+    if (items && !items_were_on)
+        next_item = 1;
+    if (!items)
+        next_item = 0;
+    items_were_on = items;
+    if (!health && !money && !points && !level && next_item == 0)
+        return;
+    const uint64_t now = zp_time_ns();
+    if (now - last_ns < 1000000000ull)
+        return;
+    last_ns = now;
+    const std::string game = g_cheat_game;
+    char error[256];
+    const auto ask = [&](const std::string &line) {
+        zdbg_action_submit((game + line).c_str(), ZDBG_FROM_COMMAND_LINE, error, sizeof(error));
+    };
+    if (health)
+        ask(".recover");
+    if (money)
+        ask(".money amount=999999999");
+    /* The characters by their numbers, the first seven: the party's own. One that is not there yet is refused. */
+    for (int character = 1; character <= 7; character++) {
+        if (points)
+            ask(".points character=" + std::to_string(character) + " tech=9999 ether=9999 skill=9999");
+        if (level)
+            ask(".level character=" + std::to_string(character) + " level=99");
+    }
+    /* The items a few at a time, so that no turn waits on them: every number of the list is tried, and
+     * the game refuses the numbers that name nothing. */
+    for (int n = 0; next_item != 0 && n < 24; n++) {
+        ask(".give_item category=item id=" + std::to_string(next_item) + " count=99");
+        next_item = next_item < 255 ? next_item + 1 : 0;
+    }
+}
 bool quick_heal_on(void *user) {
     (void)user;
     return g_quick_heal && zcfg_get_bool(g_quick_heal);
@@ -899,6 +980,16 @@ bool service(void *user) {
         set_overlay(s);
     }
     perf_stats_turn(s->stats);
+    cheats_turn();
+    {
+        /* The gamepad on the screen makes way for the settings while they are open. */
+        static bool menu_shown = false;
+        const bool menu_open = game_menu_is_open(s->menu);
+        if (menu_open != menu_shown) {
+            menu_shown = menu_open;
+            zp_touch_controls_menu(menu_open);
+        }
+    }
     debug_turn(s->debug, s->step || s->replay, s->unfocused, game_menu_is_open(s->menu));
     if (s->game_autosave)
         autosave_turn(s->game_autosave);
@@ -1553,6 +1644,8 @@ int app_run_session(const AppArgs &args) {
     /* A deterministic run follows no wall time, so a hold of the window changes nothing in it. */
     if (s.follow_window && !s.step && !s.replay)
         zp_set_window_hold_callback(window_held, &s);
+    if (s.window)
+        zp_set_surface_callback(surface_changed, &s);
     /* From here on every change of a setting is written at once, so that a crash loses none. The
      * command line's settings are held for the run and do not reach the file (display.h). */
     s.autosave = settings_autosave_start(settings, settings_path);
@@ -1592,6 +1685,12 @@ int app_run_session(const AppArgs &args) {
     g_quick_heal = field_options.quick_heal;
     g_quick_heal_priority = field_options.quick_heal_priority;
     g_quick_heal_notice = field_options.quick_heal_notice;
+    g_cheat_health = field_options.cheat_health;
+    g_cheat_money = field_options.cheat_money;
+    g_cheat_points = field_options.cheat_points;
+    g_cheat_level = field_options.cheat_level;
+    g_cheat_items = field_options.cheat_items;
+    g_cheat_game = game->id;
     run.quick_heal_on = quick_heal_on;
     run.quick_heal_priority = quick_heal_priority;
     run.quick_heal_notice = quick_heal_notice;
@@ -1662,6 +1761,7 @@ int app_run_session(const AppArgs &args) {
     s.disc_packs = nullptr;
     display_stop(s.display);
     zp_set_window_hold_callback(nullptr, nullptr);
+    zp_set_surface_callback(nullptr, nullptr);
     audio_stop(s.audio);
     input_stop(input);
     display_restore_overrides(&overridden);

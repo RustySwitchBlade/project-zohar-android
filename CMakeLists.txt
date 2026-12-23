@@ -79,6 +79,10 @@ if(NOT MSVC)
 endif()
 if(APPLE)
     add_link_options(-Wl,-dead_strip)
+elseif(ANDROID)
+    # The program is a shared library here. Its references to its own functions and data are bound
+    # inside it, as in a program: a name the game code shares with a system library stays the game's.
+    add_link_options(-Wl,--gc-sections -Wl,-Bsymbolic)
 elseif(WIN32)
     add_link_options(LINKER:/OPT:REF LINKER:/OPT:NOICF)
 else()
@@ -129,6 +133,12 @@ add_subdirectory(engine)
 add_subdirectory(games)
 add_subdirectory(app/strings)
 add_subdirectory(app)
+# Android: the program is a shared library that the activity loads (android/). The tools and the tests
+# are programs of the build machine, which a build for another processor cannot run: the project data
+# packs come from a build for this machine (android/README.md).
+if(ANDROID)
+    return()
+endif()
 add_subdirectory(tools)
 # The release archive needs the program, which a build without the game libraries does not make.
 if(TARGET zohar)

@@ -25,6 +25,12 @@
 #include <cstdlib>
 #include <cstring>
 
+#ifdef __ANDROID__
+/* On Android the program is the library libmain.so, and the activity of the platform library's Java
+ * part calls its main under the name SDL_main, which this header gives it. */
+#include <SDL3/SDL_main.h>
+#endif
+
 const std::vector<const ZGameModule *> &app_games() {
     static const std::vector<const ZGameModule *> games = {&x1_game_module, &x2_game_module, &x3_game_module};
     return games;
@@ -365,5 +371,7 @@ int main(int argc, char **argv) {
         } else
             std::fprintf(stderr, "unknown option '%s' is ignored, see --help\n", argv[i]);
     }
-    return args.game.empty() ? app_run_launcher(args) : app_run_session(args);
+    const int status = args.game.empty() ? app_run_launcher(args) : app_run_session(args);
+    zp_report_exit_status(status);
+    return status;
 }

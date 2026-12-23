@@ -307,6 +307,10 @@ void zr_context_resize(ZrContext *c, int window_width, int window_height);
 /* The same without showing the last picture again at the new size, for a caller that submits a frame for
  * that size at once. */
 void zr_context_resize_quietly(ZrContext *c, int window_width, int window_height);
+/* Lets go of the window's surface (window null), or takes the surface of a window in its place, where the
+ * system takes a window's surface away and gives it another (zp_set_surface_callback, zr_gpu_set_window).
+ * Waits for the submitted frames first, as zr_context_resize does. */
+bool zr_context_set_window(ZrContext *c, const ZpNativeHandle *window, int window_width, int window_height);
 void zr_context_set_present(ZrContext *c, const ZrPresentOptions *options);
 /* Sets the HDR / wide-color presentation mode (ZR_HDR_), whether the window's display has HDR
  * enabled, and the SDR paper-white reference luminance in nits (80..480). Applies at the next

@@ -12,4 +12,9 @@ void field_register_options(ZcfgRegistry *r, FieldOptions *out) {
     out->quick_heal = zcfg_register_bool(r, "field.quick_heal", false, &now);
     out->quick_heal_priority = zcfg_register_enum(r, "field.quick_heal_priority", 0, kQuickHealPriority, 2, &now);
     out->quick_heal_notice = zcfg_register_bool(r, "field.quick_heal_notice", true, &now);
+    out->cheat_health = zcfg_register_bool(r, "cheat.health", false, &now);
+    out->cheat_money = zcfg_register_bool(r, "cheat.money", false, &now);
+    out->cheat_points = zcfg_register_bool(r, "cheat.points", false, &now);
+    out->cheat_level = zcfg_register_bool(r, "cheat.level", false, &now);
+    out->cheat_items = zcfg_register_bool(r, "cheat.items", false, &now);
 }

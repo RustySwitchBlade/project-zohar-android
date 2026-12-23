@@ -9,13 +9,21 @@ if(ZOHAR_SYSTEM_SDL)
 endif()
 if(NOT SDL3_FOUND)
     message(STATUS "zohar: building SDL 3 from the pinned source")
-    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    if(ANDROID)
+        # The activity of SDL's Java part loads libSDL3.so by name before the program's own library, and
+        # its video driver for Android is written against EGL (the window itself gets no EGL surface:
+        # zp_init asks for an external context).
+        set(SDL_SHARED ON CACHE BOOL "" FORCE)
+        set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+    else()
+        set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+        set(SDL_STATIC ON CACHE BOOL "" FORCE)
+        # The program draws through wgpu-native only: SDL makes the window and takes its input, with no
+        # OpenGL or OpenGL ES context of its own.
+        set(SDL_OPENGL OFF CACHE BOOL "" FORCE)
+        set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+    endif()
     set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
-    # The program draws through wgpu-native only: SDL makes the window and takes its input, with no
-    # OpenGL or OpenGL ES context of its own.
-    set(SDL_OPENGL OFF CACHE BOOL "" FORCE)
-    set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
     # The direct display output of SDL (no desktop) draws through OpenGL ES only; the program needs a desktop's window.
     set(SDL_KMSDRM OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(SDL3
@@ -27,7 +35,13 @@ endif()
 
 # ---- wgpu-native (prebuilt, fetched by hash) ------------------------------
 set(ZOHAR_WGPU_VERSION "v29.0.1.1")
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+if(ANDROID AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+    set(_wgpu_asset "wgpu-android-aarch64-release")
+    set(_wgpu_hash "721741f1b05a20c1738166bedf7a5efb2ba4b382da689526d3fc33de22bdd573")
+elseif(ANDROID AND CMAKE_ANDROID_ARCH_ABI STREQUAL "x86_64")
+    set(_wgpu_asset "wgpu-android-x86_64-release")
+    set(_wgpu_hash "ef16fc0644bf0e308a39ac4516742da8e22d8c201d3a542cc5baf533d272c491")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     set(_wgpu_asset "wgpu-linux-x86_64-release")
     set(_wgpu_hash "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
@@ -80,6 +94,10 @@ else()
     set_target_properties(zohar_wgpu PROPERTIES IMPORTED_LOCATION "${_wgpu_dir}/lib/libwgpu_native.a")
     if(APPLE)
         target_link_libraries(zohar_wgpu INTERFACE "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreFoundation")
+    elseif(ANDROID)
+        # The window of Android (ANativeWindow) and the system log, which the library's runtime writes to.
+        # Android has its threads in the C library.
+        target_link_libraries(zohar_wgpu INTERFACE m dl log android)
     else()
         target_link_libraries(zohar_wgpu INTERFACE m dl pthread)
     endif()

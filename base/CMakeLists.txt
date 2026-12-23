@@ -42,6 +42,7 @@ add_library(zohar_base STATIC
     services/video/zv_export.cpp
     render/gpu/zr_gpu.cpp
     render/gpu/zr_gpu_styled.cpp
+    render/gpu/zr_wgsl_handles.cpp
     render/services/zr_contact.cpp
     render/services/zr_effects.cpp
     render/services/zr_frame.cpp

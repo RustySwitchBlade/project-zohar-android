@@ -31,9 +31,19 @@
 !/third_party/**
 !/tools/
 !/tools/**
+!/android/
+!/android/**
 
 # Never tracked
 plan/
+# The Android package: what the build makes or puts there (android/build.ps1).
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/zohar-debug.keystore
+/android/app/src/main/jniLibs/
+/android/app/src/main/assets/
 /build/
 out/
 third_party/_cache/

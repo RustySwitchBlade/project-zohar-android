@@ -1,5 +1,12 @@
 # Project Zohar
 
+> **This is an unofficial Android fork.** It adds an Android (arm64) version to [Project Zohar](https://github.com/OpokXeno/project-zohar), a PC port. The original project supports PC only, so please don't report Android problems there.
+>
+> - Work in progress, based on version 0.1.1 of the original. What works, what doesn't and how to build it: [android/README.md](android/README.md).
+> - As in the original, **no game data is included**. You need your own disc, converted on a computer first.
+>
+> Everything below is the original project's README and describes the PC version.
+
 Project Zohar is an unofficial PC port of the decompiled code of the *Xenosaga* trilogy for the PlayStation 2.
 
 > **No game data is included in this repository or in any release.** You need your own legally obtained copy of the games. Project Zohar is an independent project and is not affiliated with the games' developers or publishers.

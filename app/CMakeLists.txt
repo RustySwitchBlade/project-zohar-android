@@ -39,7 +39,15 @@ endif()
 if(NOT TARGET zohar_x1_main)
     return()
 endif()
-add_executable(zohar
+# On Android the program is the shared library libmain.so, which the activity of SDL's Java part loads
+# and whose SDL_main it calls (android/).
+if(ANDROID)
+    add_library(zohar SHARED)
+    set_target_properties(zohar PROPERTIES OUTPUT_NAME main)
+else()
+    add_executable(zohar)
+endif()
+target_sources(zohar PRIVATE
     main.cpp
     session.cpp
     debug/camera_shots.cpp

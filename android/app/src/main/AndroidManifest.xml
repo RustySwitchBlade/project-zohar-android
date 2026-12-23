@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    android:installLocation="auto">
+
+    <!-- The program draws through Vulkan only. -->
+    <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="true" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
+
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-feature android:name="android.hardware.type.pc" android:required="false" />
+
+    <!-- Gamepad rumble. The program has no network code and asks for no network permission. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- allowNativeHeapPointerTagging: the game code is that of a 32-bit console, carried to 64 bits.
+         Android puts a tag in the top byte of the addresses of its C library's allocator, which code
+         that looks at the bits of an address must not meet.
+         allowBackup: the converted game data is many gigabytes and can be made again from the disc. -->
+    <application
+        android:label="@string/app_name"
+        android:icon="@android:drawable/sym_def_app_icon"
+        android:allowBackup="false"
+        android:appCategory="game"
+        android:isGame="true"
+        android:theme="@style/ZoharTheme"
+        android:enableOnBackInvokedCallback="false"
+        android:allowNativeHeapPointerTagging="false"
+        android:hardwareAccelerated="true">
+
+        <!-- The launcher, or one game session when it is started with arguments (android/README.md). -->
+        <activity
+            android:name=".ZoharActivity"
+            android:label="@string/app_name"
+            android:alwaysRetainTaskState="true"
+            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:screenOrientation="sensorLandscape"
+            android:preferMinimalPostProcessing="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+        </activity>
+
+        <!-- A game session that the launcher starts, in a process of its own as on the other systems:
+             the game's code counts on starting in a fresh process. -->
+        <activity
+            android:name=".ZoharGameActivity"
+            android:label="@string/app_name"
+            android:process=":game"
+            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:screenOrientation="sensorLandscape"
+            android:preferMinimalPostProcessing="true"
+            android:exported="false" />
+    </application>
+</manifest>

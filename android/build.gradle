@@ -1,0 +1,6 @@
+// The package of Project Zohar for Android. The native code is built by CMake outside Gradle
+// (android/build.ps1), which then puts the libraries and the program's files where this project
+// takes them from: Gradle only compiles the Java part and packs the application.
+plugins {
+    id 'com.android.application' version '8.7.3' apply false
+}

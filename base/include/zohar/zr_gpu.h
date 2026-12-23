@@ -637,6 +637,11 @@ void zr_gpu_get_info(ZrGpuDevice *d, ZrGpuInfo *out);
 /* Number of errors the graphics library reported since creation. */
 uint64_t zr_gpu_error_count(ZrGpuDevice *d);
 void zr_gpu_resize(ZrGpuDevice *d, int width, int height);
+/* Lets go of the window's surface (native_window null), or takes the surface of a window in the place of
+ * the one it had, for a system that takes a window's surface away and gives it another (Android,
+ * zp_set_surface_callback). Without a surface the device draws and shows nothing, as without a window.
+ * Returns false when the new surface could not be made. */
+bool zr_gpu_set_window(ZrGpuDevice *d, const ZpNativeHandle *native_window, int width, int height);
 void zr_gpu_set_vsync(ZrGpuDevice *d, bool enabled);
 /* Chooses the present mode for a ZR_VSYNC_ choice (zr_gpu_present_mode_choose) and sets up the
  * window's surface again with it. The device stays. */
