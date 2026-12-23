@@ -7,6 +7,16 @@ plugins {
 def sdlJavaDir = project.findProperty('zoharSdlJavaDir') ?:
         "${rootDir}/../build/android-arm64/_deps/sdl3-src/android-project/app/src/main/java"
 
+// The license texts of the program and of the components in it, as the archives for a computer carry
+// them: LICENSE.txt and licenses/ among the package's assets.
+def licenseDir = layout.buildDirectory.dir('generated/licenses')
+def licenseTexts = tasks.register('licenseTexts', Sync) {
+    from("${rootDir}/../LICENSE") { rename { 'LICENSE.txt' } }
+    from("${rootDir}/../licenses") { into 'licenses' }
+    into licenseDir
+}
+tasks.matching { it.name == 'preBuild' }.configureEach { dependsOn licenseTexts }
+
 android {
     namespace 'io.github.projectzohar.android'
     compileSdk 36
@@ -42,6 +52,7 @@ android {
     sourceSets {
         main {
             java.srcDirs += sdlJavaDir
+            assets.srcDirs += licenseDir.get().asFile
             // libmain.so and libSDL3.so, put there by android/build.ps1.
             jniLibs.srcDirs = ['src/main/jniLibs']
         }

@@ -59,7 +59,7 @@ adb logcat -s zohar SDL
 
 ## What works and what does not
 
-- Built and packaged: the whole program for arm64 with all three game modules (`libmain.so`, about 33 MB without debug information), SDL, the Java part and the program's files. The package is about 34 MB.
+- Built and packaged: the whole program for arm64 with all three game modules (`libmain.so`, about 33 MB without debug information), SDL, the Java part and the program's files. The package is about 35 MB. The license texts are in it too (`assets/LICENSE.txt` and `assets/licenses/`).
 - Written but untested: the launcher starting a session as a second activity and taking its status back, the back gesture as Escape, the system log, and leaving the application and coming back (the renderer lets go of the window's surface and takes the new one, `zp_set_surface_callback`).
 - Runs on a Pixel 8 Pro (Android 17, Mali-G715): the launcher, and Episode I to its title screen at the game's 30 pictures a second.
 - Touch controls in a game session (`TouchControls.java`, `ZoharPadBridge.java`): a directional pad, two sticks, face buttons, shoulders and triggers, Select and Start, which the program sees as a gamepad, and a small Zohar at the top that opens the settings over the game (Escape). While the settings are open the pad makes way and touches act as a pointer. No L3/R3, no way to move or resize the controls yet.

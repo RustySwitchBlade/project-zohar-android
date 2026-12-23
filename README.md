@@ -3,6 +3,7 @@
 > **This is an unofficial Android fork.** It adds an Android (arm64) version to [Project Zohar](https://github.com/OpokXeno/project-zohar), a PC port. The original project supports PC only, so please don't report Android problems there.
 >
 > - Work in progress, based on version 0.1.1 of the original. What works, what doesn't and how to build it: [android/README.md](android/README.md).
+> - Early test versions of the app are under [Releases](https://github.com/kikataylorbrown-lgtm/project-zohar-android/releases).
 > - As in the original, **no game data is included**. You need your own disc, converted on a computer first.
 >
 > Everything below is the original project's README and describes the PC version.
