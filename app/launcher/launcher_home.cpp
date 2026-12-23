@@ -110,6 +110,13 @@ const FontFile kFonts[] = {
 };
 
 const char *const kMenuIds[] = {"play", "settings", "mods", "achievements", "quit"};
+/* On Android the package has neither the achievements module nor the permission to use the network: the place of the
+ * achievements in the menus is that of the screen that reports a problem (zp_report_problem). */
+#if defined(__ANDROID__)
+const char kFourthItem[] = "launcher.report.menu";
+#else
+const char kFourthItem[] = "settings.group.achievements";
+#endif
 
 } // namespace
 
@@ -963,12 +970,6 @@ LauncherHome *home_create(ZrGpuDevice *gpu, int width, int height, int log, bool
     h->ui = ui;
     h->context = context;
     h->document = document;
-#if defined(__ANDROID__)
-    /* The package has neither the achievements module nor the permission to use the network. */
-    for (const char *id : {"achievements", "achievements-row"})
-        if (Rml::Element *item = document->GetElementById(id))
-            item->SetProperty("display", "none");
-#endif
     h->log = log;
     h->codes = read_codes();
     h->in_game = in_game;
@@ -1087,6 +1088,10 @@ void home_reload_settings(LauncherHome *h) {
 
 /* The Achievements screen: a tab for each game's list, then its settings. */
 static void home_show_achievements(LauncherHome *h) {
+#if defined(__ANDROID__)
+    zp_report_problem();
+    return;
+#endif
     home_show_settings(h, settings_rows_achievements());
 }
 
@@ -1334,7 +1339,7 @@ void home_update(LauncherHome *h, const std::vector<HomeEpisode> &episodes, cons
     set_text(h->document, "play-text", ui_text("launcher.play"));
     set_text(h->document, "settings-text", ui_text("launcher.settings"));
     set_text(h->document, "mods-text", ui_text("launcher.mods"));
-    set_text(h->document, "achievements-text", ui_text("settings.group.achievements"));
+    set_text(h->document, "achievements-text", ui_text(kFourthItem));
     set_text(h->document, "quit-text", ui_text("launcher.quit"));
     const bool swap_confirm = launcher_swap_confirm(h);
     set_text(h->document, "prompt-episode", ui_text("launcher.home.change_episode"));
@@ -1382,7 +1387,7 @@ void home_update(LauncherHome *h, const std::vector<HomeEpisode> &episodes, cons
                 set_text(h->document, "live-done", ui_text("launcher.game.done"));
             }
             set_text(h->document, "quit-row-text", ui_text("launcher.quit"));
-            set_text(h->document, "achievements-row-text", ui_text("settings.group.achievements"));
+            set_text(h->document, "achievements-row-text", ui_text(kFourthItem));
         }
     } else if (h->screen == SCREEN_MODS) {
         set_key(h->document, "move-key", select_key(h->pad_family, swap_confirm));

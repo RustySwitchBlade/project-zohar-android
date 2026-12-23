@@ -44,6 +44,8 @@ public class ZoharActivity extends SDLActivity {
     private TouchControls mTouchControls;
     /** The game's process was seen since the last start: once it is gone, the game has ended. */
     private boolean mSeenGame;
+    /** This is a game session, not the launcher. */
+    private boolean mGame;
 
     @Override
     protected String[] getLibraries() {
@@ -64,12 +66,15 @@ public class ZoharActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // Before the native libraries load, which is a place to crash of its own.
+        CrashWatch.keepJavaCrashes(this);
         super.onCreate(savedInstanceState);
         boolean game = false;
         for (String arg : getArguments()) {
             if ("--game".equals(arg))
                 game = true;
         }
+        mGame = game;
         if (game && mLayout != null) {
             mTouchControls = new TouchControls(this);
             mLayout.addView(mTouchControls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -92,6 +97,53 @@ public class ZoharActivity extends SDLActivity {
             if (mTouchControls != null)
                 mTouchControls.setFigures(fpsTenths / 10f, cpuPercent, gpuHundredthsMs / 100f, memoryMib);
         });
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (mGame)
+            CrashWatch.gameRuns(this, true);
+    }
+
+    @Override
+    protected void onStop() {
+        // In the background the system may end the game to make room, which is no crash.
+        if (mGame)
+            CrashWatch.gameRuns(this, false);
+        super.onStop();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // After a game that crashed the launcher comes to the front, before the system has written down why it ended.
+        if (!mGame)
+            getWindow().getDecorView().postDelayed(this::askAboutCrash, 1500);
+    }
+
+    /** Asks once about each end of the program that nobody asked for. */
+    private void askAboutCrash() {
+        if (isFinishing() || isDestroyed() || !CrashWatch.look(this, !gameProcessRuns()))
+            return;
+        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(R.string.crash_title).setMessage(R.string.crash_text)
+                .setPositiveButton(R.string.crash_report, (dialog, which) -> openReport(true))
+                .setNegativeButton(R.string.crash_not_now, null).show();
+    }
+
+    private void openReport(boolean crash) {
+        startActivity(new Intent(this, ReportActivity.class).putExtra(ReportActivity.EXTRA_CRASH, crash));
+    }
+
+    /** Called by the native code: the screen that reports a problem, over the program. */
+    public int reportProblem(int unused) {
+        runOnUiThread(() -> openReport(false));
+        return 1;
+    }
+
+    /** Called by the native code, for the play log: the heat and the battery in a few words. */
+    public String deviceState() {
+        return DeviceInfo.state(this);
     }
 
     @Override

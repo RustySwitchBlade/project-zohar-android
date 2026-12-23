@@ -1099,6 +1099,9 @@
 "overlay.watch.help" = "Cifras que el programa y el juego vigilan, con el límite del juego original donde lo tenía. El amarillo merece una mirada, el rojo está mal."
 "overlay.watch.none" = "Todavía no se vigila nada."
 "overlay.watch.highest" = "máximo {1}"
+"settings.debug.play_log.label" = "Registro de juego"
+"settings.debug.play_log" = "Escribe en el registro cada medio minuto la velocidad, la carga, en qué parte del juego estás y, en un teléfono, el calor y la batería, y una línea por cada parón largo. Ayuda a encontrar la causa de un problema que comuniques.\nEl registro se queda en este dispositivo hasta que lo envíes."
+"launcher.report.menu" = "Informar de un problema"
 "settings.debug.tester_tools.label" = "Herramientas de prueba"
 "settings.debug.tester_tools" = "Herramientas de la capa de depuración (F1) que cambian el juego: viajar, empezar batallas, cambiar el grupo, objetos, dinero o marcas de la historia.\nSon para pruebas y pueden estropear una partida."
 

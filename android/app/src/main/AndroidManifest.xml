@@ -47,6 +47,7 @@
             <intent-filter>
                 <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
             </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>
 
         <!-- A game session that the launcher starts, in a process of its own as on the other systems:
@@ -58,6 +59,16 @@
             android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
             android:screenOrientation="sensorLandscape"
             android:preferMinimalPostProcessing="true"
+            android:exported="false" />
+
+        <!-- Reports a problem on the project's page on GitHub, through the browser. In a process of its own: it has to
+             open when the program cannot start. -->
+        <activity
+            android:name=".ReportActivity"
+            android:label="@string/report_title"
+            android:process=":report"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:windowSoftInputMode="adjustResize"
             android:exported="false" />
     </application>
 </manifest>

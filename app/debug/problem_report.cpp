@@ -24,6 +24,12 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/utsname.h>
 #endif
+#if defined(__ANDROID__)
+#include <ctime>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define STB_IMAGE_WRITE_STATIC
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -369,6 +375,23 @@ int severity_choices(void *, ZdbgChoice *out, int max) {
     return 3;
 }
 
+#if defined(__ANDROID__)
+/* The error stream goes to a file beside the log: a library that gives up says why there (the graphics library before
+ * it ends the program), and Android throws the stream away. Written without a buffer, so that the last words are in the
+ * file when the process ends. The runs follow one another in it, each after a line with its time: the launcher looks
+ * for the reason of a crash after its own next start (android/: CrashWatch). */
+void keep_error_stream(const std::string &path) {
+    struct stat before = {};
+    const bool large = stat(path.c_str(), &before) == 0 && before.st_size > 64 * 1024;
+    const int file = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | (large ? O_TRUNC : 0), 0600);
+    if (file < 0)
+        return;
+    if (dup2(file, STDERR_FILENO) >= 0)
+        dprintf(STDERR_FILENO, "--- run %lld\n", static_cast<long long>(std::time(nullptr)));
+    close(file);
+}
+#endif
+
 } // namespace
 
 void log_file_start(const char *name, int log) {
@@ -387,7 +410,13 @@ void log_file_start(const char *name, int log) {
         return;
     }
     g_log_path = path;
+#if defined(__ANDROID__)
+    keep_error_stream(folder + name + ".errors.txt");
+#endif
     zlog_write(log, ZLOG_INFO, "the log of this run is written to %s", path);
+    char device[160];
+    if (zp_device_state(device, sizeof(device)))
+        zlog_write(log, ZLOG_INFO, "the device: %s", device);
 }
 
 const std::string &log_file_path() {

@@ -282,6 +282,11 @@ void zp_touch_controls_menu(bool open);
  * the processor's share in percent of one core, the graphics card's time for a picture in hundredths of a
  * millisecond (0 when not measured), the program's memory in MiB. Does nothing elsewhere. */
 void zp_perf_monitor(int fps_tenths, int cpu_percent, int gpu_hundredths_ms, int memory_mib);
+/* The device's heat and battery in a few words, for the play log ("battery 81 % at 37.4 C, charging, heat light").
+ * False, and an empty text, where the system does not say (every system but Android). */
+bool zp_device_state(char *out, size_t size);
+/* Opens the screen that reports a problem, over the program (Android). False where there is none. */
+bool zp_report_problem(void);
 
 /* Opens the system's file chooser for one existing file. The callback runs later, on the
  * main thread during event handling, with the chosen path or null when the user cancelled. */

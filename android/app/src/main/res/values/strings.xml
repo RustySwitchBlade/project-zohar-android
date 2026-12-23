@@ -1,4 +1,33 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Project Zohar</string>
+    <string name="report_title">Report a problem</string>
+    <string name="report_short">Report a problem</string>
+    <string name="report_about">Your report opens on GitHub in your browser, where you can check it and change it before you send it. You need a free GitHub account, and everyone can read what you post there.</string>
+    <string name="report_kind_crash">The app crashed or closed</string>
+    <string name="report_kind_bug">Something looks or works wrong</string>
+    <string name="report_kind_slow">It runs slowly or gets hot</string>
+    <string name="report_kind_other">An idea or another comment</string>
+    <string name="report_field_title">In a few words</string>
+    <string name="report_field_comment">What happened? What did you do just before? Does it happen every time?</string>
+    <string name="report_with">Send along</string>
+    <string name="report_with_device">My phone\'s details (model, Android version, chip, memory, screen)</string>
+    <string name="report_with_crash">What the app noted about the last crash</string>
+    <string name="report_with_play">The play log (speed, heat, warnings, where I was in the game)</string>
+    <string name="report_show">Show everything in this report</string>
+    <string name="report_hide">Hide the report</string>
+    <string name="report_open">Open on GitHub</string>
+    <string name="report_open_about">A long report does not fit in the page that opens. The whole text is copied too, so you can paste it there.</string>
+    <string name="report_save">Save the full report to Downloads</string>
+    <string name="report_save_about">A zip file with the complete logs, which you can attach to your report on GitHub.</string>
+    <string name="report_known">See or comment on earlier reports</string>
+    <string name="report_close">Close</string>
+    <string name="report_copied">The whole report is copied. Paste it if part of it is missing.</string>
+    <string name="report_no_browser">No browser was found. Save the report to Downloads instead.</string>
+    <string name="report_saved">Saved in Downloads: %1$s</string>
+    <string name="report_not_saved">The report could not be saved.</string>
+    <string name="crash_title">Project Zohar closed unexpectedly</string>
+    <string name="crash_text">Would you like to report it? You will see everything before anything is sent.</string>
+    <string name="crash_report">Report it</string>
+    <string name="crash_not_now">Not now</string>
 </resources>

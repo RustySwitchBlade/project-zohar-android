@@ -18,6 +18,7 @@
 #include "mods.h"
 #include "texture_dump.h"
 #include "perf_stats.h"
+#include "play_log.h"
 #include "problem_report.h"
 #include "program_controls.h"
 #include "save_files.h"
@@ -147,6 +148,7 @@ struct Session {
     FILE *picture_hashes = nullptr;  /* --picture-hashes */
     bool replay_every_frame = false; /* --replay-every-frame */
     PerfStats *stats = nullptr;      /* the statistics line and the Performance panel */
+    PlayLog *play_log = nullptr;     /* the play before a problem, in the log (play_log.h) */
     uint64_t session_start_ns = 0;
     DiscPacks *disc_packs = nullptr; /* the packs of the game's discs, looked for again while a disc is waited for */
     int disc_wait = 0;               /* the disc the game waits for (1 for the first), 0 for none */
@@ -846,6 +848,7 @@ void surface_changed(void *user, bool present) {
     if (!s->render)
         return;
     if (!present) {
+        play_log_pause(s->play_log, "the program left the front");
         zlog_write(s->log, ZLOG_INFO, "the program leaves the front: the game pauses and lets go of the window's surface");
         if (!s->pause_loop)
             za_dev_pause_outputs(true);
@@ -863,6 +866,7 @@ void surface_changed(void *user, bool present) {
         za_dev_pause_outputs(false);
     detectors_pause(false, nullptr);
     zrt_clock_restart();
+    play_log_resume(s->play_log);
     zlog_write(s->log, ZLOG_INFO, "the program is in front again: the game goes on");
 }
 
@@ -998,13 +1002,20 @@ ZcfgOption *g_cheat_level = nullptr;
 ZcfgOption *g_cheat_items = nullptr;
 const char *g_cheat_game = "";
 
-void cheats_turn() {
+void cheats_turn(int log) {
     static uint64_t last_ns = 0;
     static int next_item = 0; /* the next item to give, 0 while the items' cheat rests */
     static bool items_were_on = false;
     const auto on = [](ZcfgOption *o) { return o && zcfg_get_bool(o); };
     const bool health = on(g_cheat_health), money = on(g_cheat_money), points = on(g_cheat_points),
                level = on(g_cheat_level), items = on(g_cheat_items);
+    /* The requests themselves are not logged: which cheats are on is, when that changes. */
+    static int were_on = 0;
+    const int are_on = health | money << 1 | points << 2 | level << 3 | items << 4;
+    if (are_on != were_on)
+        zlog_write(log, ZLOG_INFO, "cheats on:%s%s%s%s%s%s", health ? " health" : "", money ? " money" : "",
+                   points ? " points" : "", level ? " level" : "", items ? " items" : "", are_on ? "" : " none");
+    were_on = are_on;
     if (items && !items_were_on)
         next_item = 1;
     if (!items)
@@ -1012,14 +1023,15 @@ void cheats_turn() {
     items_were_on = items;
     if (!health && !money && !points && !level && next_item == 0)
         return;
+    /* What was asked for waits while a script has the player: nothing is added to it. */
     const uint64_t now = zp_time_ns();
-    if (now - last_ns < 1000000000ull)
+    if (now - last_ns < 1000000000ull || zdbg_actions_pending_count() > 0)
         return;
     last_ns = now;
     const std::string game = g_cheat_game;
     char error[256];
     const auto ask = [&](const std::string &line) {
-        zdbg_action_submit((game + line).c_str(), ZDBG_FROM_COMMAND_LINE, error, sizeof(error));
+        zdbg_action_submit((game + line).c_str(), ZDBG_FROM_SETTINGS, error, sizeof(error));
     };
     if (health)
         ask(".recover");
@@ -1212,7 +1224,8 @@ bool service(void *user) {
     }
     update_cursor(s);
     perf_stats_turn(s->stats);
-    cheats_turn();
+    play_log_turn(s->play_log);
+    cheats_turn(s->log);
     {
         /* The gamepad on the screen makes way for the settings while they are open. */
         static bool menu_shown = false;
@@ -1758,6 +1771,7 @@ int app_run_session(const AppArgs &args) {
         zr_context_set_window_shown(s.render, false);
     s.stats = perf_stats_create(s.render, game, s.log, s.session_start_ns);
     perf_stats_set_period(s.stats, args.stats_every);
+    s.play_log = play_log_create(s.render, game, debug_options.play_log);
     /* The debug overlay with its panels, and the game's debug content. */
     DebugStart debug_start_args;
     debug_start_args.window = s.window;
@@ -2107,6 +2121,8 @@ int app_run_session(const AppArgs &args) {
      * and then waits for the end of the process, holding nothing a frame still needs. */
     zr_context_finish(s.render);
     perf_stats_end(s.stats);
+    play_log_destroy(s.play_log);
+    s.play_log = nullptr;
     /* The run may end right after the frame that a capture asks for. */
     if (!s.capture_path.empty())
         take_captures(&s, zr_context_submitted(s.render));

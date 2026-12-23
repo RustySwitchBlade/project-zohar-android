@@ -2,7 +2,7 @@
 
 An Android (arm64) build of the program: the same launcher and game sessions, drawn through Vulkan by the same graphics library. This folder holds the Gradle project of the package and the script that builds it. **No game data is in the package**: you convert your own disc, as on the other systems.
 
-Status: work in progress. See [What works and what does not](#what-works-and-what-does-not).
+Status: a very early release that is being worked on. See [What works and what does not](#what-works-and-what-does-not).
 
 ## How the program fits Android
 
@@ -46,6 +46,8 @@ adb push C:\path\to\data\x1 /sdcard/Android/data/io.github.projectzohar.android/
 
 Saves are in `data/x1/saves` of the same folder, and go either way the same way.
 
+Data that an earlier version converted can need its graphics (`render.zpk`) made again. The launcher says *Conversion not finished* then; Play offers *Prepare the graphics*, which does it on the device from `main.zpk`, without the disc.
+
 ## Starting
 
 The application's icon opens the launcher. For tests, arguments of the program (`zohar --help` on the computer lists them) can be given from the computer:
@@ -57,11 +59,36 @@ adb logcat -s zohar SDL
 
 `-S` ends a running instance first: a start with arguments never reaches a program that is already open.
 
+## Reporting a problem
+
+**Report a problem**, in the launcher's menu and in the settings over a game, opens a screen of its own (`ReportActivity.java`). A long press on the application's icon offers it too, for when the program does not start. The player writes what happened, chooses what goes along and can see all of it, and then:
+
+- **Open on GitHub** opens the project's page for a new issue in the browser with the report filled in. The player signs in there, can change the text, and sends it. An address holds about 6,000 characters, so the log is shortened, and the whole text is copied to the clipboard as well.
+- **Save the full report to Downloads** writes a zip file with the complete logs, to attach to the issue.
+- **See or comment on earlier reports** opens the list of issues.
+
+The application sends nothing itself: the package has no permission to use the network and holds no key for GitHub.
+
+What a report can hold:
+
+| Part | From | What is in it |
+| --- | --- | --- |
+| The phone | `DeviceInfo.java` | Model, Android version, chip, graphics, memory, storage, screen, heat and battery. No serial number, identifier, account, network or place |
+| The last crash | `CrashWatch.java`, `Tombstone.java` | Why the system says the process ended, the stack of the crash, and the last 200 lines of that run's log |
+| The play log | `app/debug/play_log.cpp` | A line every half minute with the speed, the slowest second, the load, the memory, the heat and battery and where the play is, a line for each long stop, and the warnings of the log |
+
+After an end that nobody asked for, the launcher asks once whether to report it. On Android 11 and later the system's own record says why a process ended (`getHistoricalProcessExitReasons`), with the stack of a crash in native code from Android 12 on. On Android 10 a marker that a game session leaves behind says only that it did not end by itself.
+
+The numbers after `libmain.so` in a stack are addresses in that library, and the letters in brackets are its build ID. `llvm-symbolizer` of the NDK turns them into lines of the source with the library as it was built, before the package strips it: `build/android-arm64/app/libmain.so`. Keep that file of every release.
+
+The play log can be switched off in the settings (Advanced, Tools, Play log).
+
 ## What works and what does not
 
 - Built and packaged: the whole program for arm64 with all three game modules (`libmain.so`, about 33 MB without debug information), SDL, the Java part and the program's files. The package is about 35 MB. The license texts are in it too (`assets/LICENSE.txt` and `assets/licenses/`).
-- Written but untested: the launcher starting a session as a second activity and taking its status back, the back gesture as Escape, the system log, and leaving the application and coming back (the renderer lets go of the window's surface and takes the new one, `zp_set_surface_callback`).
-- Runs on a Pixel 8 Pro (Android 17, Mali-G715): the launcher, and Episode I to its title screen at the game's 30 pictures a second.
+- Written but untested: the back gesture as Escape, and leaving a game session and coming back.
+- Version 0.1.1 ran on a Pixel 8 Pro (Android 17, Mali-G715): the launcher, and Episode I to its title screen at the game's 30 pictures a second. Version 0.4.2 has not been tried on a phone yet.
+- Version 0.4.2 on the emulator of the Android SDK (Android 14, graphics in software, so about one picture a second): the launcher, leaving it and coming back, preparing the graphics, Episode I's title screen and a first scene of the field, and the reports of problems.
 - Touch controls in a game session (`TouchControls.java`, `ZoharPadBridge.java`): a directional pad, two sticks, face buttons, shoulders and triggers, Select and Start, which the program sees as a gamepad, and a small Zohar at the top that opens the settings over the game (Escape). While the settings are open the pad makes way and touches act as a pointer. No L3/R3, no way to move or resize the controls yet.
 - A monitor on the screen in a game session: pictures a second, processor, graphics card and memory. A touch opens or folds it.
 - Cheats in the settings (Gameplay, Cheats), off by default: full HP and EP, maximum money, maximum tech, ether and skill points, level 99, and 99 of every item. Not confirmed on a device yet.

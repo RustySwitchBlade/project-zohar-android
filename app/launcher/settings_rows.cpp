@@ -121,7 +121,8 @@ const char *const kField[] = {"#settings.section.field", "field.fast_text",     
 const char *const kSaves[] = {"saves.autosave", "saves.autosave_minutes", "saves.autosave_notice",
                               "saves.save_anywhere", nullptr};
 const char *const kAdvanced[] = {"#settings.group.graphics",  "video.backend",          "video.vertex_stage",
-                                 "#settings.section.tools",   "debug.tester_tools",     "files.dump_textures",
+                                 "#settings.section.tools",   "debug.tester_tools",     "debug.play_log",
+                                 "files.dump_textures",
                                  "#settings.section.updates", "launcher.check_updates", nullptr};
 
 /* The Achievements category: the options that show them and the sign-in row, which add_achievements puts in. */

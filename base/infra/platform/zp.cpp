@@ -1436,6 +1436,38 @@ void zp_touch_controls_menu(bool open) {
     android_call_int("menuState", open ? 1 : 0, 0);
 }
 
+bool zp_device_state(char *out, size_t size) {
+    if (!out || !size)
+        return false;
+    out[0] = 0;
+    JNIEnv *env = nullptr;
+    jobject activity = nullptr;
+    if (!android_activity(&env, &activity))
+        return false;
+    jclass cls = env->GetObjectClass(activity);
+    jstring text = nullptr;
+    if (jmethodID id = env->GetMethodID(cls, "deviceState", "()Ljava/lang/String;"))
+        text = static_cast<jstring>(env->CallObjectMethod(activity, id));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        text = nullptr;
+    }
+    if (text) {
+        if (const char *chars = env->GetStringUTFChars(text, nullptr)) {
+            std::snprintf(out, size, "%s", chars);
+            env->ReleaseStringUTFChars(text, chars);
+        }
+        env->DeleteLocalRef(text);
+    }
+    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    return out[0] != 0;
+}
+
+bool zp_report_problem(void) {
+    return android_call_int("reportProblem", 0, 0) != 0;
+}
+
 void zp_perf_monitor(int fps_tenths, int cpu_percent, int gpu_hundredths_ms, int memory_mib) {
     JNIEnv *env = nullptr;
     jobject activity = nullptr;
@@ -1624,6 +1656,16 @@ void zp_touch_controls_menu(bool) {
 }
 
 void zp_perf_monitor(int, int, int, int) {
+}
+
+bool zp_device_state(char *out, size_t size) {
+    if (out && size)
+        out[0] = 0;
+    return false;
+}
+
+bool zp_report_problem(void) {
+    return false;
 }
 #endif
 

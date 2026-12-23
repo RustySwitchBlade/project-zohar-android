@@ -432,6 +432,12 @@ void register_program_content(DebugWiring *d, const DebugStart &start) {
 void debug_register_options(ZcfgRegistry *r, DebugOptions *out) {
     ZcfgMeta now = {"settings.debug.tester_tools", ZCFG_APPLY_NOW};
     out->tester_tools = zcfg_register_bool(r, "debug.tester_tools", kTesterToolsDefault, &now);
+    now.description_key = "settings.debug.play_log";
+#if defined(__ANDROID__)
+    out->play_log = zcfg_register_bool(r, "debug.play_log", true, &now);
+#else
+    out->play_log = zcfg_register_bool(r, "debug.play_log", false, &now);
+#endif
 }
 
 DebugWiring *debug_start(const DebugStart &start) {

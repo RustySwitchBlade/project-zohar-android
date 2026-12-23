@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A long press on the icon: the report opens also when the program itself does not start. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="report"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_dialog_alert"
+        android:shortcutShortLabel="@string/report_short"
+        android:shortcutLongLabel="@string/report_title">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="io.github.projectzohar.android"
+            android:targetClass="io.github.projectzohar.android.ReportActivity" />
+    </shortcut>
+</shortcuts>

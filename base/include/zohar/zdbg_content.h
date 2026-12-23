@@ -128,7 +128,9 @@ void zdbg_add_action(const ZdbgActionDesc *desc);
 
 /* Where a request comes from. The overlay's requests (panels and console) of an action that
  * changes the game are refused while that is not allowed; the command line's always pass. */
-typedef enum ZdbgSource { ZDBG_FROM_OVERLAY = 0, ZDBG_FROM_COMMAND_LINE = 1 } ZdbgSource;
+/* ZDBG_FROM_SETTINGS: asked for again and again by a setting (the cheats of the Android version). Allowed as from the
+ * command line, and neither logged nor kept in the record, which it would fill. */
+typedef enum ZdbgSource { ZDBG_FROM_OVERLAY = 0, ZDBG_FROM_COMMAND_LINE = 1, ZDBG_FROM_SETTINGS = 2 } ZdbgSource;
 
 /* Queues a request, "x1.teleport field=cf0210 entrance=1" (parameters by name, or by position in
  * their order), optionally after "@N" (not before logic frame N) or "@ready" (wait until the

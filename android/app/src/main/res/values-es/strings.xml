@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="report_title">Informar de un problema</string>
+    <string name="report_short">Informar de un problema</string>
+    <string name="report_about">Tu informe se abre en GitHub, en el navegador, donde puedes revisarlo y cambiarlo antes de enviarlo. Necesitas una cuenta gratuita de GitHub, y cualquiera puede leer lo que publiques allí.</string>
+    <string name="report_kind_crash">La aplicación falló o se cerró</string>
+    <string name="report_kind_bug">Algo se ve o funciona mal</string>
+    <string name="report_kind_slow">Va lenta o se calienta</string>
+    <string name="report_kind_other">Una idea u otro comentario</string>
+    <string name="report_field_title">En pocas palabras</string>
+    <string name="report_field_comment">¿Qué pasó? ¿Qué hiciste justo antes? ¿Pasa siempre?</string>
+    <string name="report_with">Incluir también</string>
+    <string name="report_with_device">Los datos de mi teléfono (modelo, versión de Android, chip, memoria, pantalla)</string>
+    <string name="report_with_crash">Lo que la aplicación anotó del último fallo</string>
+    <string name="report_with_play">El registro de juego (velocidad, calor, avisos, en qué parte del juego estaba)</string>
+    <string name="report_show">Mostrar todo lo que lleva el informe</string>
+    <string name="report_hide">Ocultar el informe</string>
+    <string name="report_open">Abrir en GitHub</string>
+    <string name="report_open_about">Un informe largo no cabe en la página que se abre. También se copia el texto completo, para que puedas pegarlo allí.</string>
+    <string name="report_save">Guardar el informe completo en Descargas</string>
+    <string name="report_save_about">Un archivo zip con los registros completos, que puedes adjuntar a tu informe en GitHub.</string>
+    <string name="report_known">Ver o comentar informes anteriores</string>
+    <string name="report_close">Cerrar</string>
+    <string name="report_copied">Se ha copiado el informe completo. Pégalo si falta alguna parte.</string>
+    <string name="report_no_browser">No se encontró ningún navegador. Guarda el informe en Descargas.</string>
+    <string name="report_saved">Guardado en Descargas: %1$s</string>
+    <string name="report_not_saved">No se pudo guardar el informe.</string>
+    <string name="crash_title">Project Zohar se cerró de forma inesperada</string>
+    <string name="crash_text">¿Quieres informar del problema? Verás todo antes de que se envíe nada.</string>
+    <string name="crash_report">Informar</string>
+    <string name="crash_not_now">Ahora no</string>
+</resources>

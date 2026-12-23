@@ -89,6 +89,7 @@ const Place kPlaces[] = {
     {"ui.font_size", "ui", ""},
     {"files.dump_textures", "mods", "tools"},
     {"debug.tester_tools", "advanced", "tools"},
+    {"debug.play_log", "advanced", "tools"},
     {"launcher.check_updates", "advanced", "updates"},
     {"achievements.enabled", "achievements", ""},
     {"achievements.popups", "achievements", "show"},

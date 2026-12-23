@@ -1101,6 +1101,9 @@
 "overlay.watch.help" = "Figures that the program and the game keep an eye on, with the limit of the original game where it had one. Yellow is worth a look, red is wrong."
 "overlay.watch.none" = "Nothing is watched yet."
 "overlay.watch.highest" = "highest {1}"
+"settings.debug.play_log.label" = "Play log"
+"settings.debug.play_log" = "Writes the speed, the load, where you are in the game and, on a phone, the heat and battery to the log every half minute, and a line for every long stop. It helps to find the cause of a problem you report.\nThe log stays on this device until you send it."
+"launcher.report.menu" = "Report a problem"
 "settings.debug.tester_tools.label" = "Tester tools"
 "settings.debug.tester_tools" = "Tools in the debug overlay (F1) that change the game: travel, start battles, change the party, items, money or story flags.\nThey are for testing and can break a play session."
 

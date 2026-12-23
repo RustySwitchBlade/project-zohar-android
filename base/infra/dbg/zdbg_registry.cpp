@@ -565,6 +565,8 @@ void zdbg_actions_run_pending(ZdbgSafePoint point) {
             continue;
         }
         if (const char *why = a.unavailable ? a.unavailable(a.user) : nullptr) {
+            if (q.source == ZDBG_FROM_SETTINGS)
+                continue;
             std::snprintf(result, sizeof(result), "not available now: %s", zstr_english(why) ? zstr_english(why) : why);
             add_record(r, q, Z_ERROR_BUSY, result, a.flags);
             zlog_write(channel(), ZLOG_WARN, "%s at frame %llu: %s", q.line.c_str(),
@@ -584,6 +586,8 @@ void zdbg_actions_run_pending(ZdbgSafePoint point) {
             if (!result[0])
                 std::snprintf(result, sizeof(result), "%s", status == Z_OK ? "done" : "failed");
         }
+        if (q.source == ZDBG_FROM_SETTINGS)
+            continue;
         add_record(r, q, status, result, a.flags);
         zlog_write(channel(), status == Z_OK ? ZLOG_INFO : ZLOG_WARN, "%s at frame %llu%s: %s", q.line.c_str(),
                    static_cast<unsigned long long>(frame),

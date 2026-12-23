@@ -2833,7 +2833,13 @@ int app_run_launcher(const AppArgs &args) {
     const int kSettleFrames = 6, kStartFrames = 60;
     int settle = kStartFrames;
     uint64_t last_draw_ns = 0;
+    uint64_t log_written_ns = 0;
     while (!l.quit) {
+        /* The log reaches the disk while the launcher runs, as a game's does: a report reads it there. */
+        if (const uint64_t now = zp_time_ns(); now - log_written_ns >= 2000000000ull) {
+            zlog_flush();
+            log_written_ns = now;
+        }
         int session_exit = 0;
         if (l.session && zp_process_finished(l.session, &session_exit)) {
             zlog_write(l.log, ZLOG_INFO, "the session ended with reason %d", session_exit);

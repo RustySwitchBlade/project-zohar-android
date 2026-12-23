@@ -14,6 +14,7 @@
 
 struct DebugOptions {
     ZcfgOption *tester_tools = nullptr; /* debug.tester_tools: the overlay may change the game */
+    ZcfgOption *play_log = nullptr;     /* debug.play_log: the play log (play_log.h) */
 };
 /* Registers the debugging options and their interface strings. */
 void debug_register_options(ZcfgRegistry *r, DebugOptions *out);

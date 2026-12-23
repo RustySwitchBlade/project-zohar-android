@@ -69,6 +69,7 @@ target_sources(zohar PRIVATE
     debug/float_trap.cpp
     debug/heap_trim.cpp
     debug/perf_stats.cpp
+    debug/play_log.cpp
     debug/problem_report.cpp
     launcher/bc7.cpp
     launcher/game_menu.cpp
