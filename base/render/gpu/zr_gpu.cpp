@@ -1,6 +1,7 @@
 /* The GPU device layer on wgpu-native. The only file that includes the graphics library's header. */
 #include "zohar/zr_gpu.h"
 #include "zr_gpu_styled.h"
+#include "zr_vk_cache.h"
 #include "zr_wgsl_handles.h"
 
 #include "zohar/zdbg_content.h"
@@ -4024,6 +4025,9 @@ void zr_gpu_last_failure(ZrGpuFailure *out) {
 
 static ZrGpuDevice *create_device(const ZpNativeHandle *native_window, int width, int height,
                                   int backend_preference, bool timers) {
+#ifdef __ANDROID__
+    zr_vk_cache::use(timers ? "game" : "menus");
+#endif
 #ifdef _WIN32
     /* On Windows, prefer Direct3D 12 by default when dxcompiler.dll is beside the program, falling
      * back to Vulkan if DX12 is unavailable or fails to initialize. Vulkan remains selectable. */
@@ -4520,6 +4524,12 @@ void zr_gpu_get_info(ZrGpuDevice *d, ZrGpuInfo *out) {
     *out = d->info;
 }
 
+void zr_gpu_keep_programs(void) {
+#ifdef __ANDROID__
+    zr_vk_cache::save_now();
+#endif
+}
+
 uint32_t zr_gpu_upload_probe_mib_s(void) {
     return g_upload_probe_mib_s.load(std::memory_order_relaxed);
 }
@@ -4557,6 +4567,9 @@ bool zr_gpu_set_window(ZrGpuDevice *d, const ZpNativeHandle *native_window, int 
         d->surface = nullptr;
         d->surface_configured = false;
         zlog_write(log_channel(), ZLOG_INFO, "the window's surface was let go of");
+#ifdef __ANDROID__
+        zr_vk_cache::save_soon(true); /* the system may end the program from now on */
+#endif
     }
     if (!native_window || native_window->kind == ZP_NATIVE_NONE)
         return true;
@@ -5493,7 +5506,9 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
     auto enqueue = [&entries](const ZrGpuPipelineDesc &state, bool extras_above = false) {
         entries.push_back({state, extras_above});
     };
-    auto enqueue_zprepass = [&enqueue](const ZrGpuPipelineDesc &state) {
+    auto enqueue_zprepass = [&enqueue, desc](const ZrGpuPipelineDesc &state) {
+        if (desc->no_depth_first)
+            return;
         ZrGpuPipelineDesc zpre = state;
         zpre.depth_test = ZR_DEPTH_EQUAL;
         zpre.depth_write = 0;
@@ -6042,6 +6057,9 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                    threads_note.c_str(), left.c_str(), cut ? ", stopped by the caller" : "");
 #ifdef _WIN32
         log_dxc_cache_stats(d);
+#endif
+#ifdef __ANDROID__
+        zr_vk_cache::save_soon(false);
 #endif
     }
     return built;

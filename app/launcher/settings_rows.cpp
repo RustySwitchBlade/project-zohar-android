@@ -60,6 +60,7 @@ const char *const kDisplay[] = {"#settings.section.window",
                                 "ui.font_size",
                                 nullptr};
 const char *const kGraphics[] = {"#settings.section.quality",
+                                 "video.steady_60",
                                  "video.resolution",
                                  "video.antialiasing",
                                  "video.antialiasing_level",
@@ -332,10 +333,25 @@ template <class Add> void each_program_control(Add add) {
             add(defs[i].name);
 }
 
+/* Whether the pages of the controls have the keyboard and the mouse: not on a phone (source_shown). */
+#if defined(__ANDROID__)
+const bool kKeyboardShown = false;
+#else
+const bool kKeyboardShown = true;
+#endif
+
 void add_controls(SettingsRows *s, std::vector<SettingsRow> *rows) {
     if (!s->input)
         return;
     input_scheme_edit(s->input, ""); /* the bindings shown are those of the profile chosen here */
+#if defined(__ANDROID__)
+    /* First on a phone: the pad drawn on the screen cannot be bound anew, and this is what players change. */
+    rows->push_back(named_row(SETTINGS_ROW_HEAD, "launcher.controls.confirm"));
+    for (const char *key : {"input.swap_confirm", "input.launcher_swap_confirm"})
+        if (ZcfgOption *option = zcfg_find(s->registry, key))
+            rows->push_back(option_row(option));
+    rows->push_back(named_row(SETTINGS_ROW_HEAD, "launcher.controls.buttons"));
+#endif
     rows->push_back(named_row(SETTINGS_ROW_VALUE, "launcher.options.profile"));
     rows->back().profile = true;
 
@@ -359,7 +375,11 @@ void add_controls(SettingsRows *s, std::vector<SettingsRow> *rows) {
         rows->push_back(option_row(symbols));
         rows->back().name = "input.button_symbols"; /* the option has no label of its own */
     }
+#if defined(__ANDROID__)
+    for (const char *key : {"input.background_gamepad"})
+#else
     for (const char *key : {"input.swap_confirm", "input.launcher_swap_confirm", "input.background_gamepad"})
+#endif
         if (ZcfgOption *option = zcfg_find(s->registry, key))
             rows->push_back(option_row(option));
     rows->push_back(named_row(SETTINGS_ROW_LINK, "launcher.options.more_controls"));
@@ -387,7 +407,8 @@ void add_more_controls(SettingsRows *s, std::vector<SettingsRow> *rows) {
     rows->push_back(named_row(SETTINGS_ROW_LINK, "launcher.controls.manage", SETTINGS_LINK_PROFILES));
 
     rows->push_back(named_row(SETTINGS_ROW_HEAD, "input.pads"));
-    rows->push_back(control_setting("input.keyboard_drives", SETTINGS_CONTROL_KEYBOARD));
+    if (kKeyboardShown)
+        rows->push_back(control_setting("input.keyboard_drives", SETTINGS_CONTROL_KEYBOARD));
     for (int port = 0; port < ZI_PORTS; port++)
         rows->push_back(control_setting(ui_format("input.pad_gamepad", {std::to_string(port + 1)}),
                                         SETTINGS_CONTROL_PAD, port));
@@ -396,7 +417,7 @@ void add_more_controls(SettingsRows *s, std::vector<SettingsRow> *rows) {
 
     const std::vector<std::string> devices = input_profile_ids(s->input);
     if (std::find(devices.begin(), devices.end(), s->device) == devices.end())
-        s->device = ZI_PROFILE_KEYBOARD;
+        s->device = kKeyboardShown ? ZI_PROFILE_KEYBOARD : ZI_PROFILE_GAMEPAD;
     const bool keyboard = s->device == ZI_PROFILE_KEYBOARD;
     rows->push_back(named_row(SETTINGS_ROW_HEAD, "input.bindings"));
     rows->push_back(control_setting("launcher.controls.device", SETTINGS_CONTROL_DEVICE));
@@ -434,6 +455,17 @@ std::string action_name(int control) {
                   : ui_format("input.control_number", {std::to_string(control)});
 }
 
+/* Whether the pages show a source. On a phone not the keys and the mouse, which it does not have: what is bound to
+ * them stays for the player who connects some. */
+bool source_shown(const ZiBinding &b) {
+#if defined(__ANDROID__)
+    return b.source != ZI_SOURCE_KEY && b.source != ZI_SOURCE_MOUSE_BUTTON && b.source != ZI_SOURCE_MOUSE_WHEEL;
+#else
+    (void)b;
+    return true;
+#endif
+}
+
 /* The keys and buttons of a control, as the bindings of the page's device have them. */
 std::vector<ZiBinding> sources_of(SettingsRows *s, int control, const std::string &program) {
     if (!program.empty())
@@ -455,6 +487,8 @@ void add_sources(SettingsRows *s, std::vector<SettingsRow> *rows, const Settings
                                                                input_profile_label(s->input, s->device)));
     const std::vector<ZiBinding> sources = sources_of(s, page.control, page.program);
     for (size_t i = 0; i < sources.size(); i++) {
+        if (!source_shown(sources[i]))
+            continue;
         ZiBinding plain = sources[i];
         plain.mode = ZI_MODE_HELD;
         /* A program control acts at the press alone. */
@@ -474,7 +508,7 @@ void add_sources(SettingsRows *s, std::vector<SettingsRow> *rows, const Settings
     rows->push_back(named_row(SETTINGS_ROW_ITEM, "launcher.controls.combination", SETTINGS_LINK_COMBINATION));
     rows->back().about = ui_text("launcher.controls.combination_text");
     rows->push_back(named_row(SETTINGS_ROW_LINK, "launcher.controls.clear", SETTINGS_LINK_CLEAR));
-    rows->back().off = sources.empty();
+    rows->back().off = std::none_of(sources.begin(), sources.end(), source_shown);
     rows->push_back(named_row(SETTINGS_ROW_LINK, "launcher.controls.default", SETTINGS_LINK_DEFAULT));
 }
 
@@ -516,9 +550,10 @@ Choices choices_of(SettingsRows *s, const SettingsRow &row) {
         break;
     case SETTINGS_CONTROL_DEVICE:
         for (const std::string &id : input_profile_ids(rt))
-            c.list.push_back({id, input_profile_label(rt, id)});
+            if (id != ZI_PROFILE_KEYBOARD || kKeyboardShown)
+                c.list.push_back({id, input_profile_label(rt, id)});
         c.now = s->device;
-        c.first = ZI_PROFILE_KEYBOARD;
+        c.first = kKeyboardShown ? ZI_PROFILE_KEYBOARD : ZI_PROFILE_GAMEPAD;
         break;
     case SETTINGS_CONTROL_TURBO:
         for (int frames = 1; frames <= 60; frames++)
@@ -874,6 +909,13 @@ std::string option_value(const SettingsRows *s, const ZcfgOption *o) {
             s->devices_read && std::find(s->devices.begin(), s->devices.end(), text) == s->devices.end();
         return absent ? ui_format("settings.audio.device.absent", {text}) : text;
     }
+#if defined(__ANDROID__)
+    /* On means the other one than usual, which is Circle in the games and Cross in the menus. */
+    const bool in_game = is(o, "input.swap_confirm");
+    if (in_game || is(o, "input.launcher_swap_confirm"))
+        return ui_text(zcfg_get_bool(o) == in_game ? "launcher.controls.confirm.cross"
+                                                   : "launcher.controls.confirm.circle");
+#endif
     switch (zcfg_type(o)) {
     case ZCFG_BOOL: return on_off(zcfg_get_bool(o));
     case ZCFG_ENUM: return choice_text(o, zcfg_get_int(o));
@@ -1208,7 +1250,8 @@ std::string settings_row_value(SettingsRows *s, const SettingsRow &row) {
             input_profile_family(s->input, row.program.empty() ? s->device : std::string(ZI_PROFILE_GAMEPAD));
         std::string text;
         for (const ZiBinding &b : sources_of(s, row.control, row.program))
-            text += (text.empty() ? "" : ", ") + settings_source_text(b, family);
+            if (source_shown(b))
+                text += (text.empty() ? "" : ", ") + settings_source_text(b, family);
         return text.empty() ? "\xE2\x80\x94" : text;
     }
     if (row.kind == SETTINGS_ROW_ITEM)
@@ -1409,17 +1452,23 @@ bool settings_row_can_clear(SettingsRows *s, const SettingsRow &row) {
     if (!s || !s->input || !settings_row_enabled(s, row))
         return false;
     if (row.kind == SETTINGS_ROW_BIND) {
-        if (!row.program.empty())
-            return !input_program_sources(s->input, row.program).empty();
+        if (!row.program.empty()) {
+            const std::vector<ZiBinding> sources = input_program_sources(s->input, row.program);
+            return std::any_of(sources.begin(), sources.end(), source_shown);
+        }
         for (const char *profile : {ZI_PROFILE_KEYBOARD, ZI_PROFILE_GAMEPAD}) {
+            if (!kKeyboardShown && !std::strcmp(profile, ZI_PROFILE_KEYBOARD))
+                continue;
             for (const ZiBinding &b : input_bindings(s->input, profile))
                 if (b.control == row.control)
                     return true;
         }
         return false;
     }
-    if (row.kind == SETTINGS_ROW_ITEM && row.page == SETTINGS_PAGE_SOURCES)
-        return !sources_of(s, row.control, row.program).empty();
+    if (row.kind == SETTINGS_ROW_ITEM && row.page == SETTINGS_PAGE_SOURCES) {
+        const std::vector<ZiBinding> sources = sources_of(s, row.control, row.program);
+        return std::any_of(sources.begin(), sources.end(), source_shown);
+    }
     return false;
 }
 
@@ -1435,7 +1484,7 @@ void settings_row_clear(SettingsRows *s, const SettingsRow &row, int scope) {
             else
                 input_program_clear(s->input, row.program);
         } else {
-            if (scope == SETTINGS_CLEAR_ALL || scope == SETTINGS_CLEAR_KEYBOARD)
+            if (kKeyboardShown && (scope == SETTINGS_CLEAR_ALL || scope == SETTINGS_CLEAR_KEYBOARD))
                 input_clear(s->input, ZI_PROFILE_KEYBOARD, row.control);
             if (scope == SETTINGS_CLEAR_ALL || scope == SETTINGS_CLEAR_GAMEPAD)
                 input_clear(s->input, ZI_PROFILE_GAMEPAD, row.control);

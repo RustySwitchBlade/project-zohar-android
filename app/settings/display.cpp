@@ -207,6 +207,10 @@ void display_register_options(ZcfgRegistry *r, DisplayOptions *o) {
     now.description_key = "settings.video.resolution";
     o->resolution = zcfg_register_enum(r, "video.resolution", DISPLAY_RESOLUTION_ORIGINAL, kResolutions,
                                        DISPLAY_RESOLUTION_COUNT, &now);
+#if defined(__ANDROID__)
+    now.description_key = "settings.video.steady_60";
+    o->steady_60 = zcfg_register_bool(r, "video.steady_60", false, &now);
+#endif
 }
 
 void display_resolution_size(int value, int *width, int *height) {
@@ -361,6 +365,8 @@ void display_restore_overrides(DisplayOverrides *o) {
     o->entries.clear();
 }
 
+const double kSteadyFirstWait = 30;
+
 struct DisplayRuntime {
     DisplayOptions options;
     ZpWindow *window = nullptr;
@@ -371,6 +377,12 @@ struct DisplayRuntime {
     int log = 0;
     bool applying_window = false; /* the window mode is being set: its own change is not applied again */
     bool stopped = false;
+    /* video.steady_60 (display_steady_turn): the step below the chosen resolution, the seconds of late and of timely
+     * pictures in a row, how long the pictures must be timely before the step above is tried, how long ago it was,
+     * and the seconds after a change that count for nothing. */
+    int steady_step = 0;
+    bool steady_trying = false; /* the last step up has not proven itself yet */
+    double steady_late = 0, steady_good = 0, steady_wait = kSteadyFirstWait, steady_since_up = 0, steady_settle = 0;
 };
 
 namespace {
@@ -399,6 +411,22 @@ int current_display_refresh_millihertz(const DisplayRuntime *d) {
     return index >= 0 && index < shown ? displays[index].refresh_millihertz : 0;
 }
 
+/* video.steady_60 holds the other settings within what a phone's graphics chip draws in a sixtieth of a second. It
+ * leaves their values alone, which come back when it is turned off. */
+bool steady_60(const DisplayOptions &o) {
+    return o.steady_60 && zcfg_get_bool(o.steady_60);
+}
+
+int frame_rate_in_effect(const DisplayOptions &o) {
+    if (!o.frame_rate)
+        return DISPLAY_FRAME_RATE_ORIGINAL;
+    if (steady_60(o))
+        for (int i = DISPLAY_FRAME_RATE_ORIGINAL + 1; i < DISPLAY_FRAME_RATE_DISPLAY; i++)
+            if (kFrameRateValues[i] == 60)
+                return i;
+    return zcfg_get_int(o.frame_rate);
+}
+
 /* video.frame_rate: the rates of the step service. The game's logic rate is its field rate over
  * its fields per frame, the same whichever field rate runs, so a numbered value keeps its
  * proportion to it: 60 is twice the logic rate. */
@@ -406,7 +434,7 @@ void apply_frame_rate(void *user) {
     DisplayRuntime *d = static_cast<DisplayRuntime *>(user);
     if (d->stopped)
         return;
-    const int choice = d->options.frame_rate ? zcfg_get_int(d->options.frame_rate) : DISPLAY_FRAME_RATE_ORIGINAL;
+    const int choice = frame_rate_in_effect(d->options);
     const int field_rate = d->field_rate_millihertz > 0 ? d->field_rate_millihertz : kNtscMillihertz;
     const uint32_t nominal = static_cast<uint32_t>((field_rate + 500) / 1000 * 1000 / d->fields_per_frame);
     uint32_t logic = nominal, picture = nominal;
@@ -498,8 +526,10 @@ void apply_shadows(void *user) {
     DisplayRuntime *d = static_cast<DisplayRuntime *>(user);
     if (d->stopped || !d->options.shadows)
         return;
-    if (d->options.shadow_quality)
-        zr_scene_set_shadow_size(d->render, kShadowSizes[zcfg_get_int(d->options.shadow_quality)]);
+    if (d->options.shadow_quality) {
+        const int size = kShadowSizes[zcfg_get_int(d->options.shadow_quality)];
+        zr_scene_set_shadow_size(d->render, steady_60(d->options) ? std::min(size, kShadowSizes[1]) : size);
+    }
     if (d->options.shadow_strength)
         zr_scene_set_shadow_strength(d->render, zcfg_get_float(d->options.shadow_strength));
     if (d->options.shadow_softness)
@@ -538,7 +568,12 @@ void apply_picture(void *user) {
     p.lens_flare = o.lens_flare && zcfg_get_bool(o.lens_flare) ? 1 : 0;
     p.fmv_filter = (!d->step && o.fmv_filter) ? zcfg_get_int(o.fmv_filter) : ZR_FMV_FILTER_ORIGINAL;
     /* The pictures per second: the numbered frame rates, or the display's refresh rate. */
-    const int rate = o.frame_rate ? zcfg_get_int(o.frame_rate) : DISPLAY_FRAME_RATE_ORIGINAL;
+    if (steady_60(o)) {
+        p.occlusion = p.bounce = p.reflections = p.lens_flare = 0;
+        p.dof = ZR_DOF_OFF;
+        p.antialiasing_level = std::min<int>(p.antialiasing_level, ZR_ANTIALIASING_2X);
+    }
+    const int rate = frame_rate_in_effect(o);
     if (rate >= 0 && rate < static_cast<int>(sizeof(kFrameRateValues) / sizeof(kFrameRateValues[0]))) {
         p.picture_rate = kFrameRateValues[rate];
     } else if (rate == DISPLAY_FRAME_RATE_DISPLAY) {
@@ -608,11 +643,37 @@ void apply_hdr(void *user) {
                    kHdrModes[std::clamp(mode, 0, ZR_HDR_COUNT - 1)], static_cast<double>(paper_white));
 }
 
-void apply_resolution(void *user) {
-    DisplayRuntime *d = static_cast<DisplayRuntime *>(user);
-    if (d->stopped || !d->options.resolution)
-        return;
+/* The resolution's steps under video.steady_60, in parts of the chosen one: 1080, 900, 720 and 600 lines. */
+const double kSteadySteps[] = {1.0, 5.0 / 6.0, 2.0 / 3.0, 5.0 / 9.0};
+const int kSteadyLastStep = static_cast<int>(sizeof(kSteadySteps) / sizeof(kSteadySteps[0])) - 1;
+/* Never below the lines of the console's own picture. */
+const int kSteadyLeastLines = 448;
+
+/* The lines of the first step: the chosen ones, 1080 at most. */
+int steady_base_lines(const DisplayRuntime *d) {
     const int value = zcfg_get_int(d->options.resolution);
+    if (value == DISPLAY_RESOLUTION_WINDOW) {
+        int height = 0;
+        zr_context_picture_rect(d->render, nullptr, nullptr, nullptr, &height);
+        if (height > 1)
+            return std::min(height, 1080);
+    }
+    return kResolutionLines[std::min<int>(value, DISPLAY_RESOLUTION_1080P)];
+}
+
+/* The lines of a step, 0 where there is none: the original resolution stays as it is. */
+int steady_lines(const DisplayRuntime *d, int step) {
+    const int lines = steady_base_lines(d);
+    const int scaled = static_cast<int>(static_cast<double>(lines) * kSteadySteps[step] + 0.5);
+    return lines > kSteadyLeastLines && scaled >= kSteadyLeastLines ? scaled : 0;
+}
+
+/* Has the chosen resolution drawn, within the limit of video.steady_60. */
+void set_chosen_resolution(DisplayRuntime *d) {
+    int value = zcfg_get_int(d->options.resolution);
+    if (steady_60(d->options) && value > DISPLAY_RESOLUTION_1080P &&
+        (value != DISPLAY_RESOLUTION_WINDOW || steady_base_lines(d) >= 1080))
+        value = DISPLAY_RESOLUTION_1080P;
     int width = 0, height = 0;
     display_resolution_size(value, &width, &height);
     zr_context_set_resolution(d->render, width, height);
@@ -621,6 +682,25 @@ void apply_resolution(void *user) {
                    width, height);
     else
         zlog_write(d->log, ZLOG_INFO, "internal resolution %s", zcfg_enum_name(d->options.resolution, value));
+}
+
+void apply_resolution(void *user) {
+    DisplayRuntime *d = static_cast<DisplayRuntime *>(user);
+    if (d->stopped || !d->options.resolution)
+        return;
+    d->steady_step = 0;
+    d->steady_late = d->steady_good = 0;
+    d->steady_wait = kSteadyFirstWait;
+    d->steady_trying = false;
+    set_chosen_resolution(d);
+}
+
+/* The picture's shape and place change its lines when they follow the window. */
+void apply_shape(void *user) {
+    DisplayRuntime *d = static_cast<DisplayRuntime *>(user);
+    if (!d->stopped && d->options.resolution && steady_60(d->options) &&
+        zcfg_get_int(d->options.resolution) == DISPLAY_RESOLUTION_WINDOW)
+        apply_resolution(user);
 }
 
 void apply_window(void *user) {
@@ -715,6 +795,13 @@ DisplayRuntime *display_start(const DisplayOptions &o, ZpWindow *window, ZrConte
                 zcfg_on_change(option, apply_picture, d);
         apply_picture(d);
     }
+    if (o.steady_60)
+        for (ZcfgOption *option : {o.scale, o.integer_aspect, o.aspect})
+            if (option)
+                zcfg_on_change(option, apply_shape, d);
+    if (o.steady_60)
+        for (void (*apply)(void *) : {apply_frame_rate, apply_shadows, apply_picture, apply_resolution})
+            zcfg_on_change(o.steady_60, apply, d);
     if (o.fmv_chroma_smoothing || o.fmv_deblocking) {
         if (o.fmv_chroma_smoothing)
             zcfg_on_change(o.fmv_chroma_smoothing, apply_fmv_video, d);
@@ -757,6 +844,56 @@ void display_own_shader_cache() {
     if (!error)
         setenv(kFolder, folder.c_str(), 0);
 #endif
+}
+
+void display_steady_turn(DisplayRuntime *d, double seconds, double pictures, double graphics_ms) {
+    if (!d || d->stopped || d->step || !d->options.resolution || !steady_60(d->options) || pictures <= 0)
+        return;
+    if (d->steady_settle > 0) {
+        d->steady_settle -= seconds;
+        return;
+    }
+    d->steady_since_up += seconds;
+    if (d->steady_trying && d->steady_since_up >= 20.0) {
+        d->steady_trying = false; /* it holds */
+        d->steady_wait = kSteadyFirstWait;
+    }
+    /* Only when the chip is busy most of a picture's time: fewer lines do not help a processor that is late. The
+     * chip's clock follows its load, so the time alone would not tell. Measured on a Pixel 8 Pro: 0.86 and more of
+     * the time while heat slows the chip and the rate falls below 57, 0.75 at 57 to 59 when the processor is late. */
+    const bool chip = graphics_ms > 0.85 * 1000.0 / pictures;
+    d->steady_late = pictures < 57.0 && chip ? d->steady_late + seconds : 0;
+    d->steady_good = pictures < 58.5 && chip ? 0 : d->steady_good + seconds;
+    int step = d->steady_step;
+    if (d->steady_late >= 2.0 && step < kSteadyLastStep && steady_lines(d, step + 1) > 0) {
+        /* A step that was tried and did not hold is tried less often. */
+        if (d->steady_trying)
+            d->steady_wait = std::min(d->steady_wait * 2.0, 240.0);
+        d->steady_trying = false;
+        step++;
+    } else if (step > 0 && d->steady_good >= d->steady_wait) {
+        step--;
+        d->steady_since_up = 0;
+        d->steady_trying = true;
+    }
+    if (step == d->steady_step)
+        return;
+    if (step > 0 && steady_lines(d, step) == 0)
+        step = 0; /* the window has become small meanwhile */
+    d->steady_step = step;
+    d->steady_late = d->steady_good = 0;
+    d->steady_settle = 1.5;
+    if (step == 0) {
+        zlog_write(d->log, ZLOG_INFO, "steady 60: the chosen resolution again (%.1f pictures a second, %.1f ms of graphics each)",
+                   pictures, graphics_ms);
+        set_chosen_resolution(d);
+        return;
+    }
+    int width = 0, height = 0;
+    zr_resolution_for_lines(steady_lines(d, step), &width, &height);
+    zr_context_set_resolution(d->render, width, height);
+    zlog_write(d->log, ZLOG_INFO, "steady 60: %d lines now (%.1f pictures a second, %.1f ms of graphics each)",
+               steady_lines(d, step), pictures, graphics_ms);
 }
 
 void display_stop(DisplayRuntime *d) {

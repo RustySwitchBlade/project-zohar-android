@@ -51,6 +51,7 @@ struct PerfStats {
      * the sums of the current period. */
     uint64_t stats_period_ns = 0;
     bool stats_log = false; /* --stats-every was given: the line goes to the log */
+    PerfFigures figures;
     /* The rows of the Performance panel: the last period's figures, a name and a value each. */
     std::vector<PerfRow> perf_rows;
     /* The last frames' work time and the last times between two pictures, in milliseconds, for
@@ -242,8 +243,14 @@ void stats_turn(PerfStats *s) {
         s->stats_start_ns = 0;
         return;
     }
-    zr_scene_set_debug_stats(1);
-    zpk_set_timing_enabled(true);
+#if defined(__ANDROID__)
+    /* The monitor alone needs neither the scene's record of each part nor the time of every eighth picture. */
+    const bool monitor_only = !s->stats_log && !s->bench && !(s->overlay && zdbg_overlay_visible(s->overlay));
+#else
+    const bool monitor_only = false;
+#endif
+    zr_scene_set_debug_stats(!monitor_only || zreport_running() ? 1 : 0);
+    zpk_set_timing_enabled(!monitor_only);
     {
         static const uint32_t sample_every = []() -> uint32_t {
             if (const char *env = std::getenv("ZOHAR_PASS_TIMING_EVERY")) {
@@ -253,7 +260,10 @@ void stats_turn(PerfStats *s) {
             }
             return 8u;
         }();
-        zr_gpu_set_pass_timing(sample_every);
+        /* About three timed pictures a second are enough for the monitor, whatever the rate, and none would leave
+         * its figure empty. */
+        const uint32_t sparse = std::clamp<uint32_t>(static_cast<uint32_t>(s->figures.pictures / 3.0), 8u, 30u);
+        zr_gpu_set_pass_timing(monitor_only && sample_every != 0 ? std::max(sample_every, sparse) : sample_every);
     }
     const uint64_t period_ns = s->stats_log ? s->stats_period_ns : 1000000000ull;
     uint64_t now = zp_time_ns();
@@ -564,6 +574,14 @@ void stats_turn(PerfStats *s) {
                 row("perf.row.game", state_text, "perf.tip.game", ZDBG_STATE_PLAIN);
         }
     }
+    s->figures.number++;
+    s->figures.seconds = static_cast<double>(now - s->stats_start_ns) / 1e9;
+    s->figures.pictures = static_cast<double>(pictures) / std::max(s->figures.seconds, 1e-3);
+    s->figures.graphics_ms = timed_all_ms > 0 && s->stats_card_times > 0
+                                 ? timed_all_ms + static_cast<double>(s->stats_card_ns) /
+                                                      static_cast<double>(s->stats_card_times) / 1e6
+                                 : timed_all_ms;
+    s->figures.longest_ms = static_cast<double>(s->stats_turn_max_ns) / 1e6;
     zp_perf_monitor(static_cast<int>(static_cast<double>(pictures) * 1e10 / static_cast<double>(now - s->stats_start_ns)),
                     static_cast<int>(cpu_share * 100.0), static_cast<int>(timed_all_ms * 100.0),
                     static_cast<int>(resident_kib() / 1024));
@@ -754,6 +772,10 @@ void perf_stats_end(PerfStats *s) {
                    1000.0,
                cpu_ms, ph[ZR_GPU_PHASE_ENCODE], ph[ZR_GPU_PHASE_ACQUIRE], ph[ZR_GPU_PHASE_SUBMIT],
                ph[ZR_GPU_PHASE_PRESENT], ph[ZR_GPU_PHASE_WAIT], pass_ms, static_cast<unsigned long long>(timed));
+}
+
+const PerfFigures &perf_stats_figures(const PerfStats *s) {
+    return s->figures;
 }
 
 void perf_stats_draw_panel(void *user) {

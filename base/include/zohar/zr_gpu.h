@@ -776,6 +776,9 @@ typedef struct ZrGpuWarmDesc {
     /* Optional output set used only after the 3D scene point (e.g. base-color-only pass before the
      * frame's last glow): warmed without per-pixel lighting or second layers. */
     uint8_t post_output_set;
+    /* The scene is never drawn depth first (ZOHAR_ZPREPASS, zr_frame.cpp): the pipelines only that needs are left
+     * out. */
+    uint8_t no_depth_first;
 } ZrGpuWarmDesc;
 /* Builds one pipeline of each draw program that the draws of desc can need, those without discards
  * included, through zr_gpu_pipeline_get as a draw would, so that a later pipeline of one of them
@@ -1066,6 +1069,10 @@ void zr_gpu_upload_timing(ZrGpuUploadTiming *out);
  * least 1 once a device exists, 0 before. A single write timed on a device that nothing uses
  * yet: the speed of the upload memory itself. Safe from any thread. */
 uint32_t zr_gpu_upload_probe_mib_s(void);
+/* Before the program ends: the compiled shaders of this run are on the disk when it returns, where the program
+ * itself keeps them for the next start (Android, base/render/gpu/zr_vk_cache.h). Elsewhere the driver keeps them
+ * and this does nothing. */
+void zr_gpu_keep_programs(void);
 
 /* ---- Compute ----
  * Work outside the drawing: compute shaders (WGSL) over storage buffers. The calls below are

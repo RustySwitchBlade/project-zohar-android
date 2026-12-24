@@ -1374,7 +1374,13 @@ int input_program_unbind(InputRuntime *rt, const std::string &name, int which) {
 }
 
 int input_program_clear(InputRuntime *rt, const std::string &name) {
+#if defined(__ANDROID__)
+    /* The keys stay, which the pages do not show there: the Back gesture and the button for the settings on the
+     * screen arrive as the Escape key. */
+    return input_program_clear_device(rt, name, false);
+#else
     return write_program(rt, name, {});
+#endif
 }
 
 int input_program_clear_device(InputRuntime *rt, const std::string &name, bool keyboard) {

@@ -861,6 +861,43 @@ body {
 #dialog.is-small .confirm { width: auto; }
 #dialog.is-small .dialog-title { font-size: 1.7rem; }
 
+/* ===== touch: no key names, the prompts are buttons (the program sets .touch and .phone on the body) ===== */
+.hit, .touch-only { display: none; }
+.touch .key { display: none; }
+.touch .prompts { gap: 1.2rem; }
+/* what a tap on the thing itself does needs no prompt */
+.touch .prompts > span:not(.prompt-action) { display: none; }
+.touch #prompt-move-box.is-shown { display: flex; align-items: center; gap: 1.2rem; }
+.touch .prompts .prompt-action {
+  position: relative;
+  display: block;
+  box-sizing: border-box;
+  height: 3rem;
+  min-width: 8rem;
+  padding: 0 1.4rem;
+  border: 0.15rem var(--line-hi);
+  border-radius: 0.8rem;
+  decorator: linear-gradient(180deg, #0a1230, #060d1d);
+  font-family: Saira;
+  font-weight: 600;
+  font-size: 1.5rem;
+  line-height: 2.7rem;
+  text-align: center;
+  color: var(--hi);
+}
+.touch .prompts .move-step { min-width: 5rem; padding: 0 0.6rem; font-family: Questrial; }
+/* room is kept only for what can be tapped */
+.touch #prompt-remove-box { display: none; }
+.touch #prompt-remove-box.is-shown { display: block; }
+/* the pointer stays where the finger was lifted: no highlight that lasts */
+.touch .prompts .prompt-action:hover { color: var(--hi); font-effect: none; }
+.touch .prompts .prompt-action:active { color: #6fe6f0; border-color: #6fe6f0; }
+/* the part that takes the finger is larger than the part that is drawn */
+.touch .hit { display: block; position: absolute; left: -0.75rem; right: -0.75rem; top: -2.65rem; bottom: -0.65rem; }
+.touch.in-game .hit { top: -2.3rem; }
+.touch .category .hit { left: -0.4rem; right: -0.4rem; top: -1.9rem; bottom: -1.4rem; }
+.phone .row-name + .bind-cell { display: none; }   /* the keyboard's column */
+
 /* ===== reduced motion =====
    RmlUi can't read the system setting, so the program switches this theme on from
    its own setting. Highlights then switch instantly, the shine

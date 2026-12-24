@@ -95,7 +95,13 @@ void run_file_sink(void *user, int channel, int level, const char *text) {
                      level_name(level), zlog_channel_name(channel), text);
     else
         std::fprintf(f, "[%9.3f] [%s] %s: %s\n", seconds, level_name(level), zlog_channel_name(channel), text);
+#ifdef __ANDROID__
+    /* The system can end the program at any time, and a report of a problem reads the file from outside: every
+     * line reaches it at once. The run's lines are few, those of the debug level aside. */
+    if (level >= ZLOG_INFO)
+#else
     if (level >= ZLOG_WARN)
+#endif
         std::fflush(f);
 }
 

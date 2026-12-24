@@ -14,6 +14,15 @@ void perf_stats_set_overlay(PerfStats *s, ZdbgOverlay *overlay);
 void perf_stats_set_period(PerfStats *s, int seconds);
 /* Adds this main turn to the statistics, and writes the line or the panel's rows at the end of a period. */
 void perf_stats_turn(PerfStats *s);
+/* The figures of the last whole period. number counts the periods, so that a reader sees a new one. */
+struct PerfFigures {
+    uint64_t number = 0;
+    double seconds = 0;
+    double pictures = 0;     /* a second */
+    double graphics_ms = 0;  /* of a picture on the graphics chip, 0 when none was timed */
+    double longest_ms = 0;   /* the longest main turn */
+};
+const PerfFigures &perf_stats_figures(const PerfStats *s);
 /* The lines written once at the end of the session (the vertex stage comparison's totals). */
 void perf_stats_end(PerfStats *s);
 /* The Performance panel's draw function, with the PerfStats as its user pointer. */

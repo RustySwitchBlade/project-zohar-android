@@ -50,6 +50,7 @@ struct DisplayOptions {
     ZcfgOption *pause_unfocused = nullptr; /* bool, followed by the session (session.cpp) */
     ZcfgOption *vertex_stage = nullptr;    /* ZR_VERTEX_STAGE_, applied at the next frame */
     ZcfgOption *resolution = nullptr;      /* DISPLAY_RESOLUTION_, applied at the next frame */
+    ZcfgOption *steady_60 = nullptr;       /* bool, Android only: 60 pictures a second before the costly effects */
     ZcfgOption *lighting = nullptr;        /* ZR_LIGHTING_, applied at the next frame */
     ZcfgOption *mipmaps = nullptr;         /* ZR_MIPMAPS_, applied at the next frame */
     ZcfgOption *anisotropy = nullptr;      /* off, 2x, 4x, 8x, 16x, applied at the next frame */
@@ -147,6 +148,11 @@ DisplayRuntime *display_start(const DisplayOptions &o, ZpWindow *window, ZrConte
 /* Writes the window's windowed size and place back to the options and stops applying changes.
  * The runtime stays allocated: the registry's change callbacks keep its address. */
 void display_stop(DisplayRuntime *d);
+/* With video.steady_60, once per period of the statistics while the game is played: takes the resolution down a step
+ * when the graphics chip cannot keep 60 pictures a second, as when a phone gets hot and slows it down, and tries the
+ * step above again after a while. seconds is the period's length, pictures its rate, graphics_ms the time of a
+ * picture on the chip. The setting video.resolution keeps its value. */
+void display_steady_turn(DisplayRuntime *d, double seconds, double pictures, double graphics_ms);
 
 /* One function per option for the settings pages. Each sets the option and so applies it. */
 void display_set_window_mode(DisplayRuntime *d, int mode); /* ZP_ */

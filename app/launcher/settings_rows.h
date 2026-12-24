@@ -110,7 +110,12 @@ struct SettingsComponent {
 struct SettingsRows {
     ZcfgRegistry *registry = nullptr;
     InputRuntime *input = nullptr;                          /* may be null: no controls */
-    std::string device = ZI_PROFILE_KEYBOARD;               /* the device whose bindings the page of the controls shows */
+    /* The device whose bindings the page of the controls shows. */
+#if defined(__ANDROID__)
+    std::string device = ZI_PROFILE_GAMEPAD;
+#else
+    std::string device = ZI_PROFILE_KEYBOARD;
+#endif
     std::vector<std::pair<std::string, std::string>> games; /* id and label */
     std::function<std::vector<SettingsSaves>()> saves;      /* reads the saves of each game that can move them */
     std::vector<SettingsComponent> components;

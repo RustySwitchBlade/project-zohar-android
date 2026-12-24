@@ -1,9 +1,12 @@
 #include "launcher_list.h"
 
+#include "zohar/zp.h"
+
 #include <RmlUi/Core.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 /* The room kept between the focused row and the list's edges, for the fades, in rem. */
 static const float kScrollRoom = 3.5f;
@@ -77,8 +80,22 @@ Rml::Element *launcher_with_class(Rml::Element *element, const char *name) {
 void launcher_add_tab(Rml::ElementDocument *document, Rml::Element *tabs) {
     Rml::ElementPtr tab = document->CreateElement("div");
     tab->SetClass("category", true);
-    tab->SetInnerRML("<div class=\"halo\"/><div class=\"fill\"/><span/>");
+    tab->SetInnerRML("<div class=\"hit\"/><div class=\"halo\"/><div class=\"fill\"/><span/>");
     tabs->AppendChild(std::move(tab));
+}
+
+bool launcher_touch(Rml::ElementDocument *document) {
+    return document->GetElementById("body")->IsClassSet("touch");
+}
+
+bool launcher_touch_pad(int device) {
+#if defined(__ANDROID__)
+    char name[64];
+    return zp_gamepad_name(device, name, sizeof(name)) == Z_OK && !std::strcmp(name, "Zohar Touch Controls");
+#else
+    (void)device;
+    return false;
+#endif
 }
 
 void launcher_mark_arrows(Rml::Element *value, bool left, bool right) {

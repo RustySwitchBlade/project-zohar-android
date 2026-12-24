@@ -59,6 +59,20 @@ adb logcat -s zohar SDL
 
 `-S` ends a running instance first: a start with arguments never reaches a program that is already open.
 
+`--set KEY=VALUE` changes a setting for that run only. An application is started without an environment, so `--env ZOHAR_NAME=VALUE`, which only the Android version has, stands in for the switches the renderer reads from it, such as `ZOHAR_VK_CACHE=0` (no saved shaders) and `ZOHAR_ZPREPASS=1` (the scene's depth drawn first, as on a computer).
+
+## Compiled shaders
+
+A phone's graphics driver needs over a minute to compile the shaders of a game session. The program keeps the result in `cache/shaders/` of its folder on the shared storage (`game.vkcache` and `menus.vkcache`, a few megabytes), so only the first start takes that long. Another version of the graphics driver, or graphics settings that were not used before, compile what is missing once more. The files can be deleted at any time.
+
+The graphics library has no function for this. `base/render/gpu/zr_vk_cache.cpp` answers in its place when the library looks up the driver's functions (the linker option `--wrap=dlsym` in `base/CMakeLists.txt`), and gives the driver a pipeline cache where the library names none. A file that is damaged, or with which the program ended early twice in a row, is thrown away.
+
+## Steady 60 fps
+
+*Steady 60 fps*, first in the Graphics settings and off by default, runs the game at 60 pictures a second and holds back what a phone cannot draw in that time: ambient occlusion, bounce light, reflections, depth of field and lens flare stay off, shadow detail stays at medium or below, smoothing at 2x and the resolution at 1080p or below. When heat makes the phone slow its graphics chip down, the resolution goes down in steps to 900, 720 and 600 lines and comes back later (`display_steady_turn` in `app/settings/display.cpp`). The player's own choices are kept and return when it is turned off.
+
+Measured on a Pixel 8 Pro in Episode I at 1080p, with dynamic shadows and anti-aliasing: 59.4 to 59.8 pictures a second in the scene `cf0210`, 58.5 to 59 in a battle. With all the extra effects on and without this setting, the same scene ran at 35 to 40.
+
 ## Reporting a problem
 
 **Report a problem**, in the launcher's menu and in the settings over a game, opens a screen of its own (`ReportActivity.java`). A long press on the application's icon offers it too, for when the program does not start. The player writes what happened, chooses what goes along and can see all of it, and then:
@@ -86,10 +100,12 @@ The play log can be switched off in the settings (Advanced, Tools, Play log).
 ## What works and what does not
 
 - Built and packaged: the whole program for arm64 with all three game modules (`libmain.so`, about 33 MB without debug information), SDL, the Java part and the program's files. The package is about 35 MB. The license texts are in it too (`assets/LICENSE.txt` and `assets/licenses/`).
-- Written but untested: the back gesture as Escape, and leaving a game session and coming back.
-- Version 0.1.1 ran on a Pixel 8 Pro (Android 17, Mali-G715): the launcher, and Episode I to its title screen at the game's 30 pictures a second. Version 0.4.2 has not been tried on a phone yet.
+- Tried on a Pixel 8 Pro (Android 17, Mali-G715), which is the only phone so far: the launcher and its settings, preparing the graphics, and in Episode I the title screen, loading a save of version 0.1.1, walking in the first scene, a battle, the settings over the game, leaving a session and coming back, quitting to the launcher, and the screen that reports a problem.
+- Not tried yet: a long session, saving inside the game, a real gamepad, and Episodes II and III.
 - Version 0.4.2 on the emulator of the Android SDK (Android 14, graphics in software, so about one picture a second): the launcher, leaving it and coming back, preparing the graphics, Episode I's title screen and a first scene of the field, and the reports of problems.
 - Touch controls in a game session (`TouchControls.java`, `ZoharPadBridge.java`): a directional pad, two sticks, face buttons, shoulders and triggers, Select and Start, which the program sees as a gamepad, and a small Zohar at the top that opens the settings over the game (Escape). While the settings are open the pad makes way and touches act as a pointer. No L3/R3, no way to move or resize the controls yet.
+- The launcher and the settings show buttons to tap instead of the names of keys, and their lists follow the finger. With a real gamepad they show its buttons.
+- *Confirm and back buttons*, first in the Controls settings: whether Cross or Circle confirms, for the games and for the menus. The signs the game shows follow.
 - A monitor on the screen in a game session: pictures a second, processor, graphics card and memory. A touch opens or folds it.
 - Cheats in the settings (Gameplay, Cheats), off by default: full HP and EP, maximum money, maximum tech, ether and skill points, level 99, and 99 of every item. Not confirmed on a device yet.
 - Known to be missing:

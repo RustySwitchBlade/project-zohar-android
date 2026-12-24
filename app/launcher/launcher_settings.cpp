@@ -922,6 +922,16 @@ void launcher_settings_returned(LauncherSettings *s) {
         launcher_settings_reload(s);
 }
 
+/* Whether a gamepad other than the one drawn on the phone's screen is there, to take a new button from. */
+static bool real_gamepad() {
+    ZiDeviceInfo pads[16];
+    const int count = std::min(zi_gamepad_list(pads, 16), 16);
+    for (int i = 0; i < count; i++)
+        if (!launcher_touch_pad(pads[i].device))
+            return true;
+    return false;
+}
+
 std::string launcher_settings_select_text(const LauncherSettings *s) {
     if (s->left)
         return ui_text("launcher.home.select");
@@ -930,6 +940,8 @@ std::string launcher_settings_select_text(const LauncherSettings *s) {
     const SettingsRow &row = s->shown[static_cast<size_t>(s->focus)].row;
     if (row.kind == SETTINGS_ROW_ACHIEVEMENT)
         return ""; /* there is nothing to choose */
+    if (row.kind == SETTINGS_ROW_BIND && launcher_touch(s->document) && real_gamepad())
+        return ui_text("launcher.controls.change");
     const int link = row.link;
     return ui_text(link == SETTINGS_LINK_EXPORT     ? "launcher.saves.export"
                    : link == SETTINGS_LINK_LICENSES ? "launcher.setup.data_folder"
@@ -1101,8 +1113,9 @@ HomeMove launcher_settings_pointer(LauncherSettings *s, Rml::Event &event) {
         set_focus(s, index);
         if (launcher_with_class(target, "path-clear"))
             reset_row(s);
-        else if (!launcher_with_class(target, "arrow"))
-            choose(s);
+        else if (!launcher_with_class(target, "arrow") &&
+                 !(s->shown[static_cast<size_t>(index)].row.kind == SETTINGS_ROW_BIND && launcher_touch(s->document)))
+            choose(s); /* by touch, a control's row only takes the focus: Clear, Default and Change are buttons */
     }
     return MOVE_NONE;
 }

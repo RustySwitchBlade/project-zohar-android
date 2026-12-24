@@ -47,6 +47,10 @@ std::string launcher_fitted(Rml::Element *element, std::string text, float width
 std::string launcher_accents_up(std::string text);
 /* The ancestor of an element, or itself, that has the class. */
 Rml::Element *launcher_with_class(Rml::Element *element, const char *name);
+/* Whether the document shows buttons to tap instead of the names of keys (HOME_FAMILY_TOUCH). */
+bool launcher_touch(Rml::ElementDocument *document);
+/* Whether a gamepad is the one drawn on the phone's screen (android/, ZoharPadBridge.java). */
+bool launcher_touch_pad(int device);
 /* Adds a tab to a row of tabs; its text is its last child. */
 void launcher_add_tab(Rml::ElementDocument *document, Rml::Element *tabs);
 

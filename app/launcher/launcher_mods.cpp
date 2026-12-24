@@ -22,7 +22,7 @@ struct Shown {
 struct LauncherMods {
     ModsSource source;
     LauncherList list;
-    Rml::Element *tabs = nullptr, *pane = nullptr, *folder = nullptr, *note = nullptr, *remove = nullptr;
+    Rml::Element *tabs = nullptr, *pane = nullptr, *folder = nullptr, *note = nullptr, *remove = nullptr, *move = nullptr;
     std::vector<Shown> shown;
     int game = 0;
     int focus = -1; /* the index in shown, or its size for the folder's button */
@@ -131,6 +131,7 @@ void write_pane(LauncherMods *m) {
         }
     }
     m->remove->SetClass("is-shown", row && row->kind == MODS_ROW_MOD && !row->path.empty());
+    m->move->SetClass("is-shown", row && row->kind == MODS_ROW_MOD && row->on);
     if (text == m->pane_text)
         return;
     m->pane_text = text;
@@ -327,6 +328,7 @@ LauncherMods *launcher_mods_create(Rml::ElementDocument *document, const ModsSou
     m->folder = document->GetElementById("mods-folder");
     m->note = document->GetElementById("mods-note");
     m->remove = document->GetElementById("prompt-remove-box");
+    m->move = document->GetElementById("prompt-move-box");
     for (const std::string &name : source.games) {
         launcher_add_tab(document, m->tabs);
         m->tabs->GetLastChild()->GetLastChild()->SetInnerRML(launcher_encode(name));
@@ -438,8 +440,9 @@ void launcher_mods_pointer(LauncherMods *m, Rml::Event &event) {
             set_focus(m, index, false);
         if (Rml::Element *arrow = launcher_with_class(target, "arrow"))
             step_value(m, arrow->IsClassSet("arrow-left") ? -1 : 1);
-        else
-            choose(m);
+        else if (const ModsRow *row = focused(m);
+                 !(row && row->kind == MODS_ROW_MOD && row->on && launcher_touch(m->list.document)))
+            choose(m); /* by touch, a mod in use only takes the focus: buttons move it */
     }
 }
 

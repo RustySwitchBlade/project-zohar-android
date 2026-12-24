@@ -268,8 +268,15 @@ void zsettings_page_help(const ZcfgOption *o, char *text, size_t size) {
     }
     if (note)
         plain(text, size, note);
-    std::snprintf(key, sizeof(key), "settings.%s", zcfg_key(o));
+    description = nullptr;
+#if defined(__ANDROID__)
+    std::snprintf(key, sizeof(key), "settings.%s.touch", zcfg_key(o)); /* without the names of keys */
     description = english(key);
+#endif
+    if (!description) {
+        std::snprintf(key, sizeof(key), "settings.%s", zcfg_key(o));
+        description = english(key);
+    }
     if (description) {
         n = std::strlen(text);
         if (n > 0 && n + 1 < size)

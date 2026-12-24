@@ -1020,8 +1020,14 @@ void zi_handle_event(const ZpEvent *event) {
         break;
     case ZP_EVENT_MOUSE_BUTTON:
         if (event->b) {
+#if defined(__ANDROID__)
+            /* A finger on the screen is no mouse button to bind: it ends the waiting. */
+            if (g.capture.state == ZI_CAPTURE_WAITING)
+                g.capture.state = ZI_CAPTURE_CANCELLED;
+#else
             if (capture_takes(nullptr))
                 capture_found(ZI_SOURCE_MOUSE_BUTTON, event->a, -1);
+#endif
             if (event->a >= 0 && static_cast<size_t>(event->a) < kMouseBitsetSize)
                 g.mouse_buttons.set(static_cast<size_t>(event->a));
         } else {

@@ -1074,6 +1074,13 @@ int zp_gamepad_model(int device, char *out, size_t size) {
 }
 
 int zp_gamepad_family(int device) {
+#if defined(__ANDROID__)
+    /* The pad drawn on the screen has the four shapes on its buttons (android/, TouchControls.java) and no maker
+     * that would tell. */
+    const char *name = SDL_GetGamepadNameForID(static_cast<SDL_JoystickID>(device));
+    if (name && !std::strcmp(name, "Zohar Touch Controls"))
+        return ZP_GAMEPAD_SHAPES;
+#endif
     switch (SDL_GetGamepadTypeForID(static_cast<SDL_JoystickID>(device))) {
     case SDL_GAMEPAD_TYPE_XBOX360:
     case SDL_GAMEPAD_TYPE_XBOXONE: return ZP_GAMEPAD_XBOX;

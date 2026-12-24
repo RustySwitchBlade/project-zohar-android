@@ -153,13 +153,22 @@ std::string ui_option_text_key(const ZcfgOption *o) {
     return key ? std::string(key) : std::string("settings.") + zcfg_key(o);
 }
 
+/* The key of the words for a phone, which has no keyboard to name keys of, where the texts have some. */
+static std::string for_this_device(std::string key) {
+#if defined(__ANDROID__)
+    if (const std::string touch = key + ".touch"; zstr_known(touch.c_str()))
+        return touch;
+#endif
+    return key;
+}
+
 std::string ui_option_label(const ZcfgOption *o) {
-    std::string key = ui_option_text_key(o) + ".label";
+    std::string key = for_this_device(ui_option_text_key(o) + ".label");
     return zstr_known(key.c_str()) ? zstr_get(key.c_str()) : zcfg_key(o);
 }
 
 std::string ui_option_description(const ZcfgOption *o) {
-    std::string key = ui_option_text_key(o);
+    std::string key = for_this_device(ui_option_text_key(o));
     return zstr_known(key.c_str()) ? zstr_get(key.c_str()) : "";
 }
 

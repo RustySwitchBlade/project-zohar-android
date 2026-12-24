@@ -102,6 +102,13 @@ set_source_files_properties(runtime/zrt.cpp runtime/zmem.cpp script/zbc.cpp rend
     render/services/zr_effects.cpp render/services/zr_levels.cpp PROPERTIES COMPILE_OPTIONS "${_fp_strict_options}")
 target_link_libraries(zohar_base PRIVATE zohar_warnings zohar_stb zohar_toml zohar_xxhash zohar_zstd zohar_lz4 zohar_chdr zohar_wgpu zohar_imgui zohar_rmlui zohar_smaa SDL3::SDL3)
 
+# The compiled shaders are kept between two starts (zr_vk_cache.h): the call with which the graphics library
+# finds the driver goes through that file.
+if(ANDROID)
+    target_sources(zohar_base PRIVATE render/gpu/zr_vk_cache.cpp)
+    target_link_options(zohar_base INTERFACE -Wl,--wrap=dlsym)
+endif()
+
 # Movie decoding uses the separately built shared libraries when they are present.
 if(ZOHAR_HAVE_FFMPEG)
     target_compile_definitions(zohar_base PRIVATE ZOHAR_HAVE_FFMPEG)

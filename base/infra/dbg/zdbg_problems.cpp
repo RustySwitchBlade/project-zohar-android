@@ -564,7 +564,11 @@ void zdbg_problems_draw_marks(bool indicator, float top) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("(+%d)", waiting);
             }
+#if defined(__ANDROID__)
+            ImGui::TextDisabled("%s", zstr_get("problems.notice.hint.touch"));
+#else
             ImGui::TextDisabled("%s", zstr_get("problems.notice.hint"));
+#endif
         }
         ImGui::End();
         ImGui::PopFont();

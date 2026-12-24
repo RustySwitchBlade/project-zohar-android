@@ -302,6 +302,7 @@ struct Clock {
     ZrtClockMode mode = ZRT_CLOCK_TIMER;
     uint64_t field_ns = 1001000000000ull / 60000ull;
     bool started = false;
+    bool on_time = false;     /* a span met its deadline and none after it took the late way (slightly_late) */
     uint64_t frame_start = 0; /* in the mode's own time base */
     uint64_t last_end_ns = 0; /* wall time when the last wait returned */
     std::atomic<uint64_t> frames{0};
@@ -563,7 +564,8 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
 
     ZrtClockMode mode;
     uint64_t field_ns, frame_start;
-    bool started;
+    bool started, on_time;
+    uint64_t carried; /* what the span before this one ended after its deadline and left to this one */
     uint64_t (*audio_ns)(void *);
     void *audio_user;
     int speed;
@@ -574,6 +576,8 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
         speed = g_clock.speed.load();
         frame_start = g_clock.frame_start;
         started = g_clock.started;
+        on_time = started && g_clock.on_time;
+        carried = started && g_clock.last_end_ns > frame_start ? g_clock.last_end_ns - frame_start : 0;
         audio_ns = g_clock.audio_ns;
         audio_user = g_clock.audio_user;
     }
@@ -628,6 +632,7 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
     } else {
         uint64_t deadline = frame_start + span_of(field_ns);
         if (now <= deadline) {
+            on_time = true;
             if (audio) {
                 /* The audio position advances in device blocks, so wait in short timer sleeps.
                  * Convert remaining audio time to wall time when speed > normal, and cap each
@@ -661,7 +666,20 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
              * single-frame draw rate. Leave *late = 0 and *actual_millionths at planned so
              * callers neither pad an extra interlaced field nor double-count catch-up. */
             const bool ff_catchup = !audio && speed > ZRT_SPEED_NORMAL && over <= 150000000ull;
-            if (ff_catchup) {
+#ifdef __ANDROID__
+            /* A picture that is late by less than half its time moves nothing: the next one is due when it would have
+             * been. Without this every small delay is added to all that follow, and a rate the phone does reach on
+             * average is never held. More than that counts as late, as elsewhere, and so does everything after it
+             * until a picture is on time again: a phone that cannot keep the rate would else be late by turns, a
+             * little and a lot, and the movement would jerk. */
+            const bool slightly_late = on_time && !audio && actual_millionths && speed == ZRT_SPEED_NORMAL &&
+                                       over <= span_of(field_ns) / 2;
+            on_time = slightly_late;
+#else
+            const bool slightly_late = false;
+            (void)carried;
+#endif
+            if (ff_catchup || slightly_late) {
                 next_start = deadline;
             } else {
                 uint64_t extra = (over + field_ns - 1) / field_ns;
@@ -690,6 +708,12 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
                     next_start =
                         (audio && extra <= kAudioCatchupMaxFields && elapsed > frame_ns) ? (frame_start + frame_ns)
                                                                                          : now;
+#ifdef __ANDROID__
+                    /* More than a whole frame is not told to the caller. What of it comes from the slightly late
+                     * picture before is left to the next one, so that the game does not fall behind its sound. */
+                    if (!audio && speed == ZRT_SPEED_NORMAL && elapsed > frame_ns)
+                        next_start = now - std::min(elapsed - frame_ns, carried);
+#endif
                 } else {
                     if (audio) {
                         next_start = extra > kAudioCatchupMaxFields ? now : deadline;
@@ -718,6 +742,7 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
         g_clock.frame_start = next_start;
         g_clock.last_end_ns = end_wall;
         g_clock.started = true;
+        g_clock.on_time = on_time;
     }
 }
 

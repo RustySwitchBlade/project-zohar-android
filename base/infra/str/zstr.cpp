@@ -269,7 +269,14 @@ bool zstr_known(const char *key) {
 const char *zstr_get(const char *key) {
     Store &s = store();
     std::lock_guard<std::mutex> lock(s.mutex);
-    const std::string_view k(key);
+    std::string_view k(key);
+#ifdef __ANDROID__
+    /* A phone has no keyboard: a text that names keys has another one for it, under its key and ".touch". */
+    char touch[160];
+    const int length = std::snprintf(touch, sizeof(touch), "%s.touch", key);
+    if (length > 0 && static_cast<size_t>(length) < sizeof(touch) && s.english.find(std::string_view(touch)) != s.english.end())
+        k = touch;
+#endif
     if (const char *t = usable(s, k))
         return t;
     auto e = s.english.find(k);

@@ -329,8 +329,12 @@ bool read_data_state(Launcher *l, bool now) {
     return true;
 }
 
-/* Whether a picture's scene has its converted disc (and render packs) ready to be drawn. */
+/* Whether a picture's scene has its converted disc (and render packs) ready to be drawn. Never on Android: a
+ * second run of the program draws the pictures (art_draw_batch), and an app there cannot start itself again. */
 bool art_recipe_ready(const GameDataState &state, const ArtRecipe *r) {
+#ifdef __ANDROID__
+    return false;
+#endif
     if (!r || !state.can_start())
         return false;
     const size_t disc = static_cast<size_t>(std::max(r->disc, 1) - 1);
@@ -2687,6 +2691,8 @@ void open_screen(Launcher *l) {
             home_set_pad_family(l->home, ZP_GAMEPAD_XBOX);
         else if (pad == "nintendo")
             home_set_pad_family(l->home, ZP_GAMEPAD_NINTENDO);
+        else if (pad == "touch")
+            home_set_pad_family(l->home, HOME_FAMILY_TOUCH);
     }
 }
 

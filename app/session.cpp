@@ -1224,6 +1224,18 @@ bool service(void *user) {
     }
     update_cursor(s);
     perf_stats_turn(s->stats);
+#if defined(__ANDROID__)
+    /* The settings over the game, a pause, another speed and loading say nothing about the play. */
+    if (static uint64_t seen = 0; perf_stats_figures(s->stats).number != seen) {
+        const PerfFigures &figures = perf_stats_figures(s->stats);
+        seen = figures.number;
+        ZrtClockCounters clock = {};
+        zrt_clock_counters(&clock);
+        if (!s->unfocused && !game_menu_is_open(s->menu) && !clock.paused && clock.speed_percent == ZRT_SPEED_NORMAL &&
+            figures.longest_ms < 250.0)
+            display_steady_turn(s->display, figures.seconds, figures.pictures, figures.graphics_ms);
+    }
+#endif
     play_log_turn(s->play_log);
     cheats_turn(s->log);
     {
@@ -2157,6 +2169,7 @@ int app_run_session(const AppArgs &args) {
         if (errors != 0 || frames < static_cast<uint64_t>(args.frame_limit))
             status = Z_EXIT_ERROR;
     }
+    zr_gpu_keep_programs();
     debug_end(s.debug);
     speed_stop();
     disc_packs_destroy(s.disc_packs);

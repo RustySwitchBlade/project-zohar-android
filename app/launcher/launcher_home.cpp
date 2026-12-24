@@ -114,8 +114,10 @@ const char *const kMenuIds[] = {"play", "settings", "mods", "achievements", "qui
  * achievements in the menus is that of the screen that reports a problem (zp_report_problem). */
 #if defined(__ANDROID__)
 const char kFourthItem[] = "launcher.report.menu";
+const int kNoPad = HOME_FAMILY_TOUCH;
 #else
 const char kFourthItem[] = "settings.group.achievements";
+const int kNoPad = HOME_FAMILY_KEYBOARD;
 #endif
 
 } // namespace
@@ -191,6 +193,7 @@ struct LauncherHome {
     Move held = MOVE_NONE; /* a held key or button, repeated */
     uint64_t repeat_ns = 0, held_ns = 0; /* when it goes on, and since when it is held */
     bool held_pointer = false;           /* it is an arrow under the mouse */
+    bool held_pending = false;           /* and has not acted yet: the finger on it may be about to draw the list along */
     int held_row = -1;                   /* the row of the settings whose value it changes */
     Move stick = MOVE_NONE;
     int stick_x = 0, stick_y = 0;
@@ -204,7 +207,12 @@ struct LauncherHome {
     uint64_t rstick_waits_until_ns = 0;
     Rml::Element *pressed = nullptr;
     uint64_t pressed_until = 0;
-    int pad_family = -1; /* the last gamepad used, -1 the keyboard */
+    int pad_family = kNoPad; /* the last gamepad used, or HOME_FAMILY_* */
+    /* A finger that draws a list along: the list, where the finger and the list were when it came down, and whether
+     * it has moved far enough to be no tap. */
+    Rml::Element *drag = nullptr;
+    float drag_y = 0.0f, drag_top = 0.0f;
+    bool dragging = false;
     ZcfgOption *launcher_swap_confirm = nullptr; /* input.launcher_swap_confirm: swap south/east in launcher & settings */
 
     int sizes = 0; /* of the window since the letters of other sizes were freed */
@@ -611,14 +619,23 @@ void start_held(LauncherHome *h, Move move) {
 
 /* An arrow of a value is pressed with the mouse. */
 void hold_arrow(LauncherHome *h, Move move) {
-    start_held(h, move);
+    if (kNoPad == HOME_FAMILY_TOUCH) {
+        /* A finger: the step comes when it is lifted, or when it stays (repeat_held). */
+        h->held = move;
+        h->held_row = h->screen == SCREEN_SETTINGS ? launcher_settings_row(h->settings) : -1;
+        h->held_ns = zp_time_ns();
+        h->repeat_ns = h->held_ns + kRepeatFirstNs;
+        h->held_pending = true;
+    } else {
+        start_held(h, move);
+    }
     h->held_pointer = true;
 }
 
 void let_go_arrow(LauncherHome *h) {
     if (h->held_pointer)
         h->held = MOVE_NONE;
-    h->held_pointer = false;
+    h->held_pointer = h->held_pending = false;
 }
 
 /* The held direction goes on. */
@@ -628,6 +645,10 @@ void repeat_held(LauncherHome *h, uint64_t now) {
     if (sideways && h->screen == SCREEN_SETTINGS && launcher_settings_row(h->settings) != h->held_row) {
         h->held = MOVE_NONE;
         return;
+    }
+    if (h->held_pending) {
+        h->held_pending = false;
+        h->drag = nullptr; /* the finger holds the arrow and draws nothing along any more */
     }
     const bool fast = sideways && h->screen == SCREEN_SETTINGS && !h->dialog_open && launcher_settings_long(h->settings);
     const uint64_t held = now - h->held_ns;
@@ -732,6 +753,11 @@ Move pad_move(const Codes &c, int code, Screen screen, bool swap_confirm) {
     if (screen == SCREEN_SETTINGS && (code == c.pad_start || code == c.pad_select))
         return MOVE_MENU;
     return MOVE_NONE;
+}
+
+/* Whose button names the prompts show when this gamepad is used. */
+int family_of(int device) {
+    return launcher_touch_pad(device) ? HOME_FAMILY_TOUCH : zp_gamepad_family(device);
 }
 
 bool launcher_swap_confirm(const LauncherHome *h) {
@@ -864,6 +890,18 @@ void PointerListener::ProcessEvent(Rml::Event &event) {
                     do_move(home_, MOVE_NEXT);
                     return;
                 }
+                if (id == "prompt-select-box-2") {
+                    do_move(home_, MOVE_SELECT);
+                    return;
+                }
+                if (id == "mods-up" || id == "mods-down") {
+                    /* One place a tap: the focused mod is taken in hand, moved and put down. */
+                    launcher_mods_move(home_->mods, MOVE_BACK);
+                    launcher_mods_move(home_->mods, MOVE_SELECT);
+                    launcher_mods_move(home_->mods, id == "mods-up" ? MOVE_UP : MOVE_DOWN);
+                    launcher_mods_move(home_->mods, MOVE_BACK);
+                    return;
+                }
             }
         }
         if (home_->screen == SCREEN_MODS) {
@@ -974,6 +1012,7 @@ LauncherHome *home_create(ZrGpuDevice *gpu, int width, int height, int log, bool
     h->codes = read_codes();
     h->in_game = in_game;
     document->GetElementById("body")->SetClass("in-game", in_game);
+    document->GetElementById("body")->SetClass("phone", kNoPad == HOME_FAMILY_TOUCH);
     h->listener = new PointerListener(h);
     document->AddEventListener(Rml::EventId::Mouseover, h->listener);
     document->AddEventListener(Rml::EventId::Click, h->listener);
@@ -1017,6 +1056,8 @@ void home_set_mods(LauncherHome *h, const ModsSource &source) {
  * is on the menu entry that had it. */
 static void show_screen(LauncherHome *h, Screen screen) {
     h->held = MOVE_NONE;
+    h->drag = nullptr;
+    h->dragging = false;
     h->on_quit = false;
     if (h->in_game) {
         /* A closed window sees no events: it opens with the sticks at rest. */
@@ -1168,6 +1209,35 @@ void home_menu(LauncherHome *h) {
         move_in_settings(h, MOVE_MENU);
 }
 
+namespace {
+
+/* The list or the text under the finger that it can draw along. None on a scroll bar, which moves by itself. */
+Rml::Element *list_under_pointer(LauncherHome *h) {
+    for (Rml::Element *e = h->context->GetHoverElement(); e; e = e->GetParentNode()) {
+        if (e->GetTagName() == "scrollbarvertical")
+            return nullptr;
+        if (e->IsClassSet("rows") || e->IsClassSet("pane"))
+            return e->GetScrollHeight() > e->GetClientHeight() + 1.0f ? e : nullptr;
+    }
+    return nullptr;
+}
+
+/* Moves the list with the finger. True once the finger has gone far enough to be no tap. */
+bool drag_list(LauncherHome *h, float y) {
+    if (!h->drag)
+        return false;
+    const float moved = h->drag_y - y;
+    if (!h->dragging && std::abs(moved) < launcher_rem(h->document))
+        return false;
+    if (!h->dragging)
+        let_go_arrow(h);
+    h->dragging = true;
+    h->drag->SetScrollTop(std::clamp(h->drag_top + moved, 0.0f, h->drag->GetScrollHeight() - h->drag->GetClientHeight()));
+    return true;
+}
+
+} // namespace
+
 bool home_event(LauncherHome *h, const ZpEvent *event) {
     const Codes &c = h->codes;
     switch (event->type) {
@@ -1181,7 +1251,7 @@ bool home_event(LauncherHome *h, const ZpEvent *event) {
         const Move move = key_move(c, event->a);
         if (move == MOVE_NONE)
             return false;
-        h->pad_family = -1;
+        h->pad_family = kNoPad;
         /* A value of the settings goes on at its own pace, until the key is let go. */
         if (h->screen == SCREEN_SETTINGS && !h->dialog_open && (move == MOVE_LEFT || move == MOVE_RIGHT)) {
             if (!event->b)
@@ -1204,7 +1274,7 @@ bool home_event(LauncherHome *h, const ZpEvent *event) {
         const Move move = pad_move(c, event->b, h->screen, launcher_swap_confirm(h));
         if (move == MOVE_NONE || (move == MOVE_MENU && !h->in_game))
             return false;
-        h->pad_family = zp_gamepad_family(event->a);
+        h->pad_family = family_of(event->a);
         if (event->c)
             start_held(h, move);
         else
@@ -1235,7 +1305,7 @@ bool home_event(LauncherHome *h, const ZpEvent *event) {
             stop_held(h, h->rstick);
             h->rstick = now;
             if (now != MOVE_NONE) {
-                h->pad_family = zp_gamepad_family(event->a);
+                h->pad_family = family_of(event->a);
                 start_held(h, now);
             }
             return true;
@@ -1264,23 +1334,50 @@ bool home_event(LauncherHome *h, const ZpEvent *event) {
         stop_held(h, h->stick);
         h->stick = now;
         if (now != MOVE_NONE) {
-            h->pad_family = zp_gamepad_family(event->a);
+            h->pad_family = family_of(event->a);
             start_held(h, now);
         }
         return true;
     }
     case ZP_EVENT_MOUSE_MOVE:
+        if (drag_list(h, event->y))
+            return true;
         zui_event(h->ui, event);
         follow_pointer(h, event->x, event->y);
         if (!launcher_with_class(h->context->GetHoverElement(), "arrow"))
             let_go_arrow(h);
         return true;
     case ZP_EVENT_MOUSE_BUTTON:
-        if (!event->b)
+        if (!event->b) {
+            /* Of the row that was pressed: the finger may have slipped to the arrow of another. */
+            const bool same_row = h->screen != SCREEN_SETTINGS || launcher_settings_row(h->settings) == h->held_row;
+            const Move step = h->held_pointer && h->held_pending && !h->dragging && same_row ? h->held : MOVE_NONE;
             let_go_arrow(h);
-        zui_event(h->ui, event);
+            if (step != MOVE_NONE)
+                do_move(h, step);
+        }
+        if (!event->b && h->dragging) {
+            /* The list was drawn along: what is under the finger is not chosen. Without a place the release finds
+             * nothing under it. */
+            ZpEvent release = *event;
+            release.native = nullptr;
+            release.x = release.y = 0.0f;
+            h->context->ProcessMouseLeave();
+            zui_event(h->ui, &release);
+        } else {
+            zui_event(h->ui, event);
+        }
         if (event->b && (event->native || event->x != 0.0f || event->y != 0.0f))
             follow_pointer(h, event->x, event->y);
+        if (kNoPad == HOME_FAMILY_TOUCH) {
+            h->dragging = false;
+            h->drag = event->b ? list_under_pointer(h) : nullptr;
+            h->drag_y = event->y;
+            h->drag_top = h->drag ? h->drag->GetScrollTop() : 0.0f;
+            /* At the release, not the press: another layout between the two could lose the tap. */
+            if (!event->b)
+                h->pad_family = kNoPad;
+        }
         return true;
     case ZP_EVENT_MOUSE_WHEEL: zui_event(h->ui, event); return true;
     case ZP_EVENT_FOCUS_LOST:
@@ -1288,6 +1385,10 @@ bool home_event(LauncherHome *h, const ZpEvent *event) {
         /* What was held may never say that it was let go. */
         h->held = h->stick = h->rstick = MOVE_NONE;
         h->stick_x = h->stick_y = h->rstick_x = h->rstick_y = 0;
+        h->drag = nullptr;
+        h->dragging = false;
+        if (event->type == ZP_EVENT_GAMEPAD_REMOVED && kNoPad == HOME_FAMILY_TOUCH)
+            h->pad_family = kNoPad;
         return false;
     case ZP_EVENT_FOCUS_GAINED:
         /* Back from the folder: a mod may have been put into it. */
@@ -1336,6 +1437,8 @@ void home_update(LauncherHome *h, const std::vector<HomeEpisode> &episodes, cons
     }
     if (art_changed)
         show_art(h);
+    const bool touch = h->pad_family == HOME_FAMILY_TOUCH;
+    h->document->GetElementById("body")->SetClass("touch", touch);
     set_text(h->document, "play-text", ui_text("launcher.play"));
     set_text(h->document, "settings-text", ui_text("launcher.settings"));
     set_text(h->document, "mods-text", ui_text("launcher.mods"));
@@ -1363,6 +1466,9 @@ void home_update(LauncherHome *h, const std::vector<HomeEpisode> &episodes, cons
         set_text(h->document, "prompt-select-2", select);
         /* Nothing to choose, as on an achievement: no key stands alone. */
         h->document->GetElementById("prompt-select-2")->GetParentNode()->SetClass("is-hidden", select.empty());
+        /* A tap on a row chooses it: only what a tap there does not do is a button. */
+        h->document->GetElementById("prompt-select-box-2")
+            ->SetClass("prompt-action", touch && !select.empty() && select != ui_text("launcher.home.select"));
         if (!clear.empty())
             set_text(h->document, "prompt-clear", clear);
         h->document->GetElementById("prompt-clear-box")->SetClass("is-hidden", clear.empty());
@@ -1717,6 +1823,8 @@ const ZrGpuStyledList *home_build(LauncherHome *h) {
             h->rstick_waits_seen = false;
             h->rstick_waits_until_ns = now + 200000000ull;
             h->stick = h->rstick = h->held = MOVE_NONE;
+            h->drag = nullptr;
+            h->dragging = false;
         }
     } else if (h->screen == SCREEN_MODS) {
         launcher_mods_update(h->mods, now);

@@ -330,6 +330,16 @@ int main(int argc, char **argv) {
             args.hidden = true;
         else if (!std::strcmp(argv[i], "--no-present"))
             args.no_present = true;
+#ifdef __ANDROID__
+        else if (!std::strcmp(argv[i], "--env")) {
+            /* An app is started without an environment: --env ZOHAR_NAME=VALUE stands in for the switches the
+             * renderer reads from it. No other names. */
+            const std::string entry = value();
+            const size_t eq = entry.find('=');
+            if (entry.rfind("ZOHAR_", 0) == 0 && eq != std::string::npos)
+                setenv(entry.substr(0, eq).c_str(), entry.c_str() + eq + 1, 1);
+        }
+#endif
         else if (!std::strcmp(argv[i], "--replay"))
             args.replay = value();
         else if (!std::strcmp(argv[i], "--capture-every"))

@@ -341,6 +341,22 @@ struct KeptDraws {
     std::vector<uint32_t> indices;
 };
 
+/* Whether it pays to draw the depth of the scene's opaque parts first, in a pass of its own. The tiled graphics
+ * chips of phones sort out what is hidden by themselves; there the pass only costs a second walk through the
+ * scene, and the depth goes out to memory and back in. ZOHAR_ZPREPASS=0 or 1 overrides it, to compare. */
+static bool depth_first_pays() {
+    static const bool pays = []() {
+        if (const char *env = std::getenv("ZOHAR_ZPREPASS"))
+            return std::atoi(env) != 0;
+#ifdef __ANDROID__
+        return false;
+#else
+        return true;
+#endif
+    }();
+    return pays;
+}
+
 struct ZrContext {
     KeptDraws kept[ZR_KEEP_SLOTS];
     ZrGpuDevice *gpu = nullptr;
@@ -2640,7 +2656,7 @@ void ZrContext::execute(ZrFrame *frame) {
         zprepass_epochs.clear();
         zprepass_order.clear();
         zprepass_next = 0;
-        if (kept || pass_color != target || pass_depth != depth)
+        if (kept || pass_color != target || pass_depth != depth || !depth_first_pays())
             return;
         if (scene_point != SIZE_MAX && opening > scene_point)
             return;
@@ -5989,6 +6005,7 @@ int warm_context_programs(ZrContext *c, bool reflections, bool glow, bool (*betw
     /* The occlusion reads the base color output; the soft particles need no setting. */
     warm.occlude = picture.occlusion && (supported & (1 << ZR_GPU_OUTPUT_BASE_COLOR)) ? 1 : 0;
     warm.soft_particle = 1;
+    warm.no_depth_first = depth_first_pays() ? 0 : 1;
     /* The reachable output sets of the scene's passes (execute): full scene outputs, with and
      * without reflections, without contact shadows (for scenes/battles with no shadow cascades),
      * without base color when glow is its only reader, and the post-scene base-color-only pass

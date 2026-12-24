@@ -145,7 +145,10 @@ std::string home_dialog_text(const LauncherHome *h);
 bool home_typing(const LauncherHome *h);
 /* The id of the dialog's button chosen since the last call, once, or HOME_DIALOG_BACK. */
 int home_take_dialog(LauncherHome *h);
-/* Sets the prompt button family (-1 keyboard, or ZP_GAMEPAD_*): used by --launcher-open. */
+/* The prompts while no gamepad is in use: the names of the keyboard's keys, or on a touch screen no names at all but
+ * buttons to tap. */
+enum { HOME_FAMILY_KEYBOARD = -1, HOME_FAMILY_TOUCH = -2 };
+/* Sets the prompt button family (HOME_FAMILY_*, or ZP_GAMEPAD_*): used by --launcher-open. */
 void home_set_pad_family(LauncherHome *h, int family);
 /* Selects an episode by its index in the list. */
 void home_select(LauncherHome *h, int index);
