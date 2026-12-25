@@ -391,6 +391,7 @@ bool controls_link(LauncherSettings *s, const SettingsRow &row) {
     const SettingsPage &page = s->page;
     switch (row.link) {
     case SETTINGS_LINK_PROFILES: ask(s, ASK_PROFILES); return true;
+    case SETTINGS_LINK_TOUCH: zp_touch_controls_edit(); return true;
     case SETTINGS_LINK_ADD:
     case SETTINGS_LINK_COMBINATION: {
         const bool pair = row.link == SETTINGS_LINK_COMBINATION;
@@ -574,6 +575,9 @@ void account_dialog(LauncherSettings *s, HomeDialog *d) {
         d->text = ui_text(s->ask == ASK_ACCOUNT_NAME ? "launcher.achievements.user" : "launcher.achievements.password");
         d->has_field = true;
         d->secret = s->ask == ASK_ACCOUNT_PASSWORD && !s->account_shown;
+        d->typing = s->ask == ASK_ACCOUNT_NAME ? ZP_TYPING_USER_NAME
+                    : s->account_shown         ? ZP_TYPING_PASSWORD_SHOWN
+                                               : ZP_TYPING_PASSWORD;
         d->field = s->ask == ASK_ACCOUNT_NAME ? s->ask_name : s->account_typed;
         d->message = s->ask_error;
         button(kAskYes, s->ask == ASK_ACCOUNT_NAME ? "launcher.achievements.next" : "launcher.achievements.sign_in");

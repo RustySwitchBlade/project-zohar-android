@@ -20,7 +20,13 @@ Status: a very early release that is being worked on. See [What works and what d
 
 Requirements: CMake 3.25+, Ninja, a JDK 17, Git, and the Android SDK with NDK 27.2.12479018, a platform (android-36) and build tools 35.0.0.
 
-On Linux:
+First the movie decoding library, once (FFmpeg with dav1d inside it, a few minutes). Without it the app works and skips the movies. It needs Meson, `make` and `pkg-config` too, and Linux: its folder below `third_party/_cache` can be copied to a computer with Windows.
+
+```sh
+android/build_ffmpeg.sh
+```
+
+Then the package. On Linux:
 
 ```sh
 android/build.sh --program-dir /path/to/zohar-for-the-computer
@@ -32,13 +38,15 @@ On Windows:
 powershell -ExecutionPolicy Bypass -File android\build.ps1 -ProgramDir C:\path\to\zohar-for-windows
 ```
 
-The script builds the native libraries in `build/android-arm64` (CMake with the NDK's toolchain file), puts them and the program's files into the Gradle project, and builds `android/app/build/outputs/apk/debug/app-debug.apk`. `-Install` (`--install` on Linux) then installs it on the connected device.
+`build.sh` (`build.ps1`) builds the native libraries in `build/android-arm64` (CMake with the NDK's toolchain file), puts them and the program's files into the Gradle project, and builds `android/app/build/outputs/apk/debug/app-debug.apk`. `-Install` (`--install` on Linux) then installs it on the connected device.
 
 `-ProgramDir` (`--program-dir`) names the folder of a build or release of the program for the computer. The project data packs (`x1.project.zpk`, …) are taken from it, because the tool that writes them (`zpack`) is a program of the build machine, which a build for Android does not make.
 
 ## Game data
 
-Convert your disc with the program on the computer (its launcher, or `zconv`). The converted packs are in its data folder, `data/x1/` for Episode I. Open the application on the device once, which makes the folders there, and close it. Then copy the folder `x1` into `data/`:
+The app converts a disc image itself: **Play** asks for it, and the system's file chooser gives it. That chooser gives the address of a document (`content://…`), not a path. The launcher keeps the address with the document's name after a `#`, holds on to the permission to read it, and opens it through the activity (`zp_open_document`, `ZoharActivity.openDocument`) wherever the disc reader opens a file (`zd::open_image_file`). A document that cannot be read from any place, as some cloud services give, is refused as no disc image. The program goes on converting while the screen is on. When it is stopped, or the system ends it, the next conversion goes on from there. The data always go into the app's own folder.
+
+The data can also come from a computer. Convert your disc with the program there (its launcher, or `zconv`). The converted packs are in its data folder, `data/x1/` for Episode I. Open the application on the device once, which makes the folders there, and close it. Then copy the folder `x1` into `data/`:
 
 ```powershell
 adb push C:\path\to\data\x1 /sdcard/Android/data/io.github.projectzohar.android/files/data/
@@ -94,7 +102,7 @@ Being hot, the phone started at 720 lines and stayed there. The opening seconds 
 - **Save the full report to Downloads** writes a zip file with the complete logs, to attach to the issue.
 - **See or comment on earlier reports** opens the list of issues.
 
-The application sends nothing itself: the package has no permission to use the network and holds no key for GitHub.
+The application sends no report itself, and holds no key for GitHub.
 
 What a report can hold:
 
@@ -112,18 +120,22 @@ The play log can be switched off in the settings (Advanced, Tools, Play log).
 
 ## What works and what does not
 
-- Built and packaged: the whole program for arm64 with all three game modules (`libmain.so`, about 33 MB without debug information), SDL, the Java part and the program's files. The package is about 35 MB. The license texts are in it too (`assets/LICENSE.txt` and `assets/licenses/`).
+- Built and packaged: the whole program for arm64 with all three game modules (`libmain.so`, about 33 MB without debug information), SDL, the Java part and the program's files. The package is about 42 MB, 4 MB of it for the movies. The license texts are in it too (`assets/LICENSE.txt` and `assets/licenses/`).
 - Tried on a Pixel 8 Pro (Android 17, Mali-G715), which is the only phone it was tested on so far: the launcher and its settings, preparing the graphics, and in Episode I the title screen, loading a save of version 0.1.1, walking in the first scene, a battle, the settings over the game, leaving a session and coming back, quitting to the launcher, and the screen that reports a problem.
 - On a Samsung Galaxy Note 20 5G (Adreno 650) versions up to 0.4.2-android4 [open to an empty dark screen](https://github.com/RustySwitchBlade/zohardroid/issues/1). The likely cause is a fault of Qualcomm's graphics drivers, which skip a pass that only resolves a multisampled picture and draws nothing: the one that finished the menus was such a pass (`resolve_layer` in `base/render/gpu/zr_gpu_styled.cpp`). It draws something since 0.4.2-android5. With a driver made to skip such passes, the emulator showed the same empty screen before and the menus after. The player who reported it confirmed that 0.4.2-android6 opens on that phone.
 - Not tried yet: a long session, saving inside the game, a real gamepad, and Episodes II and III.
 - Version 0.4.2 on the emulator of the Android SDK (Android 14, graphics in software, so about one picture a second): the launcher, leaving it and coming back, preparing the graphics, Episode I's title screen and a first scene of the field, and the reports of problems.
-- Touch controls in a game session (`TouchControls.java`, `ZoharPadBridge.java`): a directional pad, two sticks, face buttons, shoulders and triggers, Select and Start, which the program sees as a gamepad, and a small Zohar at the top that opens the settings over the game (Escape). While the settings are open the pad makes way and touches act as a pointer. No L3/R3, no way to move or resize the controls yet.
+- Touch controls in a game session (`TouchControls.java`, `ZoharPadBridge.java`): a directional pad, two sticks with their buttons (L3 and R3), face buttons, shoulders and triggers, Select and Start, which the program sees as a gamepad, and a small Zohar at the top that opens the settings over the game (Escape). While the settings are open the pad makes way and touches act as a pointer.
+- *Move and resize the buttons*, first in the Controls settings of the launcher and over a game: each control is dragged to its place and made larger or smaller, from 60 to 180 %. The four face buttons are one control. The places are in `config/touch-controls.txt` (`TouchLayout.java`), measured from the nearest edge, so that they fit another screen too.
 - The launcher and the settings show buttons to tap instead of the names of keys, and their lists follow the finger. With a real gamepad they show its buttons.
-- *Confirm and back buttons*, first in the Controls settings: whether Cross or Circle confirms, for the games and for the menus. The signs the game shows follow.
+- *Confirm and back buttons*, below that in the Controls settings: whether Cross or Circle confirms, for the games and for the menus. The signs the game shows follow.
 - A monitor on the screen in a game session: pictures a second, processor, graphics card and memory. A touch opens or folds it.
 - Cheats in the settings (Gameplay, Cheats), off by default: full HP and EP, maximum money, maximum tech, ether and skill points, level 99, and 99 of every item. Not confirmed on a device yet.
+- Since 0.4.2-android8, tried on the emulator (Android 14, graphics on a real card), with a disc image put together from converted data of Episode I. On a Pixel 8 Pro the update from android5, a full-screen movie at its own speed, and battle 2.1 at 60 pictures a second (slowest second 55, at 42 °C) were tried too:
+  - Movies, both kinds of Episode I, at their own speed and with sound.
+  - Converting a disc on the device from an `.iso` and a `.chd` in the folder Download: leaving the app meanwhile, the app being ended in the middle and going on from there, and playing from the result. Not tried: a whole real disc, a USB drive, and the discs of Episodes II and III.
+  - The check for a new release (`app/update/update.cpp`): at each start of the launcher, unless it is switched off in the settings, it reads the list of this fork's releases from GitHub's API and offers to open the page of a newer one. All releases here are marked as pre-releases, which the address the version for a computer asks leaves out.
+  - Achievements: the module is in the package (`libzohar-achievements.so`) and is loaded when a game starts with achievements switched on, when the player signs in, and for the list of the Achievements screen. Its requests, and the one of the check above, go through the system's own classes (`app/android_http.h`, `Http.java`), over HTTPS only. The sign-in token is in the app's private storage, not on the shared one. Signing in and unlocking have not been tried.
+  - Android versions that make the network a permission of its own (as on the Pixel these tests ran on) can leave it off after an update: then neither gets an answer, and the rest works.
 - Known to be missing:
-  - **Choosing a disc on the device.** The system's file chooser gives a `content:` address, which the converter cannot open yet. Convert on the computer.
-  - **Movies.** The movie decoding library (FFmpeg) is not built for Android yet: movies are skipped.
-  - **Achievements and the check for a new release.** Both need the network, which the package has no permission to use, and the releases found would be the ones for a computer. Their settings are hidden.
   - **The launcher's artwork runs** (hidden runs of the game that take pictures) are left out.

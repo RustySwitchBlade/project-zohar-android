@@ -26,6 +26,13 @@
     <string name="report_no_browser">No browser was found. Save the report to Downloads instead.</string>
     <string name="report_saved">Saved in Downloads: %1$s</string>
     <string name="report_not_saved">The report could not be saved.</string>
+    <string name="touch_help_move">Drag a control to move it.</string>
+    <string name="touch_help_size">Tap one, then use \u2212 and + or two fingers to resize it.</string>
+    <string name="touch_reset">Reset all</string>
+    <string name="touch_cancel">Cancel</string>
+    <string name="touch_save">Save</string>
+    <string name="touch_back_again">Press Back again to leave without saving.</string>
+    <string name="touch_not_saved">The new places could not be saved.</string>
     <string name="crash_title">Zohardroid closed unexpectedly</string>
     <string name="crash_text">Would you like to report it? You will see everything before anything is sent.</string>
     <string name="crash_report">Report it</string>

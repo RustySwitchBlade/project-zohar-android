@@ -291,6 +291,20 @@ bool write_state_file(const std::string &path) {
     return std::fclose(f) == 0 && ok;
 }
 
+/* The settings file without the name of the player's RetroAchievements account, which is nobody else's business. */
+std::string without_account(const std::string &settings) {
+    static const char kName[] = "achievements.user";
+    std::string kept;
+    for (size_t at = 0; at < settings.size();) {
+        const size_t newline = settings.find('\n', at);
+        const size_t end = newline == std::string::npos ? settings.size() : newline + 1;
+        if (settings.compare(at, sizeof(kName) - 1, kName) != 0)
+            kept.append(settings, at, end - at);
+        at = end;
+    }
+    return kept;
+}
+
 int save_report(const char *note, bool with_state, char *result, size_t size) {
     std::string folder = report_folder();
     if (folder.empty()) {
@@ -325,7 +339,7 @@ int save_report(const char *note, bool with_state, char *result, size_t size) {
     if (g_sources.settings) {
         std::string path = folder + "settings.toml";
         if (zcfg_save(g_sources.settings, path.c_str()) == Z_OK)
-            ok = write_file(path, problem_report_scrub(read_file(path, nullptr))) && ok;
+            ok = write_file(path, problem_report_scrub(without_account(read_file(path, nullptr)))) && ok;
         else
             ok = false;
     }

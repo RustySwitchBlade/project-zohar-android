@@ -76,6 +76,7 @@ struct HomeDialog {
     std::vector<HomeDialogButton> buttons;
     bool has_field = false; /* a line to type in. Enter in it chooses the first button */
     bool secret = false;    /* the field shows dots for what is typed: a password */
+    int typing = ZP_TYPING_TEXT; /* what is typed into it, for the keyboard of a phone (zp.h) */
     std::string field;      /* what it says when the dialog shows it first */
     int focus = 0;          /* the index of the button that has the focus first */
     bool small = false;     /* one line and its buttons: the dialog is as wide as they are */
@@ -141,8 +142,10 @@ HomeAction home_take_action(LauncherHome *h);
 void home_set_dialog(LauncherHome *h, const HomeDialog *dialog);
 /* What the dialog's field says now. */
 std::string home_dialog_text(const LauncherHome *h);
-/* Whether the dialog has a field: the system then gives the typed text. */
-bool home_typing(const LauncherHome *h);
+/* What is typed into the dialog's field (ZP_TYPING_), ZP_TYPING_NONE without one: the system gives the typed text. */
+int home_typing(const LauncherHome *h);
+/* Whether the field was tapped since the last call: the keyboard of a phone, which the player can close, comes back. */
+bool home_take_field_tap(LauncherHome *h);
 /* The id of the dialog's button chosen since the last call, once, or HOME_DIALOG_BACK. */
 int home_take_dialog(LauncherHome *h);
 /* The prompts while no gamepad is in use: the names of the keyboard's keys, or on a touch screen no names at all but

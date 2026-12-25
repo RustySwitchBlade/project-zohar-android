@@ -9,6 +9,7 @@
 !/CMakeLists.txt
 !/CMakePresets.json
 !/.clang-format
+!/.gitattributes
 !/.github/
 !/.github/**
 !/app/

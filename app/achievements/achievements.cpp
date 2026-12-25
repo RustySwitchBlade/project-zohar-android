@@ -344,7 +344,7 @@ AchievementsRun *achievements_start(const AchievementsStart &start) {
         tell(ui_text("achievements.signed_out"));
         return a;
     }
-    const std::string product = std::string("ProjectZohar/") + ZOHAR_VERSION;
+    const std::string product = achievements_product();
     ZachSetup setup = {};
     setup.product = product.c_str();
     setup.data_folder = a->data_folder.c_str();

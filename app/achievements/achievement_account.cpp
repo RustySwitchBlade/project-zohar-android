@@ -81,7 +81,7 @@ void account_sign_in(ZcfgOption *user_option, const std::string &user, const std
     }
     const std::string folder = data_folder();
     ZachSetup setup = {};
-    const std::string product = std::string("ProjectZohar/") + ZOHAR_VERSION;
+    const std::string product = achievements_product();
     setup.product = product.c_str();
     setup.data_folder = folder.c_str();
     setup.log = &log_line;
@@ -114,7 +114,7 @@ void account_check(ZcfgOption *user_option, int log) {
         return;
     }
     ZachSetup setup = {};
-    const std::string product = std::string("ProjectZohar/") + ZOHAR_VERSION;
+    const std::string product = achievements_product();
     setup.product = product.c_str();
     setup.data_folder = folder.c_str();
     setup.log = &log_line;

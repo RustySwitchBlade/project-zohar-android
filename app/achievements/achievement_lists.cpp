@@ -49,7 +49,7 @@ bool achievement_lists_fetch(int log) {
     if (!g_module || zp_path(ZP_PATH_USER_DATA, data, sizeof(data)) != Z_OK ||
         g_module->zach_token_load(data, user, sizeof(user), token, sizeof(token)) != 0)
         return false;
-    const std::string product = std::string("ProjectZohar/") + ZOHAR_VERSION;
+    const std::string product = achievements_product();
     ZachSetup setup = {};
     setup.product = product.c_str();
     setup.data_folder = data;

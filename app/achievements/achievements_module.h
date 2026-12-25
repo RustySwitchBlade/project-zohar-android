@@ -11,6 +11,8 @@
 
 #include <rc_client.h>
 
+#include <string>
+
 /* The functions the program uses, with the types their headers declare. */
 #define ACHIEVEMENTS_MODULE_FUNCTIONS(X)                                                                               \
     X(zach_interface_version)                                                                                          \
@@ -52,5 +54,9 @@ struct AchievementsModule {
  * another version, or lacks a function; the reason goes to the log. It stays loaded until the
  * program ends. */
 const AchievementsModule *achievements_module(int log);
+
+/* The program's name and version for ZachSetup.product: "ProjectZohar/0.4.2". The Android version, which others
+ * make, says its own ("Zohardroid/0.4.2-android7"). */
+std::string achievements_product(void);
 
 #endif

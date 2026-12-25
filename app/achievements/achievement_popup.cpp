@@ -2,6 +2,7 @@
 
 #include "zohar/za.h"
 #include "zohar/za_dev.h"
+#include "zohar/zp.h"
 
 #include <SDL3/SDL.h>
 
@@ -48,14 +49,17 @@ void free_wav(void) {
     g_unlock_wav = {};
 }
 
+/* The folder of the program's own files. Not the one SDL names, which is another on Android. */
+std::string program_folder(void) {
+    char folder[1024];
+    return zp_path(ZP_PATH_EXECUTABLE, folder, sizeof(folder)) == Z_OK ? folder : "";
+}
+
 bool load_unlock_wav(void) {
     if (g_unlock_wav.tried)
         return g_unlock_wav.data != nullptr;
     g_unlock_wav.tried = true;
-    const char *base = SDL_GetBasePath();
-    if (!base)
-        return false;
-    const std::string path = std::string(base) + "ui/sounds/achievement_unlock.wav";
+    const std::string path = program_folder() + "ui/sounds/achievement_unlock.wav";
     if (!SDL_LoadWAV(path.c_str(), &g_unlock_wav.spec, &g_unlock_wav.data, &g_unlock_wav.size)) {
         g_unlock_wav.data = nullptr;
         g_unlock_wav.size = 0;
@@ -139,9 +143,9 @@ void achievement_popup_turn(ZdbgOverlay *overlay, uint64_t now_ns, int place,
     if (overlay && overlay != g_popup_fonts_overlay && (!shown.empty() || indicators.progress)) {
         g_popup_fonts_overlay = overlay;
         /* The launcher's fonts, loaded once when the first popup shows. */
-        if (const char *base = SDL_GetBasePath())
-            zdbg_overlay_set_popup_fonts(overlay, (std::string(base) + "ui/fonts/Orbitron-Bold.ttf").c_str(),
-                                         (std::string(base) + "ui/fonts/SairaSemiCondensed-SemiBold.ttf").c_str());
+        const std::string base = program_folder();
+        zdbg_overlay_set_popup_fonts(overlay, (base + "ui/fonts/Orbitron-Bold.ttf").c_str(),
+                                     (base + "ui/fonts/SairaSemiCondensed-SemiBold.ttf").c_str());
     }
     if (overlay)
         zdbg_overlay_set_popups(overlay, shown.data(), static_cast<int>(shown.size()), place);

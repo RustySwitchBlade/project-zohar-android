@@ -1,6 +1,7 @@
 #include "achievements_module.h"
 
 #include "zohar/zlog.h"
+#include "zohar/zp.h"
 
 #include <SDL3/SDL.h>
 
@@ -12,6 +13,9 @@ namespace {
 const char kFile[] = "zohar-achievements.dll";
 #elif defined(__APPLE__)
 const char kFile[] = "zohar-achievements.dylib";
+#elif defined(__ANDROID__)
+/* Among the package's libraries, which the system finds by their name alone. */
+const char kFile[] = "libzohar-achievements.so";
 #else
 const char kFile[] = "zohar-achievements.so";
 #endif
@@ -21,12 +25,23 @@ bool g_tried = false, g_loaded = false;
 
 } // namespace
 
+std::string achievements_product(void) {
+    char version[64];
+    if (zp_package_version(version, sizeof(version)))
+        return std::string("Zohardroid/") + version;
+    return std::string("ProjectZohar/") + ZOHAR_VERSION;
+}
+
 const AchievementsModule *achievements_module(int log) {
     if (g_tried)
         return g_loaded ? &g_module : nullptr;
     g_tried = true;
+#if defined(__ANDROID__)
+    const std::string path = kFile;
+#else
     const char *base = SDL_GetBasePath();
     const std::string path = std::string(base ? base : "") + kFile;
+#endif
     SDL_SharedObject *library = SDL_LoadObject(path.c_str());
     if (!library) {
         zlog_write(log, ZLOG_WARN, "the module %s cannot be loaded: %s", path.c_str(), SDL_GetError());

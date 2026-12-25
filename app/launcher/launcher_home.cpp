@@ -109,16 +109,18 @@ const FontFile kFonts[] = {
     {"SairaSemiCondensed-Bold.ttf", "Saira", 700, false},
 };
 
-const char *const kMenuIds[] = {"play", "settings", "mods", "achievements", "quit"};
-/* On Android the package has neither the achievements module nor the permission to use the network: the place of the
- * achievements in the menus is that of the screen that reports a problem (zp_report_problem). */
+/* "report" shows on Android only: the screen that reports a problem (zp_report_problem). */
+const char *const kMenuIds[] = {"play", "settings", "mods", "achievements", "report", "quit"};
 #if defined(__ANDROID__)
-const char kFourthItem[] = "launcher.report.menu";
+const bool kReports = true;
 const int kNoPad = HOME_FAMILY_TOUCH;
 #else
-const char kFourthItem[] = "settings.group.achievements";
+const bool kReports = false;
 const int kNoPad = HOME_FAMILY_KEYBOARD;
 #endif
+/* The buttons under the list of the window over a game, from the left. BAR_REPORT is the "report" of the menu. */
+enum BarButton { BAR_ACHIEVEMENTS = 0, BAR_REPORT, BAR_QUIT };
+const char *const kBarIds[] = {"achievements-row", "report-row", "quit-row"};
 
 } // namespace
 
@@ -155,8 +157,9 @@ struct LauncherHome {
     LauncherMods *mods = nullptr;         /* its Mods screen, or null */
     Screen screen = SCREEN_MAIN;          /* the one that shows */
     bool in_game = false;                 /* a window over a running game */
-    bool on_quit = false;                 /* its button under the list has the focus */
-    bool on_achievements = false;         /* and it is the one of the achievements, not Quit */
+    bool on_quit = false;                 /* a button under its list has the focus */
+    int on_button = BAR_QUIT;             /* and which one */
+    bool field_tapped = false;            /* home_take_field_tap */
 
     std::vector<HomeEpisode> episodes;
     int selected = 0;
@@ -393,8 +396,8 @@ void select_step(LauncherHome *h, int step) {
 }
 
 void choose(LauncherHome *h, Rml::Element *item) {
-    for (int i = 0; i < 5; i++) {
-        if (item && item->GetId() == kMenuIds[i]) {
+    for (const char *menu_id : kMenuIds) {
+        if (item && item->GetId() == menu_id) {
             if (h->pressed)
                 h->pressed->SetClass("is-pressed", false);
             item->SetClass("is-pressed", true);
@@ -407,6 +410,8 @@ void choose(LauncherHome *h, Rml::Element *item) {
                 home_show_mods(h, std::max(0, h->selected));
             else if (id == "achievements")
                 home_show_achievements(h);
+            else if (id == "report")
+                zp_report_problem();
             else
                 h->action = id == "play" ? HOME_PLAY : HOME_QUIT;
         }
@@ -477,7 +482,7 @@ void dialog_move(LauncherHome *h, Move move) {
 /* The focus of the Settings and Mods screens goes back to its row. */
 void keep_screen_focus(LauncherHome *h) {
     if (h->on_quit)
-        h->document->GetElementById(h->on_achievements ? "achievements-row" : "quit-row")->Focus();
+        h->document->GetElementById(kBarIds[h->on_button])->Focus();
     else if (h->screen == SCREEN_SETTINGS)
         launcher_settings_keep_focus(h->settings);
     else if (h->screen == SCREEN_MODS)
@@ -518,6 +523,19 @@ void set_on_quit(LauncherHome *h, bool on) {
     keep_screen_focus(h);
 }
 
+/* What the chosen button under the list does. */
+void press_bar_button(LauncherHome *h) {
+    if (h->on_button == BAR_QUIT) {
+        h->action = HOME_QUIT;
+        return;
+    }
+    set_on_quit(h, false);
+    if (h->on_button == BAR_REPORT)
+        zp_report_problem();
+    else
+        home_show_achievements(h);
+}
+
 void move_in_settings(LauncherHome *h, Move move, int size = 1) {
     LauncherSettings *s = h->settings;
     if (launcher_settings_live(s, nullptr, nullptr)) {
@@ -532,15 +550,16 @@ void move_in_settings(LauncherHome *h, Move move, int size = 1) {
         return;
     }
     if (h->on_quit) {
-        if (move == MOVE_SELECT && h->on_achievements) {
-            set_on_quit(h, false);
-            home_show_achievements(h);
+        if (move == MOVE_SELECT) {
+            press_bar_button(h);
             return;
         }
-        if (move == MOVE_SELECT)
-            h->action = HOME_QUIT;
         if (move == MOVE_LEFT || move == MOVE_RIGHT) {
-            h->on_achievements = move == MOVE_LEFT;
+            const int step = move == MOVE_LEFT ? -1 : 1;
+            int next = h->on_button + step;
+            if (next == BAR_REPORT && !kReports)
+                next += step;
+            h->on_button = std::clamp(next, static_cast<int>(BAR_ACHIEVEMENTS), static_cast<int>(BAR_QUIT));
             keep_screen_focus(h);
         }
         if (move == MOVE_UP || move == MOVE_PAGE_UP) {
@@ -553,7 +572,7 @@ void move_in_settings(LauncherHome *h, Move move, int size = 1) {
             return;
         set_on_quit(h, false);
     } else if (h->in_game && move == MOVE_DOWN && launcher_settings_at_end(s)) {
-        h->on_achievements = false;
+        h->on_button = BAR_QUIT;
         set_on_quit(h, true);
         return;
     }
@@ -849,20 +868,19 @@ bool pointer_in_game(LauncherHome *h, Rml::Event &event) {
         return true;
     }
     if (Rml::Element *button = launcher_with_class(target, "bar-button")) {
-        const bool achievements = button->GetId() == "achievements-row";
+        int which = BAR_QUIT;
+        for (int i = BAR_ACHIEVEMENTS; i <= BAR_QUIT; i++)
+            if (button->GetId() == kBarIds[i])
+                which = i;
         if (event.GetId() == Rml::EventId::Mousemove || click) {
-            if (h->on_quit && h->on_achievements != achievements) {
-                h->on_achievements = achievements;
+            const bool other = h->on_quit && h->on_button != which;
+            h->on_button = which;
+            if (other)
                 keep_screen_focus(h);
-            }
-            h->on_achievements = achievements;
             set_on_quit(h, true);
         }
-        if (click && achievements) {
-            set_on_quit(h, false);
-            home_show_achievements(h);
-        } else if (click)
-            h->action = HOME_QUIT;
+        if (click)
+            press_bar_button(h);
         return true;
     }
     Rml::Element *row = launcher_with_class(target, "row");
@@ -1130,10 +1148,6 @@ void home_reload_settings(LauncherHome *h) {
 
 /* The Achievements screen: a tab for each game's list, then its settings. */
 static void home_show_achievements(LauncherHome *h) {
-#if defined(__ANDROID__)
-    zp_report_problem();
-    return;
-#endif
     home_show_settings(h, settings_rows_achievements());
 }
 
@@ -1368,6 +1382,8 @@ bool home_event(LauncherHome *h, const ZpEvent *event) {
         } else {
             zui_event(h->ui, event);
         }
+        if (!event->b && launcher_with_class(h->context->GetHoverElement(), "dialog-input"))
+            h->field_tapped = true;
         if (event->b && (event->native || event->x != 0.0f || event->y != 0.0f))
             follow_pointer(h, event->x, event->y);
         if (kNoPad == HOME_FAMILY_TOUCH) {
@@ -1443,7 +1459,9 @@ void home_update(LauncherHome *h, const std::vector<HomeEpisode> &episodes, cons
     set_text(h->document, "play-text", ui_text("launcher.play"));
     set_text(h->document, "settings-text", ui_text("launcher.settings"));
     set_text(h->document, "mods-text", ui_text("launcher.mods"));
-    set_text(h->document, "achievements-text", ui_text(kFourthItem));
+    set_text(h->document, "achievements-text", ui_text("settings.group.achievements"));
+    if (kReports)
+        set_text(h->document, "report-text", ui_text("launcher.report.menu"));
     set_text(h->document, "quit-text", ui_text("launcher.quit"));
     const bool swap_confirm = launcher_swap_confirm(h);
     set_text(h->document, "prompt-episode", ui_text("launcher.home.change_episode"));
@@ -1494,7 +1512,9 @@ void home_update(LauncherHome *h, const std::vector<HomeEpisode> &episodes, cons
                 set_text(h->document, "live-done", ui_text("launcher.game.done"));
             }
             set_text(h->document, "quit-row-text", ui_text("launcher.quit"));
-            set_text(h->document, "achievements-row-text", ui_text(kFourthItem));
+            set_text(h->document, "achievements-row-text", ui_text("settings.group.achievements"));
+            if (kReports)
+                set_text(h->document, "report-row-text", ui_text("launcher.report.menu"));
         }
     } else if (h->screen == SCREEN_MODS) {
         set_key(h->document, "move-key", select_key(h->pad_family, swap_confirm));
@@ -1563,6 +1583,7 @@ void home_set_dialog(LauncherHome *h, const HomeDialog *dialog) {
     set_text(d, "dialog-step", dialog->step);
     d->GetElementById("dialog-message")->SetClass("is-good", dialog->message_good);
     d->GetElementById("dialog")->SetClass("is-small", dialog->small);
+    d->GetElementById("dialog")->SetClass("is-typing", dialog->has_field);
     show("dialog-text", !dialog->text.empty());
     show("dialog-message", !dialog->message.empty());
     show("dialog-progress", dialog->progress >= 0.0f);
@@ -1647,8 +1668,14 @@ std::string home_dialog_text(const LauncherHome *h) {
     return field ? field->GetValue() : "";
 }
 
-bool home_typing(const LauncherHome *h) {
-    return dialog_field(h) != nullptr;
+int home_typing(const LauncherHome *h) {
+    return dialog_field(h) ? h->dialog.typing : ZP_TYPING_NONE;
+}
+
+bool home_take_field_tap(LauncherHome *h) {
+    const bool tapped = h->field_tapped;
+    h->field_tapped = false;
+    return tapped;
 }
 
 int home_take_dialog(LauncherHome *h) {

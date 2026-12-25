@@ -20,6 +20,10 @@ class SectorSource {
     virtual int read(uint64_t lba, uint32_t count, void *out) = 0;
 };
 
+/* Opens a disc image for reading. On Android the path can be the address of a document the player chose in the
+ * system's file chooser (zp_open_document). Null when it cannot be opened. */
+std::FILE *open_image_file(const char *path);
+
 /* 64-bit file access over the C library. */
 class File {
   public:

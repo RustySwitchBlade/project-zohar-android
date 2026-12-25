@@ -1,0 +1,3 @@
+# Scripts that Linux runs keep its line endings, also in a checkout on Windows.
+/android/*.sh text eol=lf
+/android/gradlew text eol=lf

@@ -60,13 +60,18 @@ done
 
 # ---- 1. The native libraries -------------------------------------------------------------------
 if [ "$skip_native" = 0 ]; then
+    cache=()
+    [ -z "${ZOHAR_DEP_CACHE:-}" ] || cache=("-DZOHAR_DEP_CACHE=$ZOHAR_DEP_CACHE")
     if [ ! -f "$build/build.ninja" ]; then
         cmake -S "$root" -B "$build" -G Ninja \
             "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
-            "-DCMAKE_BUILD_TYPE=$build_type" -DZOHAR_BUILD_TESTS=OFF -DZOHAR_SYSTEM_SDL=OFF
+            "-DCMAKE_BUILD_TYPE=$build_type" -DZOHAR_BUILD_TESTS=OFF -DZOHAR_SYSTEM_SDL=OFF ${cache[@]+"${cache[@]}"}
+    elif ! grep -q '^_ffmpeg_avformat:FILEPATH=.*\.so' "$build/CMakeCache.txt"; then
+        # The movie decoding library may have been built since then: only a new configuration finds it.
+        cmake "$build" ${cache[@]+"${cache[@]}"}
     fi
-    cmake --build "$build" --target zohar ${jobs:+-j "$jobs"}
+    cmake --build "$build" --target zohar zohar_achievements ${jobs:+-j "$jobs"}
 fi
 
 # ---- 2. The libraries of the package -------------------------------------------------------------
@@ -76,7 +81,17 @@ main="$build/app/libmain.so"
 sdl="$(find "$build/_deps/sdl3-build" -name libSDL3.so 2>/dev/null | head -n 1)"
 [ -f "$main" ] || { echo "The native build left no $main" >&2; exit 1; }
 [ -n "$sdl" ] || { echo "The native build left no libSDL3.so below $build/_deps/sdl3-build" >&2; exit 1; }
+rm -f "$libs"/*.so
 cp -f "$main" "$sdl" "$libs/"
+cp -f "$build/app/libzohar-achievements.so" "$libs/"
+# The movie decoding library (android/build_ffmpeg.sh), when the program was built with it.
+movies="$(sed -n 's/^_ffmpeg_avformat:FILEPATH=//p' "$build/CMakeCache.txt")"
+if [ -f "$movies" ]; then
+    cp -f "$(dirname "$movies")"/lib{avformat,avcodec,swresample,avutil}.so "$libs/"
+else
+    echo 'Warning: the program was built without the movie decoding library: it skips the movies.' >&2
+    echo 'Run android/build_ffmpeg.sh once, and build again.' >&2
+fi
 
 # ---- 3. The program's own files ------------------------------------------------------------------
 assets="$app/assets/zohar"

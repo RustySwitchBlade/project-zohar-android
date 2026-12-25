@@ -7,6 +7,8 @@
 
 #include "zohar/zbase.h"
 
+#include <stdio.h>
+
 ZOHAR_EXTERN_C_BEGIN
 
 typedef struct ZpWindow ZpWindow;
@@ -150,7 +152,10 @@ bool zp_window_shown(ZpWindow *w);
 bool zp_window_focused(ZpWindow *w);
 /* The platform library's own window object, for code that must hand it on (the debug overlay). */
 void *zp_window_library_handle(ZpWindow *w);
-void zp_window_text_input(ZpWindow *w, bool enabled);
+/* The system's text input for the window: off, or on for a kind of text. The keyboard of a phone follows the kind: for
+ * a name or a password it writes no capital letters by itself, corrects nothing and learns nothing. */
+enum { ZP_TYPING_NONE = 0, ZP_TYPING_TEXT = 1, ZP_TYPING_USER_NAME, ZP_TYPING_PASSWORD, ZP_TYPING_PASSWORD_SHOWN };
+void zp_window_text_input(ZpWindow *w, int typing);
 /* Relative mouse mode: the pointer is hidden and held inside the window, and every motion arrives
  * as dx, dy of ZP_EVENT_MOUSE_MOVE with no limit at the window's edges. Off gives the pointer
  * back where it was. */
@@ -278,10 +283,29 @@ void zp_report_exit_status(int status);
 /* Tells the gamepad on the screen (Android) that the program's settings over the game are open or closed:
  * while they are open it shows only its way back and lets every touch through. Does nothing elsewhere. */
 void zp_touch_controls_menu(bool open);
+/* Opens the screen on which the player moves and resizes the gamepad on the screen, over the program (Android).
+ * False where there is none. */
+bool zp_touch_controls_edit(void);
+/* A document that the player chose in the system's file chooser (Android), which gives an address and no path:
+ * "content://...", with "#" and the document's name after it, since the address does not always tell the name.
+ * The address stays usable at the next start. zp_open_document opens one for reading, null when it is gone;
+ * zp_document_name gives the part after the "#". Paths are no documents, on any system. */
+bool zp_is_document(const char *path);
+FILE *zp_open_document(const char *address);
+const char *zp_document_name(const char *address);
+/* Asks for a disc image: zp_open_file_dialog_filtered, and on Android a chooser of all files, since the system
+ * does not know the kinds of disc images. chosen gets a path, or there a document's address. */
+void zp_open_disc_dialog(ZpWindow *w, const char *title, const char *filter_name, const char *extensions,
+                         void (*chosen)(void *user, const char *path), void *user);
+/* A document that was chosen for a program which the system had ended while the chooser was open (Android): the
+ * program that comes in its place gets its address here, once. False when there is none. */
+bool zp_take_lost_document(char *out, size_t size);
 /* The figures of the last second for the monitor on the screen (Android): pictures shown a second times 10,
  * the processor's share in percent of one core, the graphics card's time for a picture in hundredths of a
  * millisecond (0 when not measured), the program's memory in MiB. Does nothing elsewhere. */
 void zp_perf_monitor(int fps_tenths, int cpu_percent, int gpu_hundredths_ms, int memory_mib);
+/* The version of the installed package ("0.4.2-android7", Android). False, and an empty text, elsewhere. */
+bool zp_package_version(char *out, size_t size);
 /* The device's heat and battery in a few words, for the play log ("battery 81 % at 37.4 C, charging, heat light").
  * False, and an empty text, where the system does not say (every system but Android). */
 bool zp_device_state(char *out, size_t size);

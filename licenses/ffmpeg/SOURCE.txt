@@ -30,3 +30,17 @@ commit 54706fc6bc0cdecab7e9593974a4039cc038fca7.
 The libraries are separate files beside the program (lib/ on Linux and macOS,
 the program's folder on Windows). A build of the same version with the same
 interface can replace them.
+
+Android (Zohardroid): the same sources and the same components, built by
+android/build_ffmpeg.sh of https://github.com/RustySwitchBlade/zohardroid. The
+configure line there has these options besides the ones above:
+
+      --enable-cross-compile --target-os=android --arch=aarch64
+      --cc=aarch64-linux-android29-clang --cxx=aarch64-linux-android29-clang++
+      --ar=llvm-ar --nm=llvm-nm --ranlib=llvm-ranlib --strip=llvm-strip
+      --pkg-config=pkg-config --extra-ldflags=-Wl,-z,max-page-size=16384
+
+The compiler is the one of the Android NDK 27.2.12479018. The libraries are
+separate files in the package, in lib/arm64-v8a/. To replace them, put a build of
+the same version with the same interface into the folder that the script makes, and
+build the package again with android/build.sh (android/README.md).

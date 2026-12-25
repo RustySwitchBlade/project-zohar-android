@@ -791,6 +791,15 @@ body {
    The settings screen in the middle three quarters of the picture, with the bar as its foot. */
 .game-only { display: none; }
 .in-game .bar-button.game-only { display: block; }
+
+/* the button that reports a problem: on a phone only. With it the menu can be too long for one line, and the
+   name goes to the upper corner, where no line of the menu reaches it. */
+.reports-only, .in-game .bar-button.reports-only { display: none; }
+.phone .menu-item.reports-only, .phone.in-game .bar-button.reports-only { display: block; }
+.phone.in-game .bar { gap: 1.2rem; padding: 0 2rem; }
+.phone.in-game .bar-button { padding-left: 1.2rem; padding-right: 1.2rem; }
+.phone .menu { right: 4rem; flex-wrap: wrap; }
+.phone .brand { bottom: auto; top: 3rem; }
 .in-game #launcher-screen, .in-game .home-only { display: none; }
 .in-game { background-color: #00000000; decorator: none; }
 
@@ -860,6 +869,13 @@ body {
 /* a question of one line: the dialog is as wide as it needs */
 #dialog.is-small .confirm { width: auto; }
 #dialog.is-small .dialog-title { font-size: 1.7rem; }
+
+/* the keyboard of a phone takes the lower two thirds of the screen: a window with a line to type in stands above it */
+.phone #dialog.is-typing { align-items: flex-start; }
+.phone #dialog.is-typing .confirm { margin-top: 0.8rem; padding: 1.2rem 2.4rem; }
+.phone #dialog.is-typing .dialog-title { font-size: 1.5rem; }
+.phone #dialog.is-typing .dialog-part { margin-top: 0.6rem; }
+.phone #dialog.is-typing .confirm-actions { margin-top: 1rem; }
 
 /* ===== touch: no key names, the prompts are buttons (the program sets .touch and .phone on the body) ===== */
 .hit, .touch-only { display: none; }

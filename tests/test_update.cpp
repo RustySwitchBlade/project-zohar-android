@@ -43,5 +43,28 @@ int main() {
     ZTEST_CHECK(!update_read_location("http://github.com/" UPDATE_REPOSITORY "/releases/tag/9.9.9", &version, &page));
     ZTEST_CHECK(!update_read_location("", &version, &page));
 
+    /* The Android version's own releases. */
+    int a[4];
+    ZTEST_CHECK(update_parse_android_version("0.4.2-android7", a) && a[0] == 0 && a[1] == 4 && a[2] == 2 && a[3] == 7);
+    ZTEST_CHECK(!update_parse_android_version("0.4.2", a));
+    ZTEST_CHECK(!update_parse_android_version("0.4.2-android", a));
+    ZTEST_CHECK(!update_parse_android_version("0.4.2-android7b", a));
+    ZTEST_CHECK(!update_parse_android_version("0.4.2-android7777777", a));
+    ZTEST_CHECK(update_compare_android_versions("0.4.2-android10", "0.4.2-android9") > 0);
+    ZTEST_CHECK(update_compare_android_versions("0.5.0-android1", "0.4.2-android9") > 0);
+    ZTEST_CHECK(update_compare_android_versions("0.4.2-android7", "0.4.2-android7") == 0);
+    ZTEST_CHECK(update_compare_android_versions("0.4.2-android7", "") > 0);
+    /* The API's answer: the newest version wins whatever the order, other tags do not count, and the notes of a
+     * release cannot pass for a field. */
+    ZTEST_CHECK(update_read_android_releases(
+        "[{\"id\":1,\"tag_name\":\"0.4.2-android7\",\"body\":\"\\\"tag_name\\\":\\\"9.9.9-android9\\\"\"},"
+        "{\"tag_name\" : \"0.4.2-android10\"},{\"tag_name\":\"nightly\"},{\"tag_name\":null}]",
+        &version, &page));
+    ZTEST_CHECK_STR(version.c_str(), "0.4.2-android10");
+    ZTEST_CHECK_STR(page.c_str(), "https://github.com/" UPDATE_ANDROID_REPOSITORY "/releases/tag/0.4.2-android10");
+    ZTEST_CHECK(!update_read_android_releases("[]", &version, &page));
+    ZTEST_CHECK(!update_read_android_releases("{\"message\":\"rate limit\"}", &version, &page));
+    ZTEST_CHECK(!update_read_android_releases("[{\"tag_name\":\"0.4.2-andr", &version, &page));
+
     ZTEST_END();
 }

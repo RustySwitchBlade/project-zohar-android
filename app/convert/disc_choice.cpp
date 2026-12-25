@@ -1,5 +1,8 @@
 #include "disc_choice.h"
 
+#include "zohar/zp.h"
+
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -61,6 +64,12 @@ bool disc_choices_write(const std::string &folder, const std::vector<std::string
 }
 
 bool disc_choice_present(const std::string &path) {
+    if (zp_is_document(path.c_str())) {
+        std::FILE *file = zp_open_document(path.c_str());
+        if (file)
+            std::fclose(file);
+        return file != nullptr;
+    }
     std::error_code ec;
     return !path.empty() && std::filesystem::exists(to_path(path), ec);
 }
@@ -138,6 +147,8 @@ std::string disc_choice_name(const std::string &path, size_t characters) {
     std::string trimmed = path;
     while (trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\'))
         trimmed.pop_back();
+    if (zp_is_document(path.c_str()) && zp_document_name(path.c_str())[0])
+        trimmed = zp_document_name(path.c_str());
     const std::u8string file = to_path(trimmed).filename().u8string();
     const std::string name = file.empty() ? trimmed : std::string(file.begin(), file.end());
     const std::vector<size_t> starts = character_starts(name);

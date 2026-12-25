@@ -2,10 +2,15 @@ package io.github.projectzohar.android;
 
 import android.app.ActivityManager;
 import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
@@ -16,6 +21,7 @@ import org.libsdl.app.SDLActivity;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.List;
@@ -81,7 +87,7 @@ public class ZoharActivity extends SDLActivity {
         }
         mGame = game;
         if (game && mLayout != null) {
-            mTouchControls = new TouchControls(this);
+            mTouchControls = new TouchControls(this, false);
             mLayout.addView(mTouchControls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
         }
@@ -131,6 +137,133 @@ public class ZoharActivity extends SDLActivity {
                 mTouchControls.setMenuOpen(open != 0);
         });
         return 0;
+    }
+
+    /**
+     * Called by the native code: the screen on which the player moves and resizes the gamepad on the screen. It
+     * lies over the settings that opened it. The launcher has no gamepad of its own and shows one for this only.
+     */
+    public int editTouchControls(int unused) {
+        runOnUiThread(() -> {
+            if (mLayout == null || isFinishing())
+                return;
+            if (mTouchControls != null) {
+                mTouchControls.startEdit(null);
+                return;
+            }
+            final TouchControls preview = new TouchControls(this, true);
+            mTouchControls = preview;
+            mLayout.addView(preview, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            // Not at once: the touch that ended it is still being delivered to the view.
+            preview.startEdit(() -> preview.post(() -> {
+                mLayout.removeView(preview);
+                if (mTouchControls == preview)
+                    mTouchControls = null;
+            }));
+        });
+        return 1;
+    }
+
+    /** Called by the native code (app/android_http.h), on a thread that may wait. All texts are UTF-8. */
+    public byte[] httpSend(byte[] address, byte[] post, byte[] type, byte[] agent, int most) {
+        try {
+            return Http.send(new String(address, StandardCharsets.UTF_8), post, new String(type, StandardCharsets.UTF_8),
+                    new String(agent, StandardCharsets.UTF_8), most);
+        } finally {
+            // It can hold a password.
+            java.util.Arrays.fill(post, (byte) 0);
+        }
+    }
+
+    public void httpCancel(byte[] agent) {
+        Http.cancel(new String(agent, StandardCharsets.UTF_8));
+    }
+
+    /** Called by the native code: this version, as its release is called ("0.4.2-android7"). */
+    public String appVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            return "";
+        }
+    }
+
+    /** The number the file chooser for a disc answers under. The platform library counts its own from 0. */
+    private static final int REQUEST_DISC = 0x5A44;
+
+    /** Tells the program which document was chosen: its address, "#" and its name, or an empty text for none. */
+    private static native void nativeDiscChosen(String address);
+
+    /** Called by the native code: the system's file chooser, for a disc image. */
+    public int chooseDisc(int unused) {
+        runOnUiThread(() -> {
+            // All files: Android knows no type for most disc images, and greys out what it does not know.
+            final Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+            // In the folder Download at first: the page of recent files, where it opens otherwise, does not list a disc
+            // image that was copied over USB.
+            intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                    DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download"));
+            // Not the apps of cloud services: a disc has gigabytes, and most of them give it as a stream.
+            intent.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
+            try {
+                startActivityForResult(intent, REQUEST_DISC);
+            } catch (RuntimeException e) {
+                Log.e(TAG, "the file chooser could not be opened: " + e);
+                nativeDiscChosen("");
+            }
+        });
+        return 1;
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode != REQUEST_DISC) {
+            super.onActivityResult(requestCode, resultCode, data);
+            return;
+        }
+        final Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
+        if (uri == null) {
+            nativeDiscChosen("");
+            return;
+        }
+        try {
+            // So that the disc can still be read after the program was closed.
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "the disc can be read until the program is closed only: " + e);
+        }
+        String name = null;
+        try (Cursor cursor = getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst())
+                name = cursor.getString(0);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "the name of the disc is not known: " + e);
+        }
+        if (name == null || name.isEmpty())
+            name = uri.getLastPathSegment();
+        nativeDiscChosen(uri + "#" + (name != null ? name.replaceAll("[\\r\\n/]", " ") : ""));
+    }
+
+    /** Called by the native code, on any thread: the number of an open file of a chosen document, or -1. */
+    public int openDocument(String address) {
+        try (ParcelFileDescriptor file = getContentResolver().openFileDescriptor(Uri.parse(address), "r")) {
+            return file != null ? file.detachFd() : -1;
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "the disc cannot be opened: " + e);
+            return -1;
+        }
+    }
+
+    /** Back leaves the screen on which the controls are moved. The program does not see it. */
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (mTouchControls != null && mTouchControls.editing() && event.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() == android.view.KeyEvent.ACTION_UP)
+                mTouchControls.backFromEdit();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     /** Called by the native code once a second with the figures of the monitor on the screen. */

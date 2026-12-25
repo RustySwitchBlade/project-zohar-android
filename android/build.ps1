@@ -52,15 +52,20 @@ if (-not (Test-Path "$ndk\build\cmake\android.toolchain.cmake")) {
 
 # ---- 1. The native libraries -------------------------------------------------------------------
 if (-not $SkipNative) {
+    $cache = @()
+    if ($env:ZOHAR_DEP_CACHE) { $cache = @("-DZOHAR_DEP_CACHE=$($env:ZOHAR_DEP_CACHE)") }
     if (-not (Test-Path "$build\build.ninja")) {
         Invoke-Checked 'The CMake configure step' {
             cmake -S $root -B $build -G Ninja `
                 "-DCMAKE_TOOLCHAIN_FILE=$ndk\build\cmake\android.toolchain.cmake" `
                 -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON `
-                "-DCMAKE_BUILD_TYPE=$BuildType" -DZOHAR_BUILD_TESTS=OFF -DZOHAR_SYSTEM_SDL=OFF
+                "-DCMAKE_BUILD_TYPE=$BuildType" -DZOHAR_BUILD_TESTS=OFF -DZOHAR_SYSTEM_SDL=OFF @cache
         }
+    } elseif (-not (Select-String -Quiet -Path "$build\CMakeCache.txt" -Pattern '^_ffmpeg_avformat:FILEPATH=.*\.so')) {
+        # The movie decoding library may have been put there since then: only a new configuration finds it.
+        Invoke-Checked 'The CMake configure step' { cmake $build @cache }
     }
-    Invoke-Checked 'The native build' { cmake --build $build --target zohar }
+    Invoke-Checked 'The native build' { cmake --build $build --target zohar zohar_achievements }
 }
 
 # ---- 2. The libraries of the package -------------------------------------------------------------
@@ -71,8 +76,21 @@ $sdl = Get-ChildItem (Join-Path $build '_deps\sdl3-build') -Filter 'libSDL3.so' 
     Select-Object -First 1
 if (-not (Test-Path $main)) { throw "The native build left no $main" }
 if (-not $sdl) { throw "The native build left no libSDL3.so below $build\_deps\sdl3-build" }
+Remove-Item (Join-Path $libs '*.so') -Force -ErrorAction SilentlyContinue
 Copy-Item $main $libs -Force
 Copy-Item $sdl.FullName $libs -Force
+Copy-Item (Join-Path $build 'app\libzohar-achievements.so') $libs -Force
+# The movie decoding library, when the program was built with it. android/build_ffmpeg.sh makes it, on Linux.
+$found = Select-String -Path (Join-Path $build 'CMakeCache.txt') -Pattern '^_ffmpeg_avformat:FILEPATH=(.+)$' |
+    Select-Object -First 1
+$movies = if ($found) { $found.Matches[0].Groups[1].Value } else { '' }
+if ($movies -and (Test-Path $movies)) {
+    foreach ($name in 'avformat', 'avcodec', 'swresample', 'avutil') {
+        Copy-Item (Join-Path (Split-Path $movies) "lib$name.so") $libs -Force
+    }
+} else {
+    Write-Warning 'The program was built without the movie decoding library: it skips the movies (android/README.md, Building).'
+}
 
 # ---- 3. The program's own files ------------------------------------------------------------------
 $assets = Join-Path $app 'assets\zohar'

@@ -1,7 +1,10 @@
 /* The achievements module (zach.h): rcheevos' requests over HTTPS on a thread of their own, and the
  * sign-in token in the system's vault. Windows sends through WinHTTP; Linux, the Steam Deck and macOS
- * through the system's libcurl, loaded when the client is made. Nothing of either is shipped. */
+ * through the system's libcurl, loaded when the client is made. Nothing of either is shipped. Android sends
+ * through the system's own classes (android_http.h). */
 #include "zach.h"
+
+#include "../../android_http.h"
 
 #include <rc_api_runtime.h>
 #include <rc_api_user.h>
@@ -9,6 +12,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -124,6 +128,7 @@ struct Module {
     int calls = 0; /* of those, the server calls, without the pictures */
     bool stopping = false;
     std::thread worker;
+    std::atomic<bool> worker_ended{false};
 };
 
 Module *g_module = nullptr;
@@ -357,6 +362,37 @@ struct HttpWorker {
     int send(const Request &r, std::string &body) { return http_send(r, body); }
 };
 
+#elif defined(__ANDROID__)
+
+std::string system_text() {
+    return "Android API " + std::to_string(SDL_GetAndroidSDKVersion());
+}
+
+std::string g_user_agent;
+
+bool http_open(const std::string &user_agent) {
+    g_user_agent = user_agent;
+    return true;
+}
+
+void http_close() {
+}
+
+struct HttpWorker {
+    int send(const Request &r, std::string &body) {
+        /* Tokens and passwords go over HTTPS only. */
+        if (r.url.compare(0, 8, "https://") != 0 || g_cancel.load())
+            return 0;
+        const int status = android_http::send(r.url, r.post, r.content_type, g_user_agent, kMaxResponse, body);
+        if (status == 0 || g_cancel.load()) {
+            wipe_text(body);
+            body.clear();
+            return 0;
+        }
+        return status;
+    }
+};
+
 #else
 
 std::string system_text() {
@@ -538,8 +574,10 @@ void work(Module *m) {
         {
             std::unique_lock<std::mutex> hold(m->lock);
             m->wake.wait(hold, [m] { return m->stopping || !m->waiting.empty(); });
-            if (m->stopping)
+            if (m->stopping) {
+                m->worker_ended = true;
                 return;
+            }
             r = std::move(m->waiting.front());
             m->waiting.pop_front();
             m->active_path = r.path;
@@ -760,6 +798,11 @@ void RC_CCONV set_fetched(const rc_api_server_response_t *server, void *data) {
 
 #ifndef _WIN32
 std::string token_path(const char *data_folder) {
+#ifdef __ANDROID__
+    /* The program's data folder is on the shared storage, which a computer reads over USB. */
+    if (const char *own = SDL_GetAndroidInternalStoragePath())
+        return std::string(own) + "/achievements.token";
+#endif
     return std::string(data_folder ? data_folder : "") + "achievements.token";
 }
 #endif
@@ -825,6 +868,12 @@ ZACH_API void zach_client_destroy(rc_client_t *client) {
 #ifdef _WIN32
     if (g_cancel_event)
         SetEvent(g_cancel_event);
+#elif defined(__ANDROID__)
+    /* Until the worker has ended: a request that it was just about to send is not there to be cancelled yet. */
+    while (!m->worker_ended.load()) {
+        android_http::cancel(g_user_agent);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 #endif
     if (m->worker.joinable())
         m->worker.join();

@@ -38,9 +38,8 @@ import java.util.zip.ZipOutputStream;
 
 /**
  * Reports a problem: the player says what happened, sees everything that would go with it, and opens it as a new
- * issue on the project's page on GitHub, in the browser. Nothing is sent from here: the package has no permission to
- * use the network, and the player signs in and sends the report on GitHub's own page. In a process of its own, so
- * that it opens when the program cannot start. It is reached from the program's menus, from the icon (a long press)
+ * issue on the project's page on GitHub, in the browser. Nothing is sent from here: the player signs in and sends the
+ * report on GitHub's own page. In a process of its own, so that it opens when the program cannot start. It is reached from the program's menus, from the icon (a long press)
  * and from the question after a crash.
  */
 public final class ReportActivity extends Activity {

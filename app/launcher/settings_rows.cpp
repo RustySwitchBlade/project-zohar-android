@@ -239,11 +239,6 @@ SettingsRow option_row(ZcfgOption *o) {
 
 void add_layout(SettingsRows *s, std::vector<SettingsRow> *rows, const char *const *layout) {
     for (; *layout; layout++) {
-#if defined(__ANDROID__)
-        /* No update check on Android (update_options.cpp). */
-        if (!std::strcmp(*layout, "#settings.section.updates") || !std::strcmp(*layout, "launcher.check_updates"))
-            continue;
-#endif
         if (**layout == '#')
             rows->push_back(named_row(SETTINGS_ROW_HEAD, *layout + 1));
         else if (ZcfgOption *o = zcfg_find(s->registry, *layout)) {
@@ -346,6 +341,8 @@ void add_controls(SettingsRows *s, std::vector<SettingsRow> *rows) {
     input_scheme_edit(s->input, ""); /* the bindings shown are those of the profile chosen here */
 #if defined(__ANDROID__)
     /* First on a phone: the pad drawn on the screen cannot be bound anew, and this is what players change. */
+    rows->push_back(named_row(SETTINGS_ROW_HEAD, "launcher.controls.touch"));
+    rows->push_back(named_row(SETTINGS_ROW_LINK, "launcher.controls.touch_edit", SETTINGS_LINK_TOUCH));
     rows->push_back(named_row(SETTINGS_ROW_HEAD, "launcher.controls.confirm"));
     for (const char *key : {"input.swap_confirm", "input.launcher_swap_confirm"})
         if (ZcfgOption *option = zcfg_find(s->registry, key))
@@ -1051,11 +1048,6 @@ bool settings_rows_achievement_list(int index) {
 bool settings_rows_category_present(const SettingsRows &s, int index) {
     if (!settings_rows_category(index))
         return false;
-#if defined(__ANDROID__)
-    /* The package has neither the achievements module nor the permission to use the network. */
-    if (index == ACHIEVEMENTS || settings_rows_achievement_list(index))
-        return false;
-#endif
     /* The first list's tab stays when there is no game to name. */
     return !settings_rows_achievement_list(index) || index == ACHIEVEMENT_LIST ||
            index - ACHIEVEMENT_LIST < static_cast<int>(listed_games(s).size());

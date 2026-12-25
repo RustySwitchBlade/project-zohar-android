@@ -2,6 +2,7 @@
 #include "zd_internal.h"
 
 #include "zohar/zlog.h"
+#include "zohar/zp.h"
 
 #include <libchdr/cdrom.h>
 #include <libchdr/chd.h>
@@ -104,6 +105,7 @@ class IndexedBlocks final : public SectorSource {
 class ChdImage final : public SectorSource {
   public:
     chd_file *chd = nullptr;
+    std::FILE *file = nullptr; /* read by chd, which does not close it */
     uint32_t hunk_bytes = 0;
     uint32_t unit_bytes = ZD_SECTOR_SIZE;
     uint32_t data_offset = 0;
@@ -116,6 +118,8 @@ class ChdImage final : public SectorSource {
     ~ChdImage() override {
         if (chd)
             chd_close(chd);
+        if (file)
+            std::fclose(file);
     }
     int kind() const override { return ZD_KIND_CHD; }
     uint64_t sector_count() const override { return total_sectors; }
@@ -284,7 +288,14 @@ std::unique_ptr<SectorSource> open_chd(const char *path, int *error) {
         }
     }
     auto image = std::make_unique<ChdImage>();
-    chd_error chd_err = chd_open(path, CHD_OPEN_READ, nullptr, &image->chd);
+    chd_error chd_err = CHDERR_FILE_NOT_FOUND;
+    if (zp_is_document(path)) {
+        image->file = open_image_file(path);
+        if (image->file)
+            chd_err = chd_open_file(image->file, CHD_OPEN_READ, nullptr, &image->chd);
+    } else {
+        chd_err = chd_open(path, CHD_OPEN_READ, nullptr, &image->chd);
+    }
     if (chd_err != CHDERR_NONE) {
         zlog_write(zlog_channel("disc"), ZLOG_WARN, "chd open failed for '%s': %s", path, chd_error_string(chd_err));
         image->chd = nullptr;

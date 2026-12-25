@@ -797,11 +797,40 @@ void *zp_window_library_handle(ZpWindow *w) {
     return w->window;
 }
 
-void zp_window_text_input(ZpWindow *w, bool enabled) {
-    if (enabled)
-        SDL_StartTextInput(w->window);
-    else
+void zp_window_text_input(ZpWindow *w, int typing) {
+    if (typing == ZP_TYPING_NONE) {
         SDL_StopTextInput(w->window);
+        return;
+    }
+#if defined(__ANDROID__)
+    /* A keyboard that is open takes another kind of text only when it is opened anew. */
+    static int open_for = ZP_TYPING_NONE;
+    if (SDL_TextInputActive(w->window)) {
+        if (open_for == typing && SDL_ScreenKeyboardShown(w->window))
+            return;
+        SDL_StopTextInput(w->window);
+        /* The system closes it on another thread. Asked for before that, the new one would not open. */
+        for (int wait = 0; wait < 50 && SDL_ScreenKeyboardShown(w->window); wait++)
+            SDL_Delay(10);
+    }
+    open_for = typing;
+    const bool plain = typing == ZP_TYPING_TEXT;
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    /* A user name as a password that is shown: the only kind of text that keyboards neither complete nor learn. */
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER,
+                          plain                          ? SDL_TEXTINPUT_TYPE_TEXT
+                          : typing == ZP_TYPING_PASSWORD ? SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN
+                                                         : SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_VISIBLE);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER,
+                          plain ? SDL_CAPITALIZE_SENTENCES : SDL_CAPITALIZE_NONE);
+    SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, plain);
+    SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false);
+    SDL_StartTextInputWithProperties(w->window, props);
+    SDL_DestroyProperties(props);
+#else
+    if (!SDL_TextInputActive(w->window))
+        SDL_StartTextInput(w->window);
+#endif
 }
 
 void zp_window_set_relative_mouse(ZpWindow *w, bool enabled) {
@@ -1452,7 +1481,12 @@ void zp_touch_controls_menu(bool open) {
     android_call_int("menuState", open ? 1 : 0, 0);
 }
 
-bool zp_device_state(char *out, size_t size) {
+bool zp_touch_controls_edit(void) {
+    return android_call_int("editTouchControls", 0, 0) != 0;
+}
+
+/* Calls a method of the activity that takes nothing and returns a text. */
+static bool android_call_text(const char *method, char *out, size_t size) {
     if (!out || !size)
         return false;
     out[0] = 0;
@@ -1462,7 +1496,7 @@ bool zp_device_state(char *out, size_t size) {
         return false;
     jclass cls = env->GetObjectClass(activity);
     jstring text = nullptr;
-    if (jmethodID id = env->GetMethodID(cls, "deviceState", "()Ljava/lang/String;"))
+    if (jmethodID id = env->GetMethodID(cls, method, "()Ljava/lang/String;"))
         text = static_cast<jstring>(env->CallObjectMethod(activity, id));
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
@@ -1480,8 +1514,90 @@ bool zp_device_state(char *out, size_t size) {
     return out[0] != 0;
 }
 
+bool zp_device_state(char *out, size_t size) {
+    return android_call_text("deviceState", out, size);
+}
+
+bool zp_package_version(char *out, size_t size) {
+    return android_call_text("appVersion", out, size);
+}
+
 bool zp_report_problem(void) {
     return android_call_int("reportProblem", 0, 0) != 0;
+}
+
+/* The request the open file chooser answers. The activity shows one at a time. */
+static std::mutex g_disc_lock;
+static void (*g_disc_chosen)(void *, const char *) = nullptr;
+static void *g_disc_user = nullptr;
+static std::string g_disc_lost; /* chosen, but nobody waits: zp_take_lost_document */
+
+static void disc_answer(const char *address) {
+    void (*chosen)(void *, const char *) = nullptr;
+    void *user = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_disc_lock);
+        std::swap(chosen, g_disc_chosen);
+        std::swap(user, g_disc_user);
+        if (!chosen && address)
+            g_disc_lost = address;
+    }
+    if (chosen)
+        chosen(user, address && address[0] ? address : nullptr);
+}
+
+/* Called by the activity on its own thread: the address of the chosen document and its name, or an empty text. */
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_projectzohar_android_ZoharActivity_nativeDiscChosen(JNIEnv *env, jclass, jstring address) {
+    const char *chars = address ? env->GetStringUTFChars(address, nullptr) : nullptr;
+    disc_answer(chars);
+    if (chars)
+        env->ReleaseStringUTFChars(address, chars);
+}
+
+void zp_open_disc_dialog(ZpWindow *, const char *, const char *, const char *,
+                         void (*chosen)(void *user, const char *path), void *user) {
+    {
+        std::lock_guard<std::mutex> lock(g_disc_lock);
+        g_disc_chosen = chosen;
+        g_disc_user = user;
+    }
+    if (android_call_int("chooseDisc", 0, 0) == 0)
+        disc_answer(nullptr);
+}
+
+bool zp_take_lost_document(char *out, size_t size) {
+    std::lock_guard<std::mutex> lock(g_disc_lock);
+    if (g_disc_lost.empty() || g_disc_lost.size() >= size)
+        return false;
+    std::snprintf(out, size, "%s", g_disc_lost.c_str());
+    g_disc_lost.clear();
+    return true;
+}
+
+FILE *zp_open_document(const char *address) {
+    JNIEnv *env = nullptr;
+    jobject activity = nullptr;
+    if (!zp_is_document(address) || !android_activity(&env, &activity))
+        return nullptr;
+    const std::string plain(address, std::strcspn(address, "#"));
+    int fd = -1;
+    jclass cls = env->GetObjectClass(activity);
+    jstring text = env->NewStringUTF(plain.c_str());
+    if (jmethodID id = env->GetMethodID(cls, "openDocument", "(Ljava/lang/String;)I"))
+        fd = env->CallIntMethod(activity, id, text);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        fd = -1;
+    }
+    if (text)
+        env->DeleteLocalRef(text);
+    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    FILE *file = fd >= 0 ? fdopen(fd, "rb") : nullptr;
+    if (!file && fd >= 0)
+        close(fd);
+    return file;
 }
 
 void zp_perf_monitor(int fps_tenths, int cpu_percent, int gpu_hundredths_ms, int memory_mib) {
@@ -1671,6 +1787,23 @@ void zp_report_exit_status(int) {
 void zp_touch_controls_menu(bool) {
 }
 
+bool zp_touch_controls_edit(void) {
+    return false;
+}
+
+void zp_open_disc_dialog(ZpWindow *w, const char *title, const char *filter_name, const char *extensions,
+                         void (*chosen)(void *user, const char *path), void *user) {
+    zp_open_file_dialog_filtered(w, title, filter_name, extensions, chosen, user);
+}
+
+FILE *zp_open_document(const char *) {
+    return nullptr;
+}
+
+bool zp_take_lost_document(char *, size_t) {
+    return false;
+}
+
 void zp_perf_monitor(int, int, int, int) {
 }
 
@@ -1680,10 +1813,30 @@ bool zp_device_state(char *out, size_t size) {
     return false;
 }
 
+bool zp_package_version(char *out, size_t size) {
+    if (out && size)
+        out[0] = 0;
+    return false;
+}
+
 bool zp_report_problem(void) {
     return false;
 }
 #endif
+
+bool zp_is_document(const char *path) {
+#if defined(__ANDROID__)
+    return path && !std::strncmp(path, "content://", 10);
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+const char *zp_document_name(const char *address) {
+    const char *name = address ? std::strchr(address, '#') : nullptr;
+    return name && name[1] ? name + 1 : "";
+}
 
 namespace {
 struct DialogRequest {

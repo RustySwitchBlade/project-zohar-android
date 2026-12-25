@@ -20,6 +20,7 @@
       <div class="menu-item" id="settings"><div class="halo"/><div class="fill"><div class="shine"/></div><span id="settings-text"/></div>
       <div class="menu-item" id="mods"><div class="halo"/><div class="fill"><div class="shine"/></div><span id="mods-text"/></div>
       <div class="menu-item" id="achievements"><div class="halo"/><div class="fill"><div class="shine"/></div><span id="achievements-text"/></div>
+      <div class="menu-item reports-only" id="report"><div class="halo"/><div class="fill"><div class="shine"/></div><span id="report-text"/></div>
       <div class="menu-item" id="quit"><div class="halo"/><div class="fill"><div class="shine"/></div><span id="quit-text"/></div>
     </div>
 
@@ -73,6 +74,7 @@
       <span class="prompt-action" id="prompt-back-box-2"><span class="key" id="back-key-2">B</span><span id="prompt-back-2"/><div class="hit"/></span>
     </div>
     <div class="dialog-button bar-button game-only" id="achievements-row"><div class="halo"/><div class="fill"/><span id="achievements-row-text"/></div>
+    <div class="dialog-button bar-button game-only reports-only" id="report-row"><div class="halo"/><div class="fill"/><span id="report-row-text"/></div>
     <div class="dialog-button bar-button game-only" id="quit-row"><div class="halo"/><div class="fill"/><span id="quit-row-text"/></div>
     <span class="status home-only" id="status"/>
     <div class="prompts settings-only">

@@ -1,6 +1,7 @@
 #include "zd_internal.h"
 
 #include "zohar/zlog.h"
+#include "zohar/zp.h"
 
 #include <xxhash.h>
 
@@ -23,17 +24,24 @@
 
 namespace zd {
 
+std::FILE *open_image_file(const char *path) {
+    return zp_is_document(path) ? zp_open_document(path) : std::fopen(path, "rb");
+}
+
 File::~File() {
     if (file_)
         std::fclose(file_);
 }
 
 bool File::open(const char *path) {
-    file_ = std::fopen(path, "rb");
-    if (!file_)
+    file_ = open_image_file(path);
+    /* A document of a cloud service can be a stream, which has no size and no way back. */
+    if (!file_ || zd_fseek(file_, 0, SEEK_END) != 0)
         return false;
-    zd_fseek(file_, 0, SEEK_END);
-    size_ = static_cast<uint64_t>(zd_ftell(file_));
+    const int64_t end = static_cast<int64_t>(zd_ftell(file_));
+    if (end < 0)
+        return false;
+    size_ = static_cast<uint64_t>(end);
     return true;
 }
 

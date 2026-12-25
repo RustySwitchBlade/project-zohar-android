@@ -56,7 +56,7 @@ struct GameMenu {
     bool asks = false; /* the question before quitting */
     bool quits = false;
     bool desktop = false; /* and to the desktop */
-    bool typing = false;
+    int typing = ZP_TYPING_NONE;
     int width = 0, height = 0;
     int settle = 0;
     uint64_t built_ns = 0, closed_ns = 0;
@@ -131,7 +131,7 @@ bool game_menu_quits_to_desktop(const GameMenu *m) {
     return m && m->desktop;
 }
 
-static void set_typing(GameMenu *m, bool typing) {
+static void set_typing(GameMenu *m, int typing) {
     if (typing != m->typing)
         zp_window_text_input(m->window, typing);
     m->typing = typing;
@@ -155,7 +155,7 @@ static void close_menu(GameMenu *m) {
     m->open = m->shown = m->asks = false;
     saves_pick_clear(&m->saves);
     m->closed_ns = zp_time_ns();
-    set_typing(m, false);
+    set_typing(m, ZP_TYPING_NONE);
     zp_set_cursor(ZP_CURSOR_DEFAULT);
     home_set_dialog(m->home, nullptr);
     home_show_settings(m->home, -1);
@@ -230,6 +230,8 @@ static void take_choices(GameMenu *m, bool saves_polled) {
         home_set_dialog(m->home, home_settings_question(m->home, &dialog) ? &dialog : nullptr);
     }
     set_typing(m, home_typing(m->home));
+    if (home_take_field_tap(m->home) && m->typing != ZP_TYPING_NONE)
+        zp_window_text_input(m->window, m->typing);
 }
 
 void game_menu_turn(GameMenu *m) {

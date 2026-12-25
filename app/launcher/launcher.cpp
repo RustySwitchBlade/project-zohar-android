@@ -2,6 +2,7 @@
  * starts a session in a new process. */
 #include "achievement_account.h"
 #include "achievement_options.h"
+#include "achievements_module.h"
 #include "app.h"
 #include "autosave.h"
 #include "conversion.h"
@@ -165,6 +166,7 @@ struct SetupCheck {
     std::atomic<bool> running{false};
     bool started = false; /* running, or its results not taken yet */
     size_t game = 0;
+    bool any_game = false; /* chosen for a launcher that ended meanwhile: the disc tells which game it is for */
     std::string path;
     bool readable = false;
     int owner = -1; /* the game the disc is of, -1 for none */
@@ -229,7 +231,7 @@ struct Launcher {
     bool quit = false;
     int log = 0;
     SavesScreen saves;
-    bool typing = false; /* the system gives the text typed, for the field of a dialog */
+    int typing = ZP_TYPING_NONE; /* the text that the system gives as it is typed, for the field of a dialog */
     std::string notice, notice_title; /* what went wrong on the settings screen, in its dialog until it is closed */
     bool unsaved_told = false; /* that the settings cannot be written, once until they can */
     /* Tests only: --launcher-open mouse=XxY holds the pointer at that point of the window, so that
@@ -1626,8 +1628,8 @@ void setup_choose(Launcher *l, bool folder) {
     if (folder)
         zp_open_folder_dialog(l->window, ui_text("launcher.disc_dialog"), setup_chosen, &pick);
     else
-        zp_open_file_dialog_filtered(l->window, ui_text("launcher.disc_dialog"), ui_text("launcher.setup.filter"),
-                                     "iso;chd;cso;zso", setup_chosen, &pick);
+        zp_open_disc_dialog(l->window, ui_text("launcher.disc_dialog"), ui_text("launcher.setup.filter"),
+                            "iso;chd;cso;zso", setup_chosen, &pick);
 }
 
 void setup_choose_dest(Launcher *l) {
@@ -1675,11 +1677,12 @@ void setup_take_dest(Launcher *l, size_t index, const std::string &path) {
 }
 
 /* Reads on a thread of its own which disc the path is: a drive or a network folder can be slow. */
-void setup_check(Launcher *l, size_t index, const std::string &path) {
+void setup_check(Launcher *l, size_t index, const std::string &path, bool any_game = false) {
     SetupCheck &check = l->setup.check;
     if (check.thread.joinable())
         check.thread.join();
     check.game = index;
+    check.any_game = any_game;
     check.path = path;
     check.started = true;
     check.running.store(true);
@@ -1777,9 +1780,14 @@ void setup_poll(Launcher *l) {
         else
             setup_check(l, game, path);
     }
+    char lost[4096];
+    if (!s.check.started && zp_take_lost_document(lost, sizeof(lost)))
+        setup_check(l, 0, lost, true);
     if (s.check.started && !s.check.running.load()) {
         s.check.thread.join();
         s.check.started = false;
+        if (s.check.any_game && s.check.owner >= 0)
+            s.check.game = static_cast<size_t>(s.check.owner);
         read_data_state(l, true);
         setup_take_disc(l);
     }
@@ -1857,7 +1865,15 @@ HomeDialog setup_dialog(Launcher *l) {
     const GameDataState &state = l->data[s.game];
     const bool several = game->disc_count > 1;
     HomeDialog d;
-    const auto button = [&d](int id, const char *key) { d.buttons.push_back({id, ui_text(key)}); };
+    const auto button = [&d](int id, const char *key) {
+#if defined(__ANDROID__)
+        /* The program reaches only its own folder there: no disc as a folder, no other place for the data, and no
+         * program that shows the folder. */
+        if (id == SETUP_BUTTON_FOLDER || id == SETUP_BUTTON_DEST || id == SETUP_BUTTON_OPEN_FOLDER)
+            return;
+#endif
+        d.buttons.push_back({id, ui_text(key)});
+    };
     const SetupStep step = setup_step(l, s.game);
     if (step == SETUP_CONVERTING) {
         d = conversion_dialog(l);
@@ -2169,11 +2185,17 @@ void follow_link(Launcher *l, int link, const SettingsRow &row) {
 
 enum { UPDATE_BUTTON_PAGE = 1, UPDATE_BUTTON_LATER, UPDATE_BUTTON_SKIP, UPDATE_BUTTON_CLOSE };
 
+/* This program's version as its releases are called: the Android version counts its own. */
+std::string update_own_version(void) {
+    char version[64];
+    return zp_package_version(version, sizeof(version)) ? version : ZOHAR_VERSION;
+}
+
 void update_begin(Launcher *l) {
     if (!l->updater) {
         UpdateSetup setup;
-        setup.version = ZOHAR_VERSION;
-        setup.user_agent = std::string("ProjectZohar/") + ZOHAR_VERSION;
+        setup.version = update_own_version();
+        setup.user_agent = achievements_product();
         setup.source = l->args.update_source;
         setup.log = l->log;
         l->updater = update_create(setup);
@@ -2225,13 +2247,13 @@ bool update_dialog(Launcher *l, HomeDialog *d) {
         d->buttons = {{UPDATE_BUTTON_CLOSE, ui_text("launcher.update.close")}};
         return true;
     case UPDATE_FOUND:
-        d->text = message_text("launcher.update.text", {s.version, ZOHAR_VERSION});
+        d->text = message_text("launcher.update.text", {s.version, update_own_version()});
         d->buttons = {{UPDATE_BUTTON_PAGE, ui_text("launcher.update.page")},
                       {UPDATE_BUTTON_LATER, ui_text("launcher.update.later")},
                       {UPDATE_BUTTON_SKIP, ui_text("launcher.update.skip")}};
         return true;
     case UPDATE_CURRENT:
-        d->text = message_text("launcher.update.current", {ZOHAR_VERSION});
+        d->text = message_text("launcher.update.current", {update_own_version()});
         d->buttons = {{UPDATE_BUTTON_CLOSE, ui_text("launcher.update.close")}};
         return true;
     case UPDATE_FAILED:
@@ -2417,9 +2439,11 @@ void home_frame(Launcher *l) {
         home_set_dialog(l->home, nullptr);
     }
     l->update_shown = update_now;
-    if (home_typing(l->home) != l->typing) {
-        l->typing = !l->typing;
-        zp_window_text_input(l->window, l->typing);
+    const bool tapped = home_take_field_tap(l->home);
+    const int typing = home_typing(l->home);
+    if (typing != l->typing || (tapped && typing != ZP_TYPING_NONE)) {
+        l->typing = typing;
+        zp_window_text_input(l->window, typing);
     }
     if (settings_autosave_flush(l->settings.autosave)) {
         const bool failed = settings_autosave_result(l->settings.autosave) != Z_OK;

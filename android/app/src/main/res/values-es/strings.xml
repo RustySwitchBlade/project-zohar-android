@@ -25,6 +25,13 @@
     <string name="report_no_browser">No se encontró ningún navegador. Guarda el informe en Descargas.</string>
     <string name="report_saved">Guardado en Descargas: %1$s</string>
     <string name="report_not_saved">No se pudo guardar el informe.</string>
+    <string name="touch_help_move">Arrastra un control para moverlo.</string>
+    <string name="touch_help_size">Toca uno y usa \u2212 y + o dos dedos para cambiar su tamaño.</string>
+    <string name="touch_reset">Restablecer</string>
+    <string name="touch_cancel">Cancelar</string>
+    <string name="touch_save">Guardar</string>
+    <string name="touch_back_again">Pulsa Atrás otra vez para salir sin guardar.</string>
+    <string name="touch_not_saved">No se pudieron guardar los cambios.</string>
     <string name="crash_title">Zohardroid se cerró de forma inesperada</string>
     <string name="crash_text">¿Quieres informar del problema? Verás todo antes de que se envíe nada.</string>
     <string name="crash_report">Informar</string>
