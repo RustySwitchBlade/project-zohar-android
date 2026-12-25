@@ -2713,6 +2713,20 @@ void start_automatic(Launcher *l) {
     start_conversion(l, target ? target : app_games().front(), std::string());
 }
 
+#ifdef __ANDROID__
+/* Makes the folder of each game's data, for a computer to copy into (android/README.md): adb push copies files into a
+ * folder of the application, but fails when it has to make the folder itself. */
+void make_data_folders(int log) {
+    for (const ZGameModule *game : app_games()) {
+        const std::string folder = data_folder_resolve(game, nullptr);
+        std::error_code ec;
+        std::filesystem::create_directories(folder, ec);
+        if (ec)
+            zlog_write(log, ZLOG_WARN, "the folder %s cannot be made: %s", folder.c_str(), ec.message().c_str());
+    }
+}
+#endif
+
 int app_run_launcher(const AppArgs &args) {
     Launcher l;
     l.args = args;
@@ -2722,6 +2736,9 @@ int app_run_launcher(const AppArgs &args) {
     if (args.data_dir.empty())
         display_own_shader_cache();
     log_file_start("launcher", l.log);
+#ifdef __ANDROID__
+    make_data_folders(l.log);
+#endif
 
     l.automatic = open_word(args.launcher_open, "convert", nullptr) || open_word(args.launcher_open, "render", nullptr);
     /* An automated run has no one to press Play: it starts the first game that has data. */

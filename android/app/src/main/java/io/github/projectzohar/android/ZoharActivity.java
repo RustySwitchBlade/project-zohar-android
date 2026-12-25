@@ -2,10 +2,15 @@ package io.github.projectzohar.android;
 
 import android.app.ActivityManager;
 import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
 
 import org.libsdl.app.SDLActivity;
 
@@ -80,6 +85,43 @@ public class ZoharActivity extends SDLActivity {
             mLayout.addView(mTouchControls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
         }
+    }
+
+    /**
+     * The program covers the whole screen from its first moment to its last. The platform library's activity starts
+     * with the system's bars and takes them away when the program makes its window. The gamepad on the screen lies
+     * over the picture, and on some devices what is drawn there kept the size from the middle of that change: the
+     * strip of the navigation bar stayed black.
+     */
+    @Override
+    protected boolean sendCommand(int command, Object data) {
+        if (command != COMMAND_CHANGE_WINDOW_STYLE)
+            return super.sendCommand(command, data);
+        // From onCreate, before the window has a size. Going through the library's own way would wait for one here,
+        // on the thread that gives it.
+        if (Looper.getMainLooper().isCurrentThread()) {
+            coverScreen();
+            return true;
+        }
+        return super.sendCommand(command, 1);
+    }
+
+    /** The flags the platform library's activity sets for a full screen, set at once. */
+    @SuppressWarnings("deprecation")
+    private void coverScreen() {
+        final Window window = getWindow();
+        // Also beside a camera on a long edge, which the theme's shortEdges leaves out. Before the window is shown,
+        // so that it has its size from the first layout on.
+        if (Build.VERSION.SDK_INT >= 30)
+            window.getAttributes().layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        window.clearFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
+        window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        mFullscreenModeActive = true;
     }
 
     /** Called by the native code: the program's settings over the game are open (1) or closed (0). */

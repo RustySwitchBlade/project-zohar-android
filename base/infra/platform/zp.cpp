@@ -533,6 +533,12 @@ void zp_window_destroy(ZpWindow *w) {
 }
 
 int zp_window_set_mode(ZpWindow *w, int mode, int display, int width, int height, int refresh_millihertz) {
+#if defined(__ANDROID__)
+    /* The window is the screen in every mode (zp_window_create). */
+    (void)display, (void)width, (void)height, (void)refresh_millihertz;
+    w->mode = mode;
+    return mode;
+#endif
     SDL_DisplayID id = display >= 0 ? display_id_at(display) : SDL_GetDisplayForWindow(w->window);
     if (!id)
         id = SDL_GetPrimaryDisplay();

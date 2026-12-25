@@ -38,11 +38,13 @@ The script builds the native libraries in `build/android-arm64` (CMake with the 
 
 ## Game data
 
-Convert your disc with the program on the computer (its launcher, or `zconv`). The converted packs are in its data folder, `data/x1/` for Episode I. Copy that folder to the device:
+Convert your disc with the program on the computer (its launcher, or `zconv`). The converted packs are in its data folder, `data/x1/` for Episode I. Open the application on the device once, which makes the folders there, and close it. Then copy the folder `x1` into `data/`:
 
 ```powershell
-adb push C:\path\to\data\x1 /sdcard/Android/data/io.github.projectzohar.android/files/data/x1
+adb push C:\path\to\data\x1 /sdcard/Android/data/io.github.projectzohar.android/files/data/
 ```
+
+The target ends with `data/`, not with `x1`. When `adb` answers `remote secure_mkdirs failed: Operation not permitted`, the folder `x1` was not there yet: version 0.4.2-android2 and older do not make it. The failed copy has left an empty one behind, so the same command works the second time. `adb shell mkdir /sdcard/Android/data/io.github.projectzohar.android/files/data/x1` makes it by hand.
 
 Saves are in `data/x1/saves` of the same folder, and go either way the same way.
 
