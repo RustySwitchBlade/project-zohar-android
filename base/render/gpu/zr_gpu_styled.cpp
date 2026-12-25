@@ -89,9 +89,9 @@ fn vs_main(@location(0) p: vec2f, @location(1) c: vec4f, @location(2) t: vec2f) 
 
 @vertex
 fn vs_quad(@builtin(vertex_index) i: u32) -> VOut {
-    var corners = array<vec2f, 6>(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
-                                  vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
-    let k = corners[i];
+    /* The corners are worked out, not looked up in an array by the vertex's number: a driver for Adreno 5xx draws
+     * nothing then (wgpu issue 2252). */
+    let k = vec2f(select(0.0, 1.0, i == 1u || i == 4u || i == 5u), select(0.0, 1.0, i == 2u || i == 3u || i == 5u));
     var o: VOut;
     o.pos = vec4f(mix(u.dst.xy, u.dst.zw, k), 0.0, 1.0);
     o.uv = mix(u.uvr.xy, u.uvr.zw, k);
@@ -591,9 +591,16 @@ void ZrGpuStyled::layer_pass() {
     pass_layer = top;
 }
 
-/* A multisampled layer cannot be sampled: an empty pass resolves it into a plain texture. */
+/* A multisampled layer cannot be sampled: a pass of its own resolves it into a plain texture. Drivers of Qualcomm's
+ * chips leave the resolve out when nothing is drawn in the pass, and the menus stayed invisible. So the pass draws a
+ * quad that is transparent and changes nothing. */
 void ZrGpuStyled::resolve_layer(int layer, Target &into) {
-    begin_pass(layers[static_cast<size_t>(layer)].view, Kind::Layer, false, 0, into.view);
+    begin_pass(layers[static_cast<size_t>(layer)].view, Kind::Layer, false, stencil_cleared ? 1 : 2, into.view);
+    stencil_cleared = true;
+    Uniforms u = {};
+    draw_quad(Prog::StencilQuad, Blend::Premultiplied, Stencil::Always, 0, nullptr, nullptr,
+              Rect{0, 0, static_cast<float>(width), static_cast<float>(height)}, Rect{0, 0, 1, 1},
+              IRect{0, 0, width, height}, u);
     end_pass();
 }
 
@@ -1109,10 +1116,12 @@ void zr_gpu_styled_forget_texture(ZrGpuStyled *s, WGPUTextureView view) {
 
 /* The list's triangles for the commands that follow. */
 static void begin_list(ZrGpuStyled *s, WGPUCommandEncoder encoder, const ZrGpuStyledList *list) {
-    uint32_t draws = 1 + list->filter_count * 20; /* the base layer, and more than the largest blur takes */
+    /* The base layer, resolved and drawn, and more than the largest blur takes. */
+    uint32_t draws = 2 + list->filter_count * 20;
     for (uint32_t i = 0; i < list->op_count; i++) {
         const int kind = list->ops[i].kind;
-        draws += kind == ZR_STYLED_CLIP_SET || kind == ZR_STYLED_CLIP_SET_INVERSE ? 2 : 1;
+        const bool two = kind == ZR_STYLED_CLIP_SET || kind == ZR_STYLED_CLIP_SET_INVERSE || kind == ZR_STYLED_COMPOSITE;
+        draws += two ? 2 : 1;
     }
     s->ensure_uniforms(draws);
     s->uniform_data.clear();
