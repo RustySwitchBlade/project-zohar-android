@@ -91,7 +91,7 @@ struct PerfStats {
     bool bench = false, bench_started = false;
     uint64_t bench_start_ns = 0, bench_cpu_start_ns = 0, bench_logic_start = 0, bench_frames_start = 0;
     uint64_t bench_turns = 0, bench_work_us = 0, bench_work_n = 0, bench_scene_us = 0, bench_card_ns = 0;
-    uint64_t bench_phase_start[ZR_GPU_PHASES] = {};
+    uint64_t bench_phase_start[ZR_GPU_PHASES] = {}, stats_phase_start[ZR_GPU_PHASES] = {};
     ZrGpuStats bench_timing_start = {};
 };
 
@@ -289,6 +289,7 @@ void stats_turn(PerfStats *s) {
     }
     if (!s->stats_start_ns) {
         s->stats_start_ns = s->stats_session_start_ns = s->stats_last_turn_ns = now;
+        zr_gpu_phase_ns(s->stats_phase_start);
         s->stats_frames_start = zr_context_frames(s->render);
         s->stats_cpu_start_ns = process_cpu_ns();
         s->stats_logic_start = zrt_clock_frame_count();
@@ -650,6 +651,20 @@ void stats_turn(PerfStats *s) {
             static_cast<double>(reads.bytes_expanded - s->stats_reads_start.bytes_expanded) / 1024.0,
             static_cast<double>(reads.expand_ns - s->stats_reads_start.expand_ns) / 1e6,
             static_cast<double>(reads.read_ns - s->stats_reads_start.read_ns) / 1e6, game_text);
+    if (s->stats_log && s->bench) {
+        uint64_t phase[ZR_GPU_PHASES];
+        zr_gpu_phase_ns(phase);
+        double ms[ZR_GPU_PHASES];
+        for (int i = 0; i < ZR_GPU_PHASES; i++) {
+            ms[i] = static_cast<double>(phase[i] - s->stats_phase_start[i]) / 1e6 /
+                    static_cast<double>(std::max<uint64_t>(pictures, 1));
+            s->stats_phase_start[i] = phase[i];
+        }
+        zlog_write(s->log, ZLOG_INFO,
+                   "calls: ms a picture: encode=%.2f finish=%.2f submit=%.2f acquire=%.2f present=%.2f wait=%.2f",
+                   ms[ZR_GPU_PHASE_ENCODE], ms[ZR_GPU_PHASE_FINISH], ms[ZR_GPU_PHASE_SUBMIT],
+                   ms[ZR_GPU_PHASE_ACQUIRE], ms[ZR_GPU_PHASE_PRESENT], ms[ZR_GPU_PHASE_WAIT]);
+    }
     stats_clear(s);
     if (s->stats_log && zr_scene_vertex_stage(s->render) == ZR_VERTEX_STAGE_COMPARE)
         stats_compare_line(s);
@@ -765,12 +780,12 @@ void perf_stats_end(PerfStats *s) {
         s->bench_work_n ? static_cast<double>(s->bench_work_us) / static_cast<double>(s->bench_work_n) / 1000.0 : 0.0;
     zlog_write(s->log, ZLOG_INFO,
                "bench: wall=%.2fs logic=%.0f pictures=%.0f logic-fps=%.1f frame-ms=%.3f | per logic frame: "
-               "work=%.3f scene-cpu=%.3f cpu-total=%.3f | gpu calls: encode=%.3f acquire=%.3f submit=%.3f "
+               "work=%.3f scene-cpu=%.3f cpu-total=%.3f | gpu calls: encode=%.3f finish=%.3f acquire=%.3f submit=%.3f "
                "present=%.3f wait=%.3f | gpu-pass=%.3f (timed pictures %llu)",
                wall_s, logic, pictures, logic / wall_s, wall_s * 1000.0 / logic, work_ms,
                static_cast<double>(s->bench_scene_us) / std::max<double>(static_cast<double>(s->bench_turns), 1.0) /
                    1000.0,
-               cpu_ms, ph[ZR_GPU_PHASE_ENCODE], ph[ZR_GPU_PHASE_ACQUIRE], ph[ZR_GPU_PHASE_SUBMIT],
+               cpu_ms, ph[ZR_GPU_PHASE_ENCODE], ph[ZR_GPU_PHASE_FINISH], ph[ZR_GPU_PHASE_ACQUIRE], ph[ZR_GPU_PHASE_SUBMIT],
                ph[ZR_GPU_PHASE_PRESENT], ph[ZR_GPU_PHASE_WAIT], pass_ms, static_cast<unsigned long long>(timed));
 }
 

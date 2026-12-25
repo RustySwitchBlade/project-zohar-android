@@ -41,7 +41,6 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 namespace zr_vstage {
@@ -263,6 +262,51 @@ struct Upload {
     std::vector<uint32_t> words;
 };
 
+/* The first place of each hash in a table that is filled anew in every picture. A flat array that is emptied by a new
+ * stamp: it is never freed, and a look-up reads one place in most cases. */
+class HashIndex {
+  public:
+    /* The place of a hash, kNone when it has none. */
+    uint32_t find(uint64_t hash) const {
+        const Slot &s = slots[place(hash)];
+        return s.stamp == stamp ? s.at : kNone;
+    }
+    /* Gives a hash without a place one. */
+    void add(uint64_t hash, uint32_t at) {
+        if ((used + 1) * 2 > slots.size()) {
+            std::vector<Slot> old(slots.size() * 2);
+            old.swap(slots);
+            for (const Slot &s : old)
+                if (s.stamp == stamp)
+                    slots[place(s.hash)] = s;
+        }
+        slots[place(hash)] = Slot{hash, at, stamp};
+        used++;
+    }
+    void clear() {
+        used = 0;
+        if (++stamp == 0) {
+            slots.assign(slots.size(), Slot{});
+            stamp = 1;
+        }
+    }
+
+  private:
+    struct Slot {
+        uint64_t hash = 0;
+        uint32_t at = 0, stamp = 0;
+    };
+    size_t place(uint64_t hash) const {
+        size_t i = static_cast<size_t>(hash ^ hash >> 32) & (slots.size() - 1);
+        while (slots[i].stamp == stamp && slots[i].hash != hash)
+            i = (i + 1) & (slots.size() - 1);
+        return i;
+    }
+    std::vector<Slot> slots = std::vector<Slot>(1024); /* a power of two */
+    uint32_t stamp = 1;
+    size_t used = 0;
+};
+
 /* What one frame gives to the card. Built by the thread that builds the frame and owned by the
  * frame, read by the thread that executes it. */
 struct Frame {
@@ -281,7 +325,7 @@ struct Frame {
      * and those records. */
     std::vector<uint32_t> previous, previous_records;
     /* The records by the hash of their words, for the frame's other users of the same. */
-    std::unordered_map<uint64_t, uint32_t> light_index, material_index, bone_index;
+    HashIndex light_index, material_index, bone_index;
     /* The list of the last skinned item, which the next item with the same matrices takes too. */
     uint32_t last_bone_list = kNone, last_bone_count = 0;
     std::vector<float> last_bones;

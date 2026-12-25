@@ -87,7 +87,7 @@ add_library(zohar_base STATIC
     infra/dbg/zdbg_render_views.cpp
     ${ZOHAR_SHADER_SOURCES}
 )
-target_include_directories(zohar_base PUBLIC include)
+target_include_directories(zohar_base PUBLIC include PRIVATE infra/platform)
 # The runtime (the console's float conversions, the frame clock) and the script machine compute
 # what the game state reads: no fused multiply-add there (zohar_fp_strict). The vertex stage of
 # the scene renderer is the reference that every platform must reproduce bit for bit, and the
@@ -105,7 +105,7 @@ target_link_libraries(zohar_base PRIVATE zohar_warnings zohar_stb zohar_toml zoh
 # The compiled shaders are kept between two starts (zr_vk_cache.h): the call with which the graphics library
 # finds the driver goes through that file.
 if(ANDROID)
-    target_sources(zohar_base PRIVATE render/gpu/zr_vk_cache.cpp)
+    target_sources(zohar_base PRIVATE render/gpu/zr_vk_cache.cpp infra/platform/zp_perf_hint.cpp)
     target_link_options(zohar_base INTERFACE -Wl,--wrap=dlsym)
 endif()
 

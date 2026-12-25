@@ -1,4 +1,5 @@
 #include "zohar/zp.h"
+#include "zp_perf_hint.h"
 
 #include "zohar/zlog.h"
 
@@ -680,8 +681,10 @@ int zp_window_native_handle(ZpWindow *w, ZpNativeHandle *out) {
      * anew when it comes back: the handle is that of the present one. */
     SDL_PropertiesID props = SDL_GetWindowProperties(w->window);
     out->a = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
-    if (out->a)
+    if (out->a) {
         out->kind = ZP_NATIVE_ANDROID;
+        zp_perf_hint_window(out->a);
+    }
 #else
     SDL_PropertiesID props = SDL_GetWindowProperties(w->window);
     const char *driver = SDL_GetCurrentVideoDriver();

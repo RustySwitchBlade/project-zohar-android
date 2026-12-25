@@ -2217,7 +2217,7 @@ fn copy_format(in: ImageOut) -> @location(0) vec4f {
 // Maps the HDR RGBA16F target (extended sRGB working space, values >= 0, highlights > 1) into
 // display sRGB [0, 1] (SDR) or extended sRGB preserving HDR headroom up to hdr_peak (HDR scRGB
 // displays) using AgX (mode 1) or ACES (mode 2), preserving alpha.
-// p[0].x: tone mapping mode (1 = AgX, 2 = ACES), p[0].y: unused (dither lives in present.wgsl),
+// p[0].x: tone mapping mode (1 = AgX, 2 = ACES), p[0].y: 1 leaves the colours AgX keeps alone,
 // p[0].z: hdr_peak ratio (<= 1.01: SDR [0, 1]; > 1.01: display peak / paper white in linear light).
 @group(0) @binding(2) var tonemap_source: texture_2d<f32>;
 
@@ -2281,6 +2281,12 @@ fn tonemap(in: ImageOut) -> @location(0) vec4f {
     let last = vec2i(textureDimensions(tonemap_source)) - vec2i(1);
     let own = textureLoad(tonemap_source, clamp(p, vec2i(0), last), 0);
     let safe_rgb = select(vec3f(0.0), min(own.rgb, vec3f(65504.0)), own.rgb > vec3f(0.0));
+    let out_a = select(0.0, clamp(own.a, 0.0, 1.0), own.a > 0.0);
+    // Below the start of its shoulder (0.65 in linear light, 0.826 here) AgX changes nothing: its two matrices undo
+    // each other.
+    if (u.p[0].y > 0.5 && max(safe_rgb.r, max(safe_rgb.g, safe_rgb.b)) <= 0.826) {
+        return vec4f(safe_rgb, out_a);
+    }
     let linear_in = min(srgb_to_linear(safe_rgb), vec3f(65504.0));
     let hdr_peak = u.p[0].z;
     let peak = select(1.0, hdr_peak, hdr_peak > 1.01);
@@ -2291,6 +2297,353 @@ fn tonemap(in: ImageOut) -> @location(0) vec4f {
         mapped = tonemap_agx(linear_in, peak);
     }
     let srgb_out = linear_to_srgb_ext(mapped);
-    let out_a = select(0.0, clamp(own.a, 0.0, 1.0), own.a > 0.0);
     return vec4f(srgb_out, out_a);
+}
+
+// ---- program occlusion_light_main
+// The search of occlusion_main for phones: half of the texels each picture, packed into a texture of half the width.
+// Texel (x, y) of it is texel (2 x + ((y + phase) & 1), y) of the level. The surface's plane comes straight from the
+// slopes of 1/z, and there are two levels of the depth. Parameters as occlusion_main; p[5].z: the phase, 0 or 1.
+@group(0) @binding(2) var level0: texture_2d<f32>;
+@group(0) @binding(3) var level1: texture_2d<f32>;
+
+struct LightSearch {
+    h: vec2f,
+    p: vec3f,
+    v: vec3f,
+    n: vec3f,
+    base: f32,
+    side: f32,
+    lean: f32,
+    texel: f32,
+    inv_k: f32,
+    size: vec2f,
+}
+
+fn light_point(h: vec2f, z: f32) -> vec3f {
+    let t = h * u.p[5].y;
+    return vec3f((t.x - u.p[0].x) * u.p[0].z * z, -(t.y - u.p[0].y) * u.p[0].w * z, -z);
+}
+
+// The angle of a cosine to within a hundredth or two, a small part of a sector.
+fn light_acos(x: f32) -> f32 {
+    let a = min(abs(x), 1.0);
+    let r = (1.5707963 - 0.156583 * a) * sqrt(1.0 - a);
+    return select(PI - r, r, x >= 0.0);
+}
+
+// 1 / distance of a texel, 0 for none.
+fn light_inverse(c: vec2i, dims: vec2i) -> f32 {
+    if (c.x < 0 || c.y < 0 || c.x >= dims.x || c.y >= dims.y) {
+        return 0.0;
+    }
+    let t = textureLoad(level0, c, 0);
+    let z = t.x + t.z;
+    return select(0.0, 1.0 / max(z, 1e-6), z > 0.0);
+}
+
+// The slope of 1/z along an axis, which is constant on a flat surface: over two texels each way where they lie on one
+// plane with the middle, or else toward the side whose two texels foretell the middle better.
+fn light_slope(iz: f32, m1: f32, p1: f32, m2: f32, p2: f32, tol: f32) -> f32 {
+    if (m2 > 0.0 && p2 > 0.0 && abs(0.5 * (m2 + p2) - iz) <= tol) {
+        return (p2 - m2) * 0.25;
+    }
+    let em = select(1e9, abs(select(m1, 2.0 * m1 - m2, m2 > 0.0) - iz), m1 > 0.0);
+    let ep = select(1e9, abs(select(p1, 2.0 * p1 - p2, p2 > 0.0) - iz), p1 > 0.0);
+    return select(p1 - iz, iz - m1, em < ep);
+}
+
+fn light_radius(radius: f32, z: f32, largest: f32) -> vec3f {
+    let r = vec2f(radius / (u.p[0].z * z), radius / (u.p[0].w * z)) / u.p[5].y;
+    let f = min(1.0, largest / max(r.x, r.y));
+    return vec3f(r * f, radius * f);
+}
+
+fn light_hidden(s: LightSearch, offset: vec2f, reach: f32, fade_from: f32, thickness: f32, lit_hides: bool) -> u32 {
+    let at = s.h + offset;
+    if (at.x < 0.0 || at.y < 0.0 || at.x >= s.size.x || at.y >= s.size.y) {
+        return 0u;
+    }
+    var t: vec4f;
+    var level_guard = 2.0;
+    if (dot(offset, offset) < 64.0) {
+        t = textureLoad(level0, vec2i(at), 0);
+    } else {
+        t = textureLoad(level1, vec2i(at * 0.5), 0);
+        level_guard = 3.0 + 2.0 * s.lean;
+    }
+    let z = t.x + t.z;
+    if (z <= 0.0 || (!lit_hides && t.y > 0.75)) {
+        return 0u;
+    }
+    let delta = light_point(at, z) - s.p;
+    let d2 = dot(delta, delta);
+    if (d2 > reach * reach || d2 < 1e-10 ||
+        dot(delta, s.n) < z * (s.texel * level_guard + 2.0 * z * s.inv_k)) {
+        return 0u;
+    }
+    let inv = inverseSqrt(d2);
+    let near_by = 1.0 - smoothstep(reach * fade_from, reach, d2 * inv);
+    let dv = dot(delta, s.v);
+    let front = light_acos(dv * inv);
+    let back = light_acos((dv - thickness) *
+                          inverseSqrt(max(d2 - 2.0 * thickness * dv + thickness * thickness, 1e-10)));
+    let b = clamp((s.side * back - s.base) / PI, 0.0625, 0.9375);
+    let a = mix(b, clamp((s.side * front - s.base) / PI, 0.0625, 0.9375), near_by);
+    let first = u32(floor(min(a, b) * 32.0 + 0.1));
+    let last = u32(ceil(max(a, b) * 32.0 - 0.1));
+    if (last <= first) {
+        return 0u;
+    }
+    return ((1u << (last - first)) - 1u) << first;
+}
+
+@fragment
+fn occlusion_light_main(in: ImageOut) -> @location(0) vec4f {
+    let packed = vec2i(in.position.xy);
+    let q = vec2i(packed.x * 2 + ((packed.y + i32(u.p[5].z)) & 1), packed.y);
+    let dims = vec2i(textureDimensions(level0));
+    if (q.x >= dims.x) {
+        return vec4f(1.0, 0.0, 0.0, 0.0);
+    }
+    let here = textureLoad(level0, q, 0);
+    let z = here.x + here.z;
+    let h = vec2f(q) + 0.5;
+    if (z <= 0.0 || h.x < u.p[2].x || h.y < u.p[2].y || h.x > u.p[2].z || h.y > u.p[2].w) {
+        return vec4f(1.0, z, 0.0, 0.0);
+    }
+    let small = light_radius(u.p[1].x, z, u.p[1].z);
+    let small_longest = max(small.x, small.y);
+    if (small_longest < 1.0) {
+        return vec4f(1.0, z, 0.0, 0.0);
+    }
+    let l1 = light_inverse(q - vec2i(1, 0), dims);
+    let r1 = light_inverse(q + vec2i(1, 0), dims);
+    let u1 = light_inverse(q - vec2i(0, 1), dims);
+    let d1 = light_inverse(q + vec2i(0, 1), dims);
+    if ((l1 <= 0.0 && r1 <= 0.0) || (u1 <= 0.0 && d1 <= 0.0)) {
+        return vec4f(1.0, z, 0.0, 0.0);
+    }
+    let iz = 1.0 / z;
+    let inv_k = select(0.0, 1.0 / max(u.p[5].x, 1e-6), u.p[5].x > 0.0);
+    let tol = max(2.2 * inv_k, 0.002 * iz);
+    let sx = light_slope(iz, l1, r1, light_inverse(q - vec2i(2, 0), dims), light_inverse(q + vec2i(2, 0), dims), tol);
+    let sy = light_slope(iz, u1, d1, light_inverse(q - vec2i(0, 2), dims), light_inverse(q + vec2i(0, 2), dims), tol);
+    let p = light_point(h, z);
+    // The plane n . P = constant has 1/z linear on the screen, which gives n from the two slopes; it faces the camera.
+    let nx = -sx / (u.p[5].y * u.p[0].z);
+    let ny = sy / (u.p[5].y * u.p[0].w);
+    let n = normalize(vec3f(nx, ny, iz + (nx * p.x + ny * p.y) * iz));
+    let v = normalize(-p);
+    let large = light_radius(u.p[4].x, z, u.p[4].z);
+    let large_longest = max(large.x, large.y);
+    let use_large = large_longest > small_longest * 1.25;
+    let inner = small_longest / max(large_longest, 1.0);
+    let painted = here.y < 0.75;
+    let fade = select(smoothstep(1.0 / 12.0, 0.25, small.z / u.p[1].x), 1.0, painted);
+    let noise_slice = fract(gradient_noise(h) + u.p[1].w * 0.61803399);
+    let noise_step = fract(gradient_noise(h + vec2f(17.0, 23.0)) + u.p[1].w * 0.75487767);
+    var s: LightSearch;
+    s.h = h;
+    s.p = p;
+    s.v = v;
+    s.n = n;
+    s.lean = sqrt(max(1.0 - n.z * n.z, 0.0)) * 0.5;
+    s.texel = u.p[5].y * max(u.p[0].z, u.p[0].w);
+    s.inv_k = inv_k;
+    s.size = vec2f(dims);
+    let phi = noise_slice * (PI * 0.5);
+    let turn = vec2f(cos(phi), sin(phi));
+    var open_small = 0.0;
+    var open_large = 0.0;
+    for (var slice = 0; slice < 2; slice = slice + 1) {
+        let omega = select(vec2f(-turn.y, turn.x), turn, slice == 0);
+        let direction = vec3f(omega.x, -omega.y, 0.0);
+        let ortho = direction - dot(direction, v) * v;
+        let axis = normalize(cross(direction, v));
+        let projected = n - axis * dot(n, axis);
+        let len = max(length(projected), 1e-4);
+        s.base = sign(dot(ortho, projected)) * light_acos(dot(projected, v) / len) - PI * 0.5;
+        var mask = 0u;
+        var mask_large = 0u;
+        for (var side = 0; side < 2; side = side + 1) {
+            s.side = select(-1.0, 1.0, side == 0);
+            let jitter = fract(noise_step + f32(side) * 0.5);
+            for (var t = 0; t < 3; t = t + 1) {
+                let w = (f32(t) + jitter) * (1.0 / 3.0);
+                mask |= light_hidden(s, omega * small.xy * (max(w * w, 1.0 / small_longest) * s.side), small.z, 0.6,
+                                     small.z * u.p[1].y, true);
+                if (use_large) {
+                    mask_large |= light_hidden(s, omega * large.xy * (mix(inner, 1.0, w * sqrt(w)) * s.side), large.z,
+                                               0.4, large.z * u.p[4].y, false);
+                }
+            }
+        }
+        open_small += 1.0 - f32(countOneBits(mask & 0x3FFFFFFCu)) * (1.0 / 28.0);
+        open_large += 1.0 - f32(countOneBits((mask | mask_large) & 0x3FFFFFFCu)) * (1.0 / 28.0);
+    }
+    let visible = select(open_small, open_large, use_large) * 0.5;
+    return vec4f(mix(1.0, visible, fade), z, 0.0, 0.0);
+}
+
+// ---- program occlusion_light_resolve
+// occlusion_resolve on the packed half: a texel searched in this picture is filtered with its four diagonal
+// neighbours, one that was not with the four beside it (all of them were), and joins the history at half the weight.
+// p[0]: the history's limit, 1 on a cut, d, the phase; p[1] to p[8] as occlusion_resolve.
+@group(0) @binding(2) var raw: texture_2d<f32>;
+@group(0) @binding(3) var half_depth: texture_2d<f32>;
+@group(0) @binding(4) var history: texture_2d<f32>;
+
+@fragment
+fn occlusion_light_resolve(in: ImageOut) -> @location(0) vec4f {
+    let q = vec2i(in.position.xy);
+    let level = textureLoad(half_depth, q, 0);
+    let z = level.x + level.z;
+    if (z <= 0.0) {
+        return vec4f(1.0, 0.0, 0.0, 0.0);
+    }
+    let dims = vec2i(textureDimensions(half_depth));
+    let own = ((q.x + q.y + i32(u.p[0].w)) & 1) == 0;
+    let inv_range = 1.0 / (0.03 * z);
+    var support = 0.0; // the best weight: none of a texel alone on its surface that this picture did not search
+    var sum = 0.0;
+    var sum2 = 0.0;
+    var weights = 0.0;
+    var low = 1.0;
+    var high = 0.0;
+    if (own) {
+        let c = textureLoad(raw, vec2i(q.x >> 1u, q.y), 0).r;
+        sum = c;
+        sum2 = c * c;
+        weights = 1.0;
+        low = c;
+        high = c;
+        support = 1.0;
+    }
+    for (var i = 0; i < 4; i = i + 1) {
+        let one = select(-1, 1, (i & 1) == 1);
+        let c = q + select(select(vec2i(0, one), vec2i(one, 0), i < 2), vec2i(one, select(-1, 1, i >= 2)), own);
+        if (c.x < 0 || c.y < 0 || c.x >= dims.x || c.y >= dims.y) {
+            continue;
+        }
+        let s = textureLoad(raw, vec2i(c.x >> 1u, c.y), 0).rg;
+        if (s.y <= 0.0) {
+            continue;
+        }
+        let w = 0.6 * exp(-abs(s.y - z) * inv_range);
+        sum += s.x * w;
+        sum2 += s.x * s.x * w;
+        weights += w;
+        support = max(support, w);
+        if (w > 0.3) {
+            low = min(low, s.x);
+            high = max(high, s.x);
+        }
+    }
+    // Neighbours of other surfaces only say nothing about this one.
+    let alone = support <= 0.3;
+    let inv_weights = 1.0 / max(weights, 1e-6);
+    let now = select(1.0, sum * inv_weights, !alone);
+    low = min(low, now);
+    high = max(high, now);
+    let sigma = select(0.0, sqrt(max(sum2 * inv_weights - now * now, 0.0)), weights > 0.0);
+    var result = now;
+    var count = 1.0;
+    if (u.p[0].y < 0.5) {
+        let full = (vec2f(q) + 0.5) * u.p[0].z;
+        let c = vec4f((full.x - u.p[1].x) * u.p[1].z * z, -(full.y - u.p[1].y) * u.p[1].w * z, -z, 1.0);
+        let w = vec4f(dot(u.p[3], c), dot(u.p[4], c), dot(u.p[5], c), 1.0);
+        let b = vec3f(dot(u.p[6], w), dot(u.p[7], w), dot(u.p[8], w));
+        let zb = -b.z;
+        let before = vec2f(b.x / (u.p[2].z * zb) + u.p[2].x, -b.y / (u.p[2].w * zb) + u.p[2].y) / u.p[0].z;
+        if (zb > 0.0 && before.x >= 0.0 && before.y >= 0.0 && before.x < f32(dims.x) && before.y < f32(dims.y)) {
+            let ph = before - vec2f(0.5);
+            let base = vec2i(floor(ph));
+            let fr = ph - vec2f(base);
+            var h_vis = 0.0;
+            var h_cnt = 0.0;
+            var h_w = 0.0;
+            for (var i = 0; i < 4; i = i + 1) {
+                let o = vec2i(i & 1, i >> 1u);
+                let hc = base + o;
+                if (hc.x < 0 || hc.y < 0 || hc.x >= dims.x || hc.y >= dims.y) {
+                    continue;
+                }
+                let tap = textureLoad(history, hc, 0);
+                if (tap.a > 0.0 && abs(tap.g - zb) < 0.02 * zb && abs(tap.b - level.y) < 0.25) {
+                    let bw = select(1.0 - fr.x, fr.x, o.x == 1) * select(1.0 - fr.y, fr.y, o.y == 1);
+                    h_vis += tap.r * bw;
+                    h_cnt += tap.a * bw;
+                    h_w += bw;
+                }
+            }
+            if (h_w > 0.25 && alone) {
+                // What the pictures before found stays as it is until the next one searches the texel itself.
+                result = h_vis / h_w;
+                count = h_cnt / h_w;
+            } else if (h_w > 0.25) {
+                let share = select(0.5, 1.0, own);
+                count = min(h_cnt / h_w + share, mix(1.0, u.p[0].x, h_w));
+                let band = max(2.5 * sigma, 0.06);
+                let held = clamp(h_vis / h_w, max(low - 0.04, now - band), min(high + 0.04, now + band));
+                result = mix(held, now, min(share / count, 1.0));
+            }
+        }
+    }
+    return vec4f(result, z, level.y, count);
+}
+
+// ---- program occlusion_light_apply
+// occlusion_apply for phones: one filtered read of the factor and one gather of the distances where the four texels
+// lie on the pixel's own surface; the weighted four of occlusion_apply only at edges. p[0]: k, c, the dither, d.
+@group(0) @binding(2) var factor: texture_2d<f32>;
+@group(0) @binding(3) var factor_depth: texture_2d<f32>;
+@group(0) @binding(4) var target_depth: texture_2d<f32>;
+@group(0) @binding(5) var target_base: texture_2d<f32>;
+
+@fragment
+fn occlusion_light_apply(in: ImageOut) -> @location(0) vec4f {
+    let size = vec2f(textureDimensions(factor));
+    // With d = 3 every third pixel lies on a texel's centre: moved a little, so that the gather takes the same four.
+    let h = in.position.xy / u.p[0].w - 0.5 + 1.0 / 128.0;
+    let uv = (h + 0.5) / size;
+    let smooth_f = textureSampleLevel(factor, linear_clamp, uv, 0.0);
+    if (all(smooth_f.rgb >= vec3f(0.998))) {
+        discard;
+    }
+    let p = vec2i(in.position.xy);
+    if (textureLoad(target_base, p, 0).a < 0.25) {
+        discard;
+    }
+    let z = view_distance(textureLoad(target_depth, p, 0).r, u.p[0].x, u.p[0].y);
+    if (z <= 0.0) {
+        discard;
+    }
+    // The gather's order: (0, 1), (1, 1), (1, 0), (0, 0).
+    let gap = abs(textureGather(1, factor_depth, linear_clamp, uv) - vec4f(z));
+    var f = smooth_f;
+    if (any(gap > vec4f(0.01 * z))) {
+        let base = vec2i(floor(h));
+        let last = vec2i(size) - vec2i(1);
+        let t = h - floor(h);
+        let f0 = textureLoad(factor, clamp(base + vec2i(0, 1), vec2i(0), last), 0);
+        let f1 = textureLoad(factor, clamp(base + vec2i(1, 1), vec2i(0), last), 0);
+        let f2 = textureLoad(factor, clamp(base + vec2i(1, 0), vec2i(0), last), 0);
+        let f3 = textureLoad(factor, clamp(base, vec2i(0), last), 0);
+        let w = (vec4f((1.0 - t.x) * t.y, t.x * t.y, t.x * (1.0 - t.y), (1.0 - t.x) * (1.0 - t.y)) + 1e-3) *
+                exp2(-gap * (1.44269504 / (0.02 * z)));
+        let total = w.x + w.y + w.z + w.w;
+        if (total > 1e-4) {
+            f = (f0 * w.x + f1 * w.y + f2 * w.z + f3 * w.w) / total;
+        } else {
+            let least = min(min(gap.x, gap.y), min(gap.z, gap.w));
+            f = select(select(select(f3, f2, gap.z == least), f1, gap.y == least), f0, gap.x == least);
+        }
+    }
+    var rgb = f.rgb;
+    if (u.p[0].z > 0.5) {
+        let n = (gradient_noise(in.position.xy) - 0.5) / (255.0 * max(f.a, 0.02));
+        rgb = clamp(rgb + vec3f(clamp(n, -0.05, 0.05)), vec3f(0.0), vec3f(1.0));
+    }
+    return vec4f(rgb, 1.0);
 }

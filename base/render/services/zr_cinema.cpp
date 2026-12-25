@@ -6,10 +6,12 @@
 #include "zr_picture.h"
 
 #include "zohar/zlog.h"
+#include "zohar/zr_phone.h"
 #include "zohar/zr_views.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -85,7 +87,26 @@ uint32_t groups_of(int dim, int size) {
     return static_cast<uint32_t>((std::max(dim, 1) + size - 1) / size);
 }
 
+/* The size of the depth of field's blur: a half, a third or a quarter of the picture's. Only the far background is
+ * blurred, so a phone takes a third from 600 lines up. ZOHAR_DOF_DIV=2 to 4 overrides it. */
+int dof_divisor(int height) {
+    static const int asked = [] {
+        const char *value = std::getenv("ZOHAR_DOF_DIV");
+        return value ? std::atoi(value) : 0;
+    }();
+    if (asked >= 2 && asked <= 4)
+        return asked;
+    const int own = height > 1620 ? 4 : (height > 1080 ? 3 : 2);
+    static const bool phone = zr_phone_ways();
+    return phone && height >= 600 ? std::max(own, 3) : own;
+}
+
 } // namespace
+
+bool composite_draws() {
+    static const bool draws = zr_phone_way("ZOHAR_COMPOSITE_DRAWS");
+    return draws;
+}
 
 std::string program_source(const char *name) {
     if (!name || !name[0])
@@ -131,6 +152,7 @@ struct State {
     /* Fused full-res composite + optional tone mapping pipeline and fallback scratch target. */
     bool comp_tried = false;
     ZrGpuImageCompute *cs_cinema_composite = nullptr;
+    ZrGpuImageProgram *cinema_composite = nullptr; /* in its place where composite_draws */
     ZrGpuTexture *dummy_16f = nullptr;
     ZrGpuTexture *scratch = nullptr;
     uint32_t scratch_idle = 0;
@@ -189,6 +211,17 @@ void ensure_composite_programs(ZrGpuDevice *gpu, State *s) {
     const int U = ZR_GPU_IMAGE_UNFILTERED;
     const int D = ZR_GPU_IMAGE_DEPTH;
     const int S16 = ZR_GPU_IMAGE_STORAGE_RGBA16F;
+    if (composite_draws()) {
+        const std::string source = program_source("cs_cinema_composite");
+        const int kinds[5] = {U, D, F, U, F};
+        s->cinema_composite = source.empty() ? nullptr
+                                             : zr_gpu_image_program_create(gpu, source.c_str(), "cinema_composite",
+                                                                           ZR_GPU_FORMAT_RGBA16F, ZR_GPU_IMAGE_REPLACE,
+                                                                           kinds, 5, ZR_GPU_TIMED_GLOW);
+        if (!s->cinema_composite)
+            zlog_write(log_channel(), ZLOG_WARN, "the cinema composite pass cannot be made");
+        return;
+    }
     s->cs_cinema_composite = make_compute(gpu, "cs_cinema_composite", {U, D, F, U, F, S16});
 }
 
@@ -236,6 +269,7 @@ void destroy(ZrGpuDevice *gpu, State *s) {
     for (ZrGpuImageCompute *c : {s->cs_dof_autofocus, s->cs_dof_coc, s->cs_dof_bokeh, s->cs_flare_extract,
                                  s->cs_flare_streak, s->cs_cinema_composite})
         zr_gpu_image_compute_destroy(gpu, c);
+    zr_gpu_image_program_destroy(gpu, s->cinema_composite);
     delete s;
 }
 
@@ -312,7 +346,7 @@ bool apply(ZrGpuDevice *gpu, State *s, const Inputs &in) {
 
     bool dof_ran = false;
     int dof_hw = 0, dof_hh = 0;
-    const int dof_div = h > 1620 ? 4 : (h > 1080 ? 3 : 2);
+    const int dof_div = dof_divisor(h);
     float dof_max_coc = 0.0f, dof_aperture = 0.0f;
     float dof_uv_bounds[4] = {};
 
@@ -514,10 +548,13 @@ bool apply(ZrGpuDevice *gpu, State *s, const Inputs &in) {
         }
         const bool have_inputs = (!dof_ran || (s->dof_bokeh && s->dof_focus[s->dof_focus_idx])) &&
                                  (!flare_ran || s->flare_a) && ((dof_ran && flare_ran) || dummy != nullptr);
-        if (s->cs_cinema_composite && have_inputs) {
+        if ((s->cs_cinema_composite || s->cinema_composite) && have_inputs) {
             const bool can_swap = in.target_swap && *in.target_swap == in.target && in.swap_scratch && *in.swap_scratch;
             ZrGpuTexture *dst =
-                can_swap ? *in.swap_scratch : sized(gpu, s->scratch, w, h, ZR_GPU_FORMAT_RGBA16F, kScratchUsage);
+                can_swap ? *in.swap_scratch
+                         : sized(gpu, s->scratch, w, h, ZR_GPU_FORMAT_RGBA16F,
+                                 s->cinema_composite ? (kScratchUsage & ~ZR_GPU_USAGE_STORAGE) | ZR_GPU_USAGE_TARGET
+                                                     : kScratchUsage);
             if (dst) {
                 const float inv_w = 1.0f / static_cast<float>(w);
                 const float inv_h = 1.0f / static_cast<float>(h);
@@ -542,6 +579,8 @@ bool apply(ZrGpuDevice *gpu, State *s, const Inputs &in) {
                 fp[11] = static_cast<float>(flags);
                 fp[12] = static_cast<float>(tm_mode);
                 fp[13] = in.hdr_display ? std::clamp(in.hdr_peak_ratio, 1.0f, 8.0f) : 1.0f;
+                static const bool shortcut = zr_phone_way("ZOHAR_TONE_SHORTCUT");
+                fp[14] = shortcut && tm_mode == ZR_TONE_MAPPING_AGX ? 1.0f : 0.0f;
                 fp[16] = dof_uv_bounds[0];
                 fp[17] = dof_uv_bounds[1];
                 fp[18] = dof_uv_bounds[2];
@@ -560,15 +599,23 @@ bool apply(ZrGpuDevice *gpu, State *s, const Inputs &in) {
                                           dof_ran ? s->dof_focus[s->dof_focus_idx] : dummy,
                                           flare_ran ? s->flare_a : dummy,
                                           dst};
-                zr_gpu_image_compute_dispatch(gpu, s->cs_cinema_composite, c_tex, fp, sizeof(fp), groups_of(w, 16),
-                                              groups_of(h, 16), 1);
-                if (can_swap) {
-                    std::swap(*in.target_swap, *in.swap_scratch);
+                bool made = true;
+                if (s->cinema_composite) {
+                    int space[2] = {};
+                    zr_gpu_texture_space(in.target, &space[0], &space[1]);
+                    zr_gpu_texture_set_space(dst, space[0], space[1]);
+                    made = zr_gpu_image_pass(gpu, s->cinema_composite, dst, c_tex, fp, sizeof(fp));
                 } else {
+                    zr_gpu_image_compute_dispatch(gpu, s->cs_cinema_composite, c_tex, fp, sizeof(fp), groups_of(w, 16),
+                                                  groups_of(h, 16), 1);
+                }
+                if (made && can_swap) {
+                    std::swap(*in.target_swap, *in.swap_scratch);
+                } else if (made) {
                     zr_gpu_copy(gpu, dst, in.target);
                     used_scratch = true;
                 }
-                wrote = true;
+                wrote = made;
             }
         }
     }

@@ -33,6 +33,9 @@ struct ShadowReceive {
     fade: vec4f,            // the depths where the shadows start to fade out and where they end
     params: vec4f, // darkness, cascades, texels along a side, 1 when y grows upward and -1 when downward
     floors: array<vec4f, 64>, // the ground of each casting object (ZrGpuShadowReceive.floors)
+    window: array<vec4f, 4>,  // the whole cascade beside the part its layer holds (ZrGpuShadowReceive.window)
+    reach: array<vec4f, 2>,   // the rectangle across the light that holds every shadow (ZrGpuShadowReceive.reach)
+    cells: array<vec4u, 32>,  // its cells on which one may fall, 64 x 64 bits (ZrGpuShadowReceive.cells)
 }
 
 @group(2) @binding(0) var<storage, read> lighting: array<Lighting>;
@@ -306,11 +309,16 @@ fn shadow_tiles_read(uv: vec2f, size: f32, spacing: f32, layer: u32, depth: f32,
             return vec4<bool>(false, true, false, true);
         }
     }
+    // Without a caster in the tiles around the point is lit, as most are: asked first, for a phone reads one integer much
+    // faster than the four floats of the depths.
+    let casters = textureLoad(shadow_tile_owners, middle, layer, 0).r;
+    if (casters == 0u) {
+        return vec4<bool>(true, false, false, false);
+    }
     let depths = textureLoad(shadow_tiles, middle, layer, 0);
     if (depth <= depths.x) {
         return vec4<bool>(true, false, false, false);
     }
-    let casters = textureLoad(shadow_tile_owners, middle, layer, 0).r;
     let own = owner != 0u && (casters == owner || casters == SHADOW_MIXED);
     var lit = owner != 0u && (casters == owner || casters == 0u);
     var whole = depth > depths.y && !own;
@@ -370,6 +378,16 @@ fn shadow_floor_keep(owner: u32, height: f32) -> f32 {
 // object (owner, 0 for none) counts as lit. The weighted share of the samples in a shadow, faded out
 // toward the depth in the view where the shadows end. 0 outside every cascade.
 fn shadow_cover(p: vec3f, n: vec3f, owner: u32) -> f32 {
+    // Beside every caster, seen from the light: lit, as most of a picture is.
+    let across = vec2f(dot(shadow.reach[0], vec4f(p, 1.0)), dot(shadow.reach[1], vec4f(p, 1.0)));
+    if (abs(across.x) > 1.0 || abs(across.y) > 1.0) {
+        return 0.0;
+    }
+    let cell = min(vec2u((across * 0.5 + 0.5) * 64.0), vec2u(63u));
+    let word = cell.y * 2u + (cell.x >> 5u);
+    if (((shadow.cells[word >> 2u][word & 3u] >> (cell.x & 31u)) & 1u) == 0u) {
+        return 0.0;
+    }
     let depth_in_view = dot(shadow.view.xyz, p) + shadow.view.w;
     let away = clamp((shadow.fade.y - depth_in_view) / max(shadow.fade.y - shadow.fade.x, 1e-6), 0.0, 1.0);
     if (away <= 0.0) {
@@ -391,7 +409,15 @@ fn shadow_cover(p: vec3f, n: vec3f, owner: u32) -> f32 {
         let uv = vec2f(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
         let max_spacing = texel.w * SHADOW_PCSS_MAX_PENUMBRA;
         let margin = (1.5 * max_spacing + 2.0) / size;
-        if (any(uv < vec2f(margin)) || any(uv > vec2f(1.0 - margin)) || q.z > 1.0) {
+        let outside = any(uv < vec2f(margin)) || any(uv > vec2f(1.0 - margin));
+        let window = shadow.window[k];
+        if (outside || q.z > 1.0 || window.z < 0.0) {
+            // In the cascade beside the part that its layer holds, or in one without a caster, whose layer is not drawn:
+            // the point is lit.
+            let beside = outside && window.z > 0.0 && all(abs(uv - window.xy) < vec2f(window.z - margin));
+            if (q.z <= 1.0 && (beside || (!outside && window.z < 0.0))) {
+                return 0.0;
+            }
             continue;
         }
         let depth = q.z - texel.z;
@@ -472,7 +498,8 @@ fn shadow_cover(p: vec3f, n: vec3f, owner: u32) -> f32 {
                 // texel.z = texel_world / cascade_depth, so (depth - avg_blocker) / texel.z cancels
                 // cascade_depth and yields exact separation in shadow texels (invariant to near_side).
                 let dz_texels = max(depth - avg_blocker, 0.0) / max(texel.z, 1e-6);
-                let penumbra = clamp(dz_texels * (2048.0 / size) * SHADOW_PCSS_LIGHT_SIZE,
+                let across = select(size, window.w, window.w > 0.0); // the texels of a whole cascade
+                let penumbra = clamp(dz_texels * (2048.0 / across) * SHADOW_PCSS_LIGHT_SIZE,
                                      SHADOW_PCSS_MIN_PENUMBRA, SHADOW_PCSS_MAX_PENUMBRA);
                 eff_spacing = texel.w * penumbra;
             }

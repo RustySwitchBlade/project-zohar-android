@@ -2406,7 +2406,7 @@
 "settings.video.resolution.label" = "Resolución interna"
 "settings.video.resolution" = "Resolución interna a la que se dibuja el juego. Valores más altos se ven más nítidos y exigen más tarjeta gráfica.\n- Original: resolución nativa de la consola.\n- Ajustar a la ventana: dibuja a la resolución exacta de la ventana."
 "settings.video.steady_60.label" = "60 fps estables"
-"settings.video.steady_60" = "Muestra el juego a 60 imágenes por segundo y limita lo que un móvil no puede dibujar en ese tiempo.\nLa oclusión ambiental, la luz rebotada, los reflejos, la profundidad de campo y los destellos quedan apagados, el detalle de las sombras no pasa de medio, el suavizado de 2x ni la resolución de 1080p. Si el móvil se calienta y va más lento, la resolución baja durante un rato.\nTus ajustes vuelven al desactivarlo."
+"settings.video.steady_60" = "Muestra el juego a 60 imágenes por segundo.\nLos efectos que elegiste siguen activos, en versiones hechas para móviles. Solo la luz rebotada y los reflejos quedan apagados, porque a un móvil le llevan demasiado tiempo; el SMAA sustituye al supermuestreo (SSAA) y la resolución no pasa de 1080p. Baja por sí sola, y vuelve después, en los momentos más cargados y cuando el móvil se calienta.\nTus ajustes vuelven al desactivarlo."
 "settings.video.resolution.choice.240p" = "240p (320 x 240)"
 "settings.video.resolution.choice.original" = "original (512 x 448)"
 "settings.video.resolution.choice.480p" = "480p (640 x 480)"

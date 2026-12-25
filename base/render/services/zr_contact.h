@@ -8,6 +8,7 @@
 #include "zohar/zr.h"
 #include "zohar/zr_gpu.h"
 #include "zohar/zr_scene.h"
+#include "zr_picture.h"
 #include "zr_shadow.h"
 
 #include <cstdint>
@@ -50,6 +51,8 @@ struct Inputs {
      * occlusion_result), or null when it did not run: where both darken a pixel, the darker of the two
      * is kept. */
     ZrGpuTexture *occlusion = nullptr, *occlusion_distance = nullptr;
+    /* Not null: the last pass, which darkens the target, is left here for the caller to draw. */
+    ZrWaitingPass *later = nullptr;
 };
 
 struct State;

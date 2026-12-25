@@ -11,6 +11,13 @@
 #include <cstdint>
 #include <string>
 
+/* An image pass that is made ready and drawn later, into whatever target it is given then. */
+struct ZrWaitingPass {
+    ZrGpuImageProgram *program = nullptr; /* null: none waits */
+    ZrGpuTexture *inputs[ZR_GPU_IMAGE_INPUTS] = {};
+    float params[ZR_GPU_IMAGE_UNIFORM_BYTES / 4] = {};
+};
+
 namespace zr_picture {
 
 /* The height of a standing character in the world's units, the unit of the occlusion's reach. Both
@@ -29,6 +36,8 @@ struct OcclusionInputs {
     float strength_map = 0, strength_object = 0, radius = 0;
     bool dither = false;
     int picture_rate = 30;
+    /* Not null: the last pass, which darkens the target, is left here for the caller to draw. */
+    ZrWaitingPass *later = nullptr;
 };
 
 /* What the glow of a frame reads: the game target, the page of the glowing parts, the base color
@@ -136,6 +145,9 @@ ZrGpuTexture *area_reduce(ZrGpuDevice *gpu, State *state, ZrGpuTexture *source, 
                           int height);
 /* Frees what the passes keep (their textures and history) once their option is off. */
 void release_occlusion(ZrGpuDevice *gpu, State *state);
+/* Whether the occlusion is the light one, for the graphics chips of phones: about 360 lines instead of 720, half of its
+ * texels searched each picture and the history filling in the rest, all in drawn passes. */
+bool occlusion_light();
 /* What the occlusion's last run multiplied the picture by, for a later pass of the same frame that
  * takes it into account (the contact shadows and post-occlusion translucent draws): the factor at
  * half size in red, green and blue, the half-size texture whose green holds the distance each

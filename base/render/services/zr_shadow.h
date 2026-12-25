@@ -45,6 +45,8 @@ struct Arena {
 struct Frame {
     int size = 0;     /* the map's texels along a side */
     int cascades = 0; /* 0: no shadow passes */
+    bool windowed = false; /* the layers hold only the casters' part of their cascades: one without casters is not drawn */
+    int rect[kCascades][4] = {}; /* windowed: the texels of each layer its casters may cover (x, y, width, height) */
     uint32_t max_owner = 0; /* highest caster owner ID in this frame */
     ZrGpuShadowReceive receive = {};
     /* The arena of the frame: its generation and size, and the arrays to write into it. */
@@ -66,12 +68,14 @@ struct Frame {
      * belongs to an object; 4 it is see-through). */
     bool contact = false;
     bool has_contact_receivers = false;
+    bool has_contact_casters = false; /* a drawn surface that can cast a contact shadow */
     float contact_strength = 0, contact_length = 0;
     float light_direction[3][3] = {}, light_color[3][3] = {}, light_ambient[3] = {};
     int light_key = 0;
     std::vector<uint32_t> receivers;
     void clear() {
         size = cascades = 0;
+        windowed = false;
         max_owner = 0;
         receive = ZrGpuShadowReceive{};
         vertex_offsets.clear();
@@ -87,6 +91,7 @@ struct Frame {
         receiver_draws.clear();
         contact = false;
         has_contact_receivers = false;
+        has_contact_casters = false;
         receivers.clear();
     }
 };

@@ -2408,7 +2408,7 @@
 "settings.video.resolution.label" = "Internal resolution"
 "settings.video.resolution" = "Internal rendering resolution. Higher values look sharper but require more GPU power.\n- Original: native console resolution.\n- Match window: renders at your window's full resolution."
 "settings.video.steady_60.label" = "Steady 60 fps"
-"settings.video.steady_60" = "Runs the game at 60 pictures a second and holds back what a phone cannot draw in that time.\nAmbient occlusion, bounce light, reflections, depth of field and lens flare stay off, shadow detail stays at medium or below, smoothing at 2x and the resolution at 1080p or below. When the phone gets hot and slows down, the resolution drops for a while.\nYour own choices come back when you turn it off."
+"settings.video.steady_60" = "Runs the game at 60 pictures a second.\nThe effects you chose stay on, in forms made for phones. Only bounce light and reflections stay off, which take a phone too long, SMAA takes the place of supersampling (SSAA), and the resolution stays at 1080p or below. It goes down by itself, and comes back later, for heavy moments and when the phone gets hot.\nYour own choices come back when you turn it off."
 "settings.video.resolution.choice.240p" = "240p (320 x 240)"
 "settings.video.resolution.choice.original" = "original (512 x 448)"
 "settings.video.resolution.choice.480p" = "480p (640 x 480)"

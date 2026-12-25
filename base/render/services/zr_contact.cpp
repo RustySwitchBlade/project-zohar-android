@@ -402,14 +402,22 @@ bool run(ZrGpuDevice *gpu, State *s, const Inputs &in) {
     const bool occluded = in.occlusion && in.occlusion_distance;
     a[54] = occluded ? 1.0f : 0.0f;
     a[55] = static_cast<float>(step);
+    auto draw = [&](ZrGpuImageProgram *program, ZrGpuTexture *const *inputs, int count) {
+        if (!in.later)
+            return zr_gpu_image_pass(gpu, program, in.target, inputs, a, sizeof(a));
+        in.later->program = program;
+        std::copy(inputs, inputs + count, in.later->inputs);
+        std::memcpy(in.later->params, a, sizeof(a));
+        return true;
+    };
     if (packed) {
         ZrGpuTexture *apply_inputs[5] = {traced, in.depth, in.contact_ids, occluded ? in.occlusion : traced,
                                          occluded ? in.occlusion_distance : traced};
-        return zr_gpu_image_pass(gpu, s->apply_packed[fmt_idx], in.target, apply_inputs, a, sizeof(a));
+        return draw(s->apply_packed[fmt_idx], apply_inputs, 5);
     }
     ZrGpuTexture *apply_inputs[6] = {traced, in.depth, in.ids, table_texture, occluded ? in.occlusion : traced,
                                      occluded ? in.occlusion_distance : traced};
-    return zr_gpu_image_pass(gpu, s->apply[fmt_idx], in.target, apply_inputs, a, sizeof(a));
+    return draw(s->apply[fmt_idx], apply_inputs, 6);
 }
 
 } // namespace zr_contact

@@ -435,6 +435,7 @@ struct ShadowReceive {
     fade: vec4f,
     params: vec4f,
     floors: array<vec4f, 64>, // the ground of each casting object (ZrGpuShadowReceive.floors)
+    window: array<vec4f, 4>,  // the whole cascade beside the part its layer holds (ZrGpuShadowReceive.window)
 }
 @group(1) @binding(1) var<uniform> shadow: ShadowReceive;
 @group(1) @binding(2) var shadow_map: texture_depth_2d_array;
@@ -721,7 +722,15 @@ fn shadow_cover(p: vec3f, n: vec3f, owner: u32) -> f32 {
         let q = shadow.matrix[k] * vec4f(p + n * (texel.x * texel.y * (0.25 + turned)), 1.0);
         let uv = vec2f(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
         let margin = (1.5 * texel.w + 2.0) / size;
-        if (any(uv < vec2f(margin)) || any(uv > vec2f(1.0 - margin)) || q.z > 1.0) {
+        let outside = any(uv < vec2f(margin)) || any(uv > vec2f(1.0 - margin));
+        let window = shadow.window[k];
+        if (outside || q.z > 1.0 || window.z < 0.0) {
+            // In the cascade beside the part that its layer holds, or in one without a caster, whose layer is not drawn:
+            // the point is lit.
+            let beside = outside && window.z > 0.0 && all(abs(uv - window.xy) < vec2f(window.z - margin));
+            if (q.z <= 1.0 && (beside || (!outside && window.z < 0.0))) {
+                return 0.0;
+            }
             continue;
         }
         let depth = q.z - texel.z;

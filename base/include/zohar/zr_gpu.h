@@ -967,6 +967,9 @@ int zr_gpu_read(ZrGpuDevice *d, ZrGpuTexture *from, int x, int y, int width, int
 int zr_gpu_read_raw(ZrGpuDevice *d, ZrGpuTexture *from, int x, int y, int width, int height, void *out);
 /* Runs the recorded work and shows the game target in the window. Z_ERROR_BUSY when the frame was skipped. */
 int zr_gpu_present(ZrGpuDevice *d, ZrGpuTexture *game_target, const ZrGpuPresentDesc *desc);
+/* Hands the work recorded so far to the device without ending the frame, for a wait before zr_gpu_present. Does
+ * nothing without a window. */
+void zr_gpu_submit_scene(ZrGpuDevice *d);
 /* Draws what zr_gpu_present would show into an image of the window's size and reads it back as
  * RGBA, row by row from the top: nothing is presented. width and height tell the window's size
  * (rgba_out may be null to ask only for it, else it holds width * height * 4 bytes). Slow: for
@@ -1034,7 +1037,8 @@ enum { ZR_GPU_SLOW_UPLOAD_MIB_S = 512 };
 /* The counters of the last present or flush of any device. Safe from any thread. */
 void zr_gpu_last_stats(ZrGpuStats *out);
 /* Summed wall time of the frame's phases (bench summary): encoding, asking the window for its
- * picture, the queue submit, the present call, the wait for the device. Nothing is timed until
+ * picture, the queue submit, the present call, the wait for the device, and the graphics library's own
+ * encoding of the calls when an encoder is finished. Nothing is timed until
  * zr_gpu_set_phase_timing(true); the sums stay zero while it is off. Safe from any thread. */
 enum {
     ZR_GPU_PHASE_ENCODE,
@@ -1042,6 +1046,7 @@ enum {
     ZR_GPU_PHASE_SUBMIT,
     ZR_GPU_PHASE_PRESENT,
     ZR_GPU_PHASE_WAIT,
+    ZR_GPU_PHASE_FINISH,
     ZR_GPU_PHASES
 };
 void zr_gpu_set_phase_timing(bool on);
@@ -1208,6 +1213,7 @@ typedef struct ZrGpuShadowDraw {
     float scroll[4];
 } ZrGpuShadowDraw;
 
+enum { ZR_GPU_SHADOW_CELLS = 64 };
 /* What the lit draws read of the shadow map. Each cascade maps the world to its clip space: x and
  * y from -1 to 1 across the map (y up), z from 0 at the light to 1. texel[k] is the size of one
  * texel of cascade k in the world, its normal offset in texels, its depth bias, and the spacing in
@@ -1231,6 +1237,17 @@ typedef struct ZrGpuShadowReceive {
     /* The ground of each casting object, by its number less 1 (ZrGpuShadowItem.owner): the y of its
      * lowest point. A receiver below it by more than fade[2] keeps less of the object's shadow. */
     float floors[ZR_GPU_SHADOW_FLOORS];
+    /* The map's layer may hold only the part of cascade k in which its casters stand (its window), at the texel size of a
+     * larger map: the whole cascade in the layer's coordinates (its centre u and v, half its side), 0 for half its side
+     * when the layer holds all of it, below 0 when the cascade has no caster and its layer is not drawn, and the texels a
+     * layer of the whole cascade would have along a side. A point of the cascade beside its window is lit. */
+    float window[ZR_GPU_SHADOW_CASCADES][4];
+    /* The rectangle across the light outside which no caster shadows anything: reach[i] . (p, 1) runs from -1 to 1 across
+     * it along each of its sides. All 0: it is not known, and every point is looked up. */
+    float reach[2][4];
+    /* The rectangle as a grid of ZR_GPU_SHADOW_CELLS a side, a bit for each cell on which a shadow may fall, row by row
+     * from the side -1 of reach[1] on and from reach[0]'s in each. */
+    uint32_t cells[ZR_GPU_SHADOW_CELLS][ZR_GPU_SHADOW_CELLS / 32];
 } ZrGpuShadowReceive;
 
 typedef struct ZrGpuShadowMap ZrGpuShadowMap;
@@ -1265,6 +1282,8 @@ void zr_gpu_shadow_tiles(ZrGpuDevice *d, ZrGpuShadowMap *map, int layers);
  * shadows do not pass through solid map geometry (benches, tables, walls) onto surfaces behind it.
  * Must run after zr_gpu_shadow_tiles. Ended by zr_gpu_pass_end. */
 void zr_gpu_shadow_receiver_pass_begin(ZrGpuDevice *d, ZrGpuShadowMap *map, int layer);
+/* Limits the receiver pass just begun to a rectangle of texels within the layer: x, y, width, height. */
+void zr_gpu_shadow_receiver_scissor(ZrGpuDevice *d, const int rect[4]);
 /* Draws a static-map receiver mesh into the open receiver depth pass using a draw record of
  * zr_gpu_shadow_casters. */
 void zr_gpu_shadow_receiver_draw(ZrGpuDevice *d, ZrGpuBuffer *vertices, ZrGpuBuffer *indices, uint32_t first_index,

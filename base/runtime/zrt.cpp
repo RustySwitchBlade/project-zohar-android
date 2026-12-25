@@ -2,6 +2,7 @@
 
 #include "zohar/zlog.h"
 #include "zohar/zp.h"
+#include "zp_perf_hint.h"
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +10,7 @@
 #include <cfenv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <condition_variable>
 #include <memory>
 #include <cstring>
@@ -153,6 +155,7 @@ void thread_main(ZrtCoop *c, int index) {
     char name[16];
     std::snprintf(name, sizeof(name), "game-%d", index);
     zp_thread_set_name(name);
+    zp_perf_hint_thread(ZP_PERF_GAME);
     zrt_float_mode_enter();
     zrt_float_trap_enter();
     {
@@ -185,6 +188,7 @@ ZrtCoop *zrt_coop_create(int count, void (*const entries[])(void), const size_t 
 }
 
 int zrt_coop_run(ZrtCoop *c) {
+    zp_perf_hint_thread(ZP_PERF_GAME); /* its turn is part of every round */
     std::unique_lock<std::mutex> lock(c->mutex);
     pass_baton(c, 0);
     auto round_over = [&] { return c->exit_requested || c->baton == kMainTurn; };
@@ -387,6 +391,7 @@ void zrt_clock_restart(void) {
         g_clock.logic_frac_added_ns = 0;
     }
     g_counters.restarts.fetch_add(1, std::memory_order_relaxed);
+    zp_perf_hint_forget();
     /* The pause is not the work of the frame that follows it. */
     std::lock_guard<std::mutex> lock(g_work.mutex);
     g_work.wait_end_ns = 0;
@@ -600,6 +605,7 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
             uint64_t end = zp_time_ns();
             std::lock_guard<std::mutex> lock(g_work.mutex);
             g_work.wait_end_ns = end;
+            zp_perf_hint_begin(ZP_PERF_GAME);
         }
     } wait_end;
     if (late)
@@ -623,6 +629,11 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
         return;
     }
     field_ns = paced_field_ns;
+    /* A field that only lengthens the frame before it is no picture of its own. */
+    if (count || actual_millionths) {
+        zp_perf_hint_period(speed == ZRT_SPEED_NORMAL ? span_of(paced_field_ns) : 0);
+        zp_perf_hint_end(ZP_PERF_GAME);
+    }
     auto now_in_base = [&]() -> uint64_t { return audio ? audio_ns(audio_user) : zp_time_ns(); };
 
     uint64_t now = now_in_base();
@@ -672,8 +683,13 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
              * average is never held. More than that counts as late, as elsewhere, and so does everything after it
              * until a picture is on time again: a phone that cannot keep the rate would else be late by turns, a
              * little and a lot, and the movement would jerk. */
+            /* ZOHAR_LATE_SPAN: how late a picture may be and move nothing, in percent of its time. */
+            static const uint64_t late_share = [] {
+                const char *env = std::getenv("ZOHAR_LATE_SPAN");
+                return static_cast<uint64_t>(std::clamp(env ? std::atoi(env) : 50, 0, 100));
+            }();
             const bool slightly_late = on_time && !audio && actual_millionths && speed == ZRT_SPEED_NORMAL &&
-                                       over <= span_of(field_ns) / 2;
+                                       over <= span_of(field_ns) * late_share / 100;
             on_time = slightly_late;
 #else
             const bool slightly_late = false;

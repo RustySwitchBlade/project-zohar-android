@@ -12,10 +12,12 @@
 #include "zr_shadow.h"
 #include "zr_views_internal.h"
 #include "zr_vstage.h"
+#include "zp_perf_hint.h"
 
 #include "zohar/zlog.h"
 #include "zohar/zp.h"
 #include "zohar/zp_pace.h"
+#include "zohar/zr_phone.h"
 #include "zohar/zr_scene.h"
 #include "zohar/zrt.h"
 
@@ -357,6 +359,19 @@ static bool depth_first_pays() {
     return pays;
 }
 
+/* Whether the scene's draws add the dither's noise themselves. It keeps a gradient from rounding into bands in an
+ * 8-bit target. The game target holds 16-bit floats and the last pass dithers on the way to the window
+ * (present.wgsl), so there a phone leaves it out: noise is what its card compresses worst. A capture of the
+ * picture, which has 8 bits, then rounds without noise: by one level at most, in Episode III's fades. */
+static bool scene_dither() {
+    static const bool leaves_out = zr_phone_way("ZOHAR_NO_SCENE_DITHER");
+    return !leaves_out;
+}
+/* The same for the passes over a target: whether they dither what they write into it. */
+static bool target_dither(const ZrPictureOptions &options, const ZrGpuTexture *target) {
+    return options.dither != 0 && (scene_dither() || zr_gpu_texture_format(target) != ZR_GPU_FORMAT_RGBA16F);
+}
+
 struct ZrContext {
     KeptDraws kept[ZR_KEEP_SLOTS];
     ZrGpuDevice *gpu = nullptr;
@@ -520,6 +535,10 @@ struct ZrContext {
     ZrGpuShadowMap *shadow_map = nullptr;
     int shadow_map_size = 0;
     bool shadow_map_wide = false;
+    /* The map of the size used before, kept where frames go between two (zr_shadow::Frame.windowed). */
+    ZrGpuShadowMap *shadow_map_other = nullptr;
+    int shadow_map_other_size = 0;
+    bool shadow_map_other_wide = false;
     ZrGpuBuffer *shadow_vertices = nullptr, *shadow_indices = nullptr;
     uint64_t shadow_generation = 0;
     zr_shadow::Frame *shadow_spare = nullptr;
@@ -1444,8 +1463,10 @@ void scaled_copy(ZrGpuDevice *gpu, ZrGpuTexture *from, ZrGpuTexture *to, int fro
     zr_gpu_pass_end(gpu);
 }
 
-const int kTargetUsage = ZR_GPU_USAGE_TARGET | ZR_GPU_USAGE_SAMPLED | ZR_GPU_USAGE_COPY_SOURCE |
-                         ZR_GPU_USAGE_COPY_DEST | ZR_GPU_USAGE_STORAGE;
+int target_usage() {
+    return ZR_GPU_USAGE_TARGET | ZR_GPU_USAGE_SAMPLED | ZR_GPU_USAGE_COPY_SOURCE | ZR_GPU_USAGE_COPY_DEST |
+           (zr_cinema::composite_draws() ? 0 : ZR_GPU_USAGE_STORAGE);
+}
 /* The extra outputs the game target has: every kind. */
 const int kOutputSet = (1 << ZR_GPU_OUTPUT_KINDS) - 1;
 /* The outputs that describe a surface, which only the draws of a surface's main items write. */
@@ -1922,11 +1943,11 @@ void ZrContext::set_target_size(int width, int height, int space) {
     ZrGpuTexture *made[2] = {nullptr, nullptr};
     bool targets_made = true;
     if (need0) {
-        made[0] = make(ZR_GPU_FORMAT_RGBA16F, kTargetUsage);
+        made[0] = make(ZR_GPU_FORMAT_RGBA16F, target_usage());
         targets_made = made[0] != nullptr;
     }
     if (targets_made && need1) {
-        made[1] = make(ZR_GPU_FORMAT_RGBA16F, kTargetUsage);
+        made[1] = make(ZR_GPU_FORMAT_RGBA16F, target_usage());
         targets_made = made[1] != nullptr;
     }
     /* The depth can be sampled, which changes nothing it draws. */
@@ -2322,8 +2343,13 @@ void ZrContext::execute(ZrFrame *frame) {
         picture_options.antialiasing == ZR_ANTIALIASING_SMAA || picture_options.antialiasing == ZR_ANTIALIASING_TAA;
     /* The contact shadows at the same point, after the occlusion and before the anti-aliasing: with the
      * frame's dynamic shadows, its main view and the contact-id (or legacy id) output. */
+    /* Without a surface that can cast one the passes find nothing and the picture stays as it is: a phone leaves
+     * them out, and with them the output they read. The legacy id output does not tell. */
+    static const bool contact_skips = zr_phone_way("ZOHAR_CONTACT_SKIP") && !std::getenv("ZOHAR_CONTACT_VIEW");
+    const bool contact_casters = !contact_skips || (output_set & (1 << ZR_GPU_OUTPUT_CONTACT)) == 0 ||
+                                 (frame->shadow && frame->shadow->has_contact_casters);
     const bool contact_on = frame->shadow && frame->shadow->contact && frame->shadow->cascades > 0 &&
-                            frame->picture_view_valid &&
+                            frame->picture_view_valid && contact_casters &&
                             (output_set & ((1 << ZR_GPU_OUTPUT_CONTACT) | (1 << ZR_GPU_OUTPUT_ID))) != 0;
     /* The light the scenery throws on the lit surfaces at the same point, before the occlusion, when the
      * outputs it reads are drawn and the frame has a main view. */
@@ -2428,9 +2454,9 @@ void ZrContext::execute(ZrFrame *frame) {
     if (!targets[target_index]) {
         const bool original = target_width == space_width && target_height == ZR_GAME_HEIGHT;
         targets[target_index] = original ? zr_gpu_texture_create(gpu, target_width, target_height,
-                                                                 ZR_GPU_FORMAT_RGBA16F, kTargetUsage)
+                                                                 ZR_GPU_FORMAT_RGBA16F, target_usage())
                                          : zr_gpu_texture_try_create(gpu, target_width, target_height,
-                                                                     ZR_GPU_FORMAT_RGBA16F, kTargetUsage);
+                                                                     ZR_GPU_FORMAT_RGBA16F, target_usage());
         if (targets[target_index])
             zr_gpu_texture_set_space(targets[target_index], space_width, ZR_GAME_HEIGHT);
         else
@@ -2941,7 +2967,7 @@ void ZrContext::execute(ZrFrame *frame) {
         in.space_width = space_width;
         in.dof = picture_options.dof;
         in.lens_flare = picture_options.lens_flare != 0;
-        in.dither = picture_options.dither != 0;
+        in.dither = target_dither(picture_options, target);
         in.hdr = hdr_active;
         in.tone_mapping = hdr_active ? picture_options.tone_mapping : ZR_TONE_MAPPING_CLASSIC;
         in.hdr_display = hdr_active && zr_gpu_hdr_active(gpu);
@@ -2973,7 +2999,7 @@ void ZrContext::execute(ZrFrame *frame) {
         zr_picture::TonemapInputs in;
         in.target = target;
         in.mode = picture_options.tone_mapping;
-        in.dither = picture_options.dither != 0;
+        in.dither = target_dither(picture_options, target);
         in.hdr_display = zr_gpu_hdr_active(gpu);
         if (in.hdr_display)
             in.hdr_peak_ratio = hdr_peak_for_display();
@@ -3107,7 +3133,8 @@ void ZrContext::execute(ZrFrame *frame) {
                 }
             }
             /* The dither of the scene's and the effects' draws into the game target. */
-            if (picture_options.dither && pass_color == target && desc.has_depth && desc.depth_write &&
+            if (picture_options.dither && (scene_dither() || desc.color_format == 0) && pass_color == target &&
+                desc.has_depth && desc.depth_write &&
                 (cmd.layer == ZR_LAYER_SCENE || cmd.layer == ZR_LAYER_EFFECTS))
                 desc.dither = 1;
             /* Post-occlusion ambient occlusion for normal-blended translucent scene draws on the
@@ -3209,6 +3236,13 @@ void ZrContext::execute(ZrFrame *frame) {
                 command == reflect_after || command == bounce_after) {
                 /* The occlusion and the anti-aliasing over the surfaces drawn so far, before the draws
                  * that do not write depth after them: glow, effects, the interface. */
+                /* What the occlusion and the contact shadows darken waits for the last pass of SMAA and is
+                 * drawn into its picture, which the device then does in one pass: the picture goes to the
+                 * card's memory and back once instead of three times. */
+                static const bool joins = zr_phone_way("ZOHAR_JOIN_PASSES");
+                ZrWaitingPass occlusion_later, contact_later;
+                const bool later = joins && !kept && command == antialias_after && command != reflect_after &&
+                                   picture_options.antialiasing == ZR_ANTIALIASING_SMAA;
                 if (command == bounce_after) {
                     zr_bounce::Inputs in;
                     in.target = target;
@@ -3222,7 +3256,7 @@ void ZrContext::execute(ZrFrame *frame) {
                     in.strength = picture_options.bounce_strength;
                     in.radius = picture_options.bounce_radius * zr_picture::kCharacterHeight;
                     in.scenery = picture_options.bounce_scenery ? picture_options.bounce_strength : 0.0f;
-                    in.dither = picture_options.dither != 0;
+                    in.dither = target_dither(picture_options, target);
                     in.hdr = hdr_active;
                     in.picture_rate = picture_options.picture_rate;
                     if (!kept) {
@@ -3250,8 +3284,9 @@ void ZrContext::execute(ZrFrame *frame) {
                     in.strength_map = picture_options.occlusion_map;
                     in.strength_object = picture_options.occlusion_object;
                     in.radius = picture_options.occlusion_radius * 0.30f * zr_picture::kCharacterHeight;
-                    in.dither = picture_options.dither != 0;
+                    in.dither = target_dither(picture_options, target);
                     in.picture_rate = picture_options.picture_rate;
+                    in.later = later ? &occlusion_later : nullptr;
                     occluded = zr_picture::occlusion(gpu, picture_state, in);
                     if (occluded) {
                         ZrGpuTexture *occ_factor = nullptr, *occ_distance = nullptr;
@@ -3275,9 +3310,10 @@ void ZrContext::execute(ZrFrame *frame) {
                     in.base_height = base_height;
                     in.space_width = space_width;
                     in.shadow = frame->shadow;
-                    in.dither = picture_options.dither != 0;
+                    in.dither = target_dither(picture_options, target);
                     if (occluded)
                         zr_picture::occlusion_result(picture_state, &in.occlusion, &in.occlusion_distance);
+                    in.later = later ? &contact_later : nullptr;
                     zr_contact::run(gpu, contact_state, in);
                 }
                 if (command == reflect_after) {
@@ -3293,7 +3329,7 @@ void ZrContext::execute(ZrFrame *frame) {
                     in.space_width = space_width;
                     in.shadow = !frame->lighting.empty() && shadow_map ? frame->shadow : nullptr;
                     in.strength = picture_options.reflection_strength;
-                    in.dither = picture_options.dither != 0;
+                    in.dither = target_dither(picture_options, target);
                     in.hdr = hdr_active;
                     if (occluded) {
                         float occ_d = 1.0f;
@@ -3332,7 +3368,7 @@ void ZrContext::execute(ZrFrame *frame) {
                         if (outputs[ZR_GPU_OUTPUT_REFLECT] && !(external_set & (1 << ZR_GPU_OUTPUT_REFLECT)))
                             in.edges_scratch = outputs[ZR_GPU_OUTPUT_REFLECT];
                         if (last_glow == 0 && !(cinema_on && picture_options.dof != ZR_DOF_OFF) &&
-                            outputs[ZR_GPU_OUTPUT_BASE_COLOR] &&
+                            !occlusion_later.program && outputs[ZR_GPU_OUTPUT_BASE_COLOR] &&
                             !(external_set & (1 << ZR_GPU_OUTPUT_BASE_COLOR)))
                             in.weights_scratch = outputs[ZR_GPU_OUTPUT_BASE_COLOR];
                     }
@@ -3341,6 +3377,10 @@ void ZrContext::execute(ZrFrame *frame) {
                     if (target != in.target)
                         zr_gpu_texture_set_space(target, space_width, ZR_GAME_HEIGHT);
                     pass_color = target;
+                    for (const ZrWaitingPass *w : {&occlusion_later, &contact_later}) {
+                        if (w->program)
+                            zr_gpu_image_pass(gpu, w->program, target, w->inputs, w->params, sizeof(w->params));
+                    }
                 }
                 pass_begin(nullptr, command + 1);
             }
@@ -3356,7 +3396,7 @@ void ZrContext::execute(ZrFrame *frame) {
                 in.base = outputs[ZR_GPU_OUTPUT_BASE_COLOR];
                 in.light = picture_options.glow_light;
                 in.bloom = picture_options.glow_bloom;
-                in.dither = picture_options.dither != 0;
+                in.dither = target_dither(picture_options, target);
                 in.hdr = hdr_active;
                 std::memcpy(in.rect, cmd.glow_rect, sizeof(in.rect));
                 if (!kept)
@@ -3608,6 +3648,11 @@ void ZrContext::shadow_passes(ZrFrame *frame) {
     }
     apply_shadow_uploads(frame);
     const bool need_wide = s->max_owner > 255;
+    if (s->windowed && shadow_map_size != s->size) {
+        std::swap(shadow_map, shadow_map_other);
+        std::swap(shadow_map_size, shadow_map_other_size);
+        std::swap(shadow_map_wide, shadow_map_other_wide);
+    }
     if (shadow_map_size != s->size || (need_wide && !shadow_map_wide)) {
         zr_gpu_shadow_map_destroy(gpu, shadow_map);
         shadow_map = zr_gpu_shadow_map_create_for(gpu, s->size, zr_shadow::kCascades, need_wide);
@@ -3638,7 +3683,22 @@ void ZrContext::shadow_passes(ZrFrame *frame) {
                           static_cast<uint32_t>(s->items.size()), s->bones.data(),
                           static_cast<uint32_t>(s->bones.size() / 16), s->records.data(),
                           static_cast<uint32_t>(s->records.size()));
+    uint32_t cast = 0;
+    for (const zr_shadow::Draw &draw : s->draws)
+        cast |= 1u << draw.layer;
+    /* The solid casters first, then those cut by the same image together: they go to the card with one call. */
+    static const bool in_order = zr_phone_way("ZOHAR_SHADOW_ORDER");
+    if (in_order)
+        std::stable_sort(s->draws.begin(), s->draws.end(), [](const zr_shadow::Draw &a, const zr_shadow::Draw &b) {
+            if (a.layer != b.layer)
+                return a.layer < b.layer;
+            if (a.alpha_image != b.alpha_image)
+                return std::less<ZrImage *>()(a.alpha_image, b.alpha_image);
+            return a.sampler < b.sampler;
+        });
     for (int layer = 0; layer < s->cascades; layer++) {
+        if (s->windowed && (cast & (1u << layer)) == 0)
+            continue;
         zr_gpu_shadow_pass_begin(gpu, shadow_map, layer);
         for (const zr_shadow::Draw &draw : s->draws) {
             if (static_cast<int>(draw.layer) != layer)
@@ -3651,11 +3711,16 @@ void ZrContext::shadow_passes(ZrFrame *frame) {
         }
         zr_gpu_pass_end(gpu);
     }
-    zr_gpu_shadow_tiles(gpu, shadow_map, s->cascades);
+    if (cast != 0 || !s->windowed)
+        zr_gpu_shadow_tiles(gpu, shadow_map, s->cascades);
     for (int layer = 0; layer < s->cascades; layer++) {
         if ((has_receiver_mask & (1u << layer)) == 0)
             continue;
         zr_gpu_shadow_receiver_pass_begin(gpu, shadow_map, layer);
+        /* The floor's blocks cover much more than the casters behind which anything is looked up. */
+        static const bool cuts = zr_phone_way("ZOHAR_SHADOW_SCISSOR");
+        if (cuts && s->windowed && (cast & (1u << layer)))
+            zr_gpu_shadow_receiver_scissor(gpu, s->rect[layer]);
         for (const zr_shadow::Draw &draw : s->receiver_draws) {
             if (static_cast<int>(draw.layer) != layer)
                 continue;
@@ -3686,7 +3751,9 @@ void ZrContext::run() {
         std::fenv_t own;
         std::fegetenv(&own);
         std::fesetenv(&frame->float_env);
+        zp_perf_hint_begin(ZP_PERF_RENDER);
         execute(frame);
+        zp_perf_hint_end(ZP_PERF_RENDER);
         std::fesetenv(&own);
         {
             std::lock_guard<std::mutex> lock(queue_mutex);
@@ -3743,6 +3810,7 @@ ZrContext *zr_context_create(const ZrContextDesc *desc) {
     if (c->threaded)
         c->thread = std::thread([c] {
             zp_thread_set_name("render");
+            zp_perf_hint_thread(ZP_PERF_RENDER);
             c->run();
         });
     /* The stage a context starts with, for tests and tools that do not choose one:
@@ -3806,6 +3874,7 @@ void zr_context_destroy(ZrContext *c) {
         delete spare;
     delete c->shadow_spare;
     zr_gpu_shadow_map_destroy(c->gpu, c->shadow_map);
+    zr_gpu_shadow_map_destroy(c->gpu, c->shadow_map_other);
     zr_gpu_buffer_destroy(c->gpu, c->shadow_vertices);
     zr_gpu_buffer_destroy(c->gpu, c->shadow_indices);
     zr_vstage::context_destroy(c->vstage);
@@ -3897,6 +3966,11 @@ void ZrContext::present_picture(bool pace) {
                 limiter_num = options.limit_period_num;
                 limiter_den = options.limit_period_den;
             }
+            /* The frame's work goes to the device before the wait, not after it. */
+            static const bool early = zr_phone_way("ZOHAR_EARLY_SUBMIT");
+            if (early)
+                zr_gpu_submit_scene(gpu);
+            ZpPerfWait wait;
             zp_pacer_wait(&limiter);
         } else {
             limiter_num = limiter_den = 0;
@@ -4739,7 +4813,10 @@ void zr_frame_submit(ZrFrame *frame) {
     /* One frame in flight: the frame before has been executed and presented before this one
      * is handed over. The game builds frame N+1 while the render thread executes frame N and
      * never runs further ahead, so a picture is shown no later than without the thread. */
-    c->queue_changed.wait(lock, [&] { return c->queue.empty() && !c->busy; });
+    {
+        ZpPerfWait wait;
+        c->queue_changed.wait(lock, [&] { return c->queue.empty() && !c->busy; });
+    }
     c->queue.push_back(frame);
     lock.unlock();
     c->queue_changed.notify_all();
@@ -4748,6 +4825,7 @@ void zr_frame_submit(ZrFrame *frame) {
 void zr_context_finish(ZrContext *c) {
     if (!c->threaded)
         return;
+    ZpPerfWait wait;
     std::unique_lock<std::mutex> lock(c->queue_mutex);
     c->queue_changed.wait(lock, [&] { return c->queue.empty() && !c->busy; });
 }
@@ -6001,7 +6079,7 @@ int warm_context_programs(ZrContext *c, bool reflections, bool glow, bool (*betw
     warm.lighting =
         c->lighting.load(std::memory_order_relaxed) == ZR_LIGHTING_PIXEL || shadows_dynamic ? 1 : 0;
     warm.second = c->second_layers ? 1 : 0;
-    warm.dither = picture.dither ? 1 : 0;
+    warm.dither = picture.dither && (scene_dither() || warm.color_format == 0) ? 1 : 0;
     /* The occlusion reads the base color output; the soft particles need no setting. */
     warm.occlude = picture.occlusion && (supported & (1 << ZR_GPU_OUTPUT_BASE_COLOR)) ? 1 : 0;
     warm.soft_particle = 1;
@@ -6039,8 +6117,12 @@ int warm_context_programs(ZrContext *c, bool reflections, bool glow, bool (*betw
             add_output_set(no_glow);
             if (reflect_active)
                 add_output_set(no_glow | reflecting);
-            if (no_glow & (1 << ZR_GPU_OUTPUT_CONTACT))
+            if (no_glow & (1 << ZR_GPU_OUTPUT_CONTACT)) {
                 add_output_set(no_glow & ~(1 << ZR_GPU_OUTPUT_CONTACT));
+                /* A phone leaves the contact output out of more frames (contact_skips in execute). */
+                if (reflect_active && zr_phone_ways())
+                    add_output_set((no_glow & ~(1 << ZR_GPU_OUTPUT_CONTACT)) | reflecting);
+            }
         }
     }
     /* Estimate total programs ahead of the first build for the progress bar. */
@@ -6058,7 +6140,7 @@ int warm_context_programs(ZrContext *c, bool reflections, bool glow, bool (*betw
     int image_expected = 0;
     if (progress) {
         if (occ_active)
-            image_expected += 5;
+            image_expected += zr_picture::occlusion_light() ? 6 : 5;
         if (glow_active)
             image_expected += 8;
         if (picture.antialiasing == ZR_ANTIALIASING_SMAA)

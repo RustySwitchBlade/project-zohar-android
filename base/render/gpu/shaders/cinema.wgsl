@@ -724,13 +724,14 @@ fn cs_flare_apply(@builtin(global_invocation_id) gid: vec3u) {
 }
 
 // ---- program cs_cinema_composite
-// Single fused full-res compute pass combining DoF bokeh composite, vertically softened anamorphic
+// Single fused full-res pass combining DoF bokeh composite, vertically softened anamorphic
 // lens flare, and optional AgX/ACES HDR tone mapping. Shares one full-res color load and one
-// sRGB <-> linear round-trip.
+// sRGB <-> linear round-trip. Two entries do the same: cs_cinema_composite writes dst_color from a
+// compute pass, cinema_composite draws an image pass (zr_cinema::composite_draws).
 // p[0]: (k, c, full_w, full_h)
 // p[1]: (region.x0, region.y0, region.x1, region.y1)
 // p[2]: (max_coc, aperture_scale, flare_intensity, flags_mask: bit0=dof, bit1=flare)
-// p[3]: (tonemap_mode: 0=classic, 1=agx, 2=aces; hdr_peak; 0; 0)
+// p[3]: (tonemap_mode: 0=classic, 1=agx, 2=aces; hdr_peak; 1 leaves the colours AgX keeps alone; 0)
 // p[4]: (dof_uv_lo.x, dof_uv_lo.y, dof_uv_hi.x, dof_uv_hi.y)
 // p[5]: (inv_full.x, inv_full.y, flare_half_dy, 0)
 // p[6]: (reg_v0, reg_v1, 0, 0)
@@ -784,13 +785,8 @@ fn cinema_tonemap_aces(color: vec3f, peak: f32) -> vec3f {
     return clamp(aces_output * mapped, vec3f(0.0), vec3f(peak));
 }
 
-@compute @workgroup_size(16, 16, 1)
-fn cs_cinema_composite(@builtin(global_invocation_id) gid: vec3u) {
-    let dims = vec2i(textureDimensions(dst_color));
-    let p = vec2i(gid.xy);
-    if (p.x >= dims.x || p.y >= dims.y) {
-        return;
-    }
+// The composite's color at a pixel.
+fn composite_at(p: vec2i) -> vec4f {
     let own = textureLoad(src_color, p, 0);
     var rgb = sanitize_rgb(own.rgb);
     let own_a = sanitize_alpha(own.a);
@@ -836,7 +832,10 @@ fn cs_cinema_composite(@builtin(global_invocation_id) gid: vec3u) {
     }
 
     let has_flare = any(flare > vec3f(1e-6));
-    if (tm_on || has_flare) {
+    // Below the start of its shoulder (0.65 in linear light, 0.826 here) AgX changes nothing: its two matrices undo
+    // each other.
+    let kept = u.p[3].z > 0.5 && !has_flare && max(rgb.r, max(rgb.g, rgb.b)) <= 0.826;
+    if ((tm_on || has_flare) && !kept) {
         var lin = min(srgb_to_linear_ext(rgb) + flare, vec3f(65504.0));
         if (tm_on) {
             let hdr_peak = u.p[3].y;
@@ -850,5 +849,27 @@ fn cs_cinema_composite(@builtin(global_invocation_id) gid: vec3u) {
         rgb = linear_to_srgb_ext(lin);
     }
 
-    textureStore(dst_color, p, vec4f(sanitize_rgb(rgb), own_a));
+    return vec4f(sanitize_rgb(rgb), own_a);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_cinema_composite(@builtin(global_invocation_id) gid: vec3u) {
+    let dims = vec2i(textureDimensions(dst_color));
+    let p = vec2i(gid.xy);
+    if (p.x >= dims.x || p.y >= dims.y) {
+        return;
+    }
+    textureStore(dst_color, p, composite_at(p));
+}
+
+@vertex
+fn vs_image(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    let x = f32((index << 1u) & 2u);
+    let y = f32(index & 2u);
+    return vec4f(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+@fragment
+fn cinema_composite(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return composite_at(vec2i(floor(position.xy)));
 }

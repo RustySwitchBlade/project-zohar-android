@@ -3,7 +3,10 @@
  * with its program from picture.wgsl. */
 #include "zr_picture.h"
 
+#include "zr_cinema.h"
+
 #include "zohar/zlog.h"
+#include "zohar/zr_phone.h"
 #include "zohar/zr_views.h"
 
 #include <algorithm>
@@ -98,7 +101,8 @@ ZrGpuTexture *sized_copy(ZrGpuDevice *gpu, ZrGpuTexture *&t, int width, int heig
         zr_gpu_texture_destroy(gpu, t);
     }
     const int usage = ZR_GPU_USAGE_TARGET | ZR_GPU_USAGE_SAMPLED | ZR_GPU_USAGE_COPY_DEST |
-                      ZR_GPU_USAGE_COPY_SOURCE | (format == ZR_GPU_FORMAT_RGBA16F ? ZR_GPU_USAGE_STORAGE : 0);
+                      ZR_GPU_USAGE_COPY_SOURCE |
+                      (format == ZR_GPU_FORMAT_RGBA16F && !zr_cinema::composite_draws() ? ZR_GPU_USAGE_STORAGE : 0);
     t = zr_gpu_texture_try_create(gpu, width, height, format, usage);
     return t;
 }
@@ -129,6 +133,10 @@ struct State {
     bool history_valid = false;
     /* Depth mapping (k, c) and half-size cell step d of the last occlusion run. */
     float occ_k = 0.0f, occ_c = 0.0f, occ_d = 0.0f;
+    /* The light occlusion's programs; the textures above serve either (occlusion_light never changes). */
+    bool light_tried = false, light_apply_tried[2] = {};
+    ZrGpuImageProgram *light_depth = nullptr, *light_reduce = nullptr, *light_main = nullptr, *light_resolve = nullptr,
+                      *light_factor = nullptr, *light_apply[2] = {};
     /* The main view of the frame before: its camera, to drop the history at a cut, and its centre
      * and pixel size in the target, to find the history of a point. */
     ZrViewCamera camera_before = {};
@@ -263,11 +271,12 @@ void destroy(ZrGpuDevice *gpu, State *s) {
           s->cs_glow_down_1t, s->cs_glow_spread, s->cs_glow_bloom_upsample, s->cs_glow_light_combine})
         zr_gpu_image_compute_destroy(gpu, c);
     for (ZrGpuImageProgram *p : {s->occ_depth, s->occ_reduce, s->occ_main, s->occ_resolve, s->occ_factor,
+                                 s->light_depth, s->light_reduce, s->light_main, s->light_resolve, s->light_factor,
                                  s->glow_down, s->glow_spread, s->glow_bloom_upsample, s->glow_light_combine,
                                  s->downsample_rgba8, s->area, s->smaa_edges, s->smaa_weights, s->taa_resolve})
         zr_gpu_image_program_destroy(gpu, p);
     for (int f = 0; f < 2; f++) {
-        for (ZrGpuImageProgram *p : {s->occ_apply[f], s->glow_apply[f], s->glow_apply_fast[f], s->glow_light[f],
+        for (ZrGpuImageProgram *p : {s->occ_apply[f], s->light_apply[f], s->glow_apply[f], s->glow_apply_fast[f], s->glow_light[f],
                                      s->copies[f], s->copy_format_prog[f], s->tonemap_prog[f], s->smaa_blend[f],
                                      s->taa_apply[f]})
             zr_gpu_image_program_destroy(gpu, p);
@@ -380,6 +389,24 @@ void ensure_occlusion_programs(ZrGpuDevice *gpu, State *s, int target_fmt) {
         const int U = ZR_GPU_IMAGE_UNFILTERED, D = ZR_GPU_IMAGE_DEPTH;
         s->occ_apply[fmt_idx] =
             make_program(gpu, "occlusion_apply", target_fmt, ZR_GPU_IMAGE_MULTIPLY, {U, U, D, U}, T);
+    }
+}
+
+void ensure_light_programs(ZrGpuDevice *gpu, State *s, int target_fmt) {
+    const int T = ZR_GPU_TIMED_OCCLUSION, U = ZR_GPU_IMAGE_UNFILTERED, F = ZR_GPU_IMAGE_FLOAT, D = ZR_GPU_IMAGE_DEPTH;
+    const int H = ZR_GPU_FORMAT_RGBA16F, R = ZR_GPU_IMAGE_REPLACE;
+    if (!s->light_tried) {
+        s->light_tried = true;
+        s->light_depth = make_program(gpu, "occlusion_depth", H, R, {D, U}, T);
+        s->light_reduce = make_program(gpu, "occlusion_reduce", H, R, {U}, T);
+        s->light_main = make_program(gpu, "occlusion_light_main", ZR_GPU_FORMAT_RG16F, R, {U, U}, T);
+        s->light_resolve = make_program(gpu, "occlusion_light_resolve", H, R, {U, U, U}, T);
+        s->light_factor = make_program(gpu, "occlusion_factor", H, R, {U, F}, T);
+    }
+    const int f = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    if (!s->light_apply_tried[f]) {
+        s->light_apply_tried[f] = true;
+        s->light_apply[f] = make_program(gpu, "occlusion_light_apply", target_fmt, ZR_GPU_IMAGE_MULTIPLY, {F, F, D, U}, T);
     }
 }
 
@@ -538,7 +565,12 @@ int prepare(ZrGpuDevice *gpu, State *s, const WarmOptions &opt, bool (*between)(
             return false;
         return true;
     };
-    if (opt.occlusion && !step([&] { ensure_occlusion_programs(gpu, s, opt.target_format); }))
+    if (opt.occlusion && !step([&] {
+            if (occlusion_light())
+                ensure_light_programs(gpu, s, opt.target_format);
+            else
+                ensure_occlusion_programs(gpu, s, opt.target_format);
+        }))
         return zr_gpu_image_program_count(gpu) - start;
     if (opt.glow && !step([&] { ensure_glow_programs(gpu, s, opt.target_format); }))
         return zr_gpu_image_program_count(gpu) - start;
@@ -565,9 +597,147 @@ int prepare(ZrGpuDevice *gpu, State *s, const WarmOptions &opt, bool (*between)(
     return zr_gpu_image_program_count(gpu) - start;
 }
 
+bool occlusion_light() {
+    static const bool light = zr_phone_way("ZOHAR_OCC_LIGHT");
+    return light;
+}
+
+/* The occlusion for phones: d x d pixels a texel with about 360 lines, the search in half of the texels each picture (a
+ * checkerboard that changes sides), the history filling in the rest, all in fragment passes. */
+static bool light_occlusion(ZrGpuDevice *gpu, State *s, const OcclusionInputs &in) {
+    const ZrViewParams &view = in.view;
+    const ZrViewCamera &camera = view.camera;
+    ZrViewDepthMapping mapping;
+    ViewProjection now_view;
+    if (!view_projection(view, in.width, in.height, in.space_width, &now_view) ||
+        !zr_views_depth_mapping(view.clip_matrix, view.screen_scale[2], view.screen_offset[2], &mapping) || !mapping.linear)
+        return false;
+    const int target_fmt = zr_gpu_texture_format(in.target);
+    const int fmt = target_fmt == ZR_GPU_FORMAT_RGBA16F ? 1 : 0;
+    ensure_light_programs(gpu, s, target_fmt);
+    if (!s->light_depth || !s->light_reduce || !s->light_main || !s->light_resolve || !s->light_factor || !s->light_apply[fmt])
+        return false;
+    static const int asked_cell = [] {
+        const char *env = std::getenv("ZOHAR_OCC_CELL");
+        return env ? std::clamp(std::atoi(env), 0, 8) : 0;
+    }();
+    /* Never fewer pixels a texel at 720 lines than at 900: the steps down are there to save work. */
+    const int d = asked_cell >= 2    ? asked_cell
+                  : in.height >= 700 ? std::max(3, static_cast<int>(std::lround(in.height / 360.0)))
+                                     : 2;
+    const float cell = static_cast<float>(d);
+    const int hw = (in.width + d - 1) / d, hh = (in.height + d - 1) / d;
+    ZrGpuTexture *l0 = sized(gpu, s->levels[0], hw, hh, ZR_GPU_FORMAT_RGBA16F);
+    ZrGpuTexture *l1 = sized(gpu, s->levels[1], (hw + 1) / 2, (hh + 1) / 2, ZR_GPU_FORMAT_RGBA16F);
+    ZrGpuTexture *raw = sized(gpu, s->raw, (hw + 1) / 2, hh, ZR_GPU_FORMAT_RG16F);
+    int old_w = 0, old_h = 0;
+    if (s->history[0])
+        zr_gpu_texture_size(s->history[0], &old_w, &old_h);
+    const bool resized = old_w != hw || old_h != hh;
+    ZrGpuTexture *h0 = sized(gpu, s->history[0], hw, hh, ZR_GPU_FORMAT_RGBA16F);
+    ZrGpuTexture *h1 = sized(gpu, s->history[1], hw, hh, ZR_GPU_FORMAT_RGBA16F);
+    ZrGpuTexture *factor = sized(gpu, s->factor, hw, hh, ZR_GPU_FORMAT_RGBA16F);
+    if (!l0 || !l1 || !raw || !h0 || !h1 || !factor)
+        return false;
+    const bool cut = resized || !s->history_valid || !camera_continues(s->camera_before, camera);
+    const ZrViewCamera before_camera = s->camera_before;
+    s->camera_before = camera;
+    s->frame++;
+    const float phase = static_cast<float>(s->frame & 1u);
+
+    float p[32] = {};
+    p[0] = mapping.k;
+    p[1] = mapping.c;
+    p[2] = static_cast<float>(in.width);
+    p[3] = static_cast<float>(in.height);
+    p[4] = cell;
+    ZrGpuTexture *depth_inputs[2] = {in.depth, in.base};
+    zr_gpu_image_pass(gpu, s->light_depth, l0, depth_inputs, p, sizeof(p));
+    zr_gpu_image_pass(gpu, s->light_reduce, l1, &l0, p, sizeof(p));
+
+    const float to_x = static_cast<float>(in.width) / static_cast<float>(in.space_width);
+    const float to_y = static_cast<float>(in.height) / static_cast<float>(ZR_GAME_HEIGHT);
+    const float *centre = now_view.centre, *half = now_view.half;
+    float region[4] = {(centre[0] - half[0]) / cell, (centre[1] - half[1]) / cell, (centre[0] + half[0]) / cell,
+                       (centre[1] + half[1]) / cell};
+    if (view.scissor[2] > 0 && view.scissor[3] > 0) {
+        region[0] = std::max(region[0], view.scissor[0] * to_x / cell);
+        region[1] = std::max(region[1], view.scissor[1] * to_y / cell);
+        region[2] = std::min(region[2], (view.scissor[0] + view.scissor[2]) * to_x / cell);
+        region[3] = std::min(region[3], (view.scissor[1] + view.scissor[3]) * to_y / cell);
+    }
+    float m[32] = {};
+    m[0] = centre[0];
+    m[1] = centre[1];
+    m[2] = now_view.pixel[0];
+    m[3] = now_view.pixel[1];
+    m[4] = in.radius;
+    m[5] = 0.35f;
+    m[6] = 0.06f * static_cast<float>(in.height) / cell;
+    /* A texel is searched at every second picture: the noise moves on once for both halves. */
+    m[7] = static_cast<float>((s->frame >> 1) % 1024u);
+    for (int k = 0; k < 4; k++)
+        m[8 + k] = region[k];
+    m[16] = 6.0f * in.radius;
+    m[17] = 0.25f;
+    m[18] = 0.3f * static_cast<float>(in.height) / cell;
+    m[20] = std::fabs(mapping.k);
+    m[21] = cell;
+    m[22] = phase;
+    ZrGpuTexture *main_inputs[2] = {l0, l1};
+    zr_gpu_image_pass(gpu, s->light_main, raw, main_inputs, m, sizeof(m));
+
+    float r[64] = {};
+    r[0] = static_cast<float>(std::clamp(static_cast<int>(std::lround(in.picture_rate * 0.13)), 6, 16)); /* 8 at 60 */
+    r[1] = cut ? 1.0f : 0.0f;
+    r[2] = cell;
+    r[3] = phase;
+    const float projection[4] = {centre[0], centre[1], now_view.pixel[0], now_view.pixel[1]};
+    for (int k = 0; k < 4; k++) {
+        r[4 + k] = projection[k];
+        r[8 + k] = s->projection_before[k];
+        s->projection_before[k] = projection[k];
+    }
+    if (!camera_rows(camera, before_camera, &r[12], &r[24]))
+        r[1] = 1.0f;
+    ZrGpuTexture *before = s->history[s->history_now], *now = s->history[s->history_now ^ 1];
+    ZrGpuTexture *resolve_inputs[3] = {raw, l0, before};
+    zr_gpu_image_pass(gpu, s->light_resolve, now, resolve_inputs, r, sizeof(r));
+
+    static const char *view_env = std::getenv("ZOHAR_PICTURE_VIEW");
+    float f[32] = {};
+    f[0] = std::clamp(in.strength_map, 0.0f, 1.0f);
+    f[1] = std::clamp(in.strength_object, 0.0f, 1.0f);
+    f[2] = f[3] = 2.0f;
+    f[4] = view_env ? static_cast<float>(std::atoi(view_env)) : 0.0f;
+    ZrGpuTexture *factor_inputs[2] = {now, in.target};
+    zr_gpu_image_pass(gpu, s->light_factor, factor, factor_inputs, f, sizeof(f));
+    s->history_now ^= 1;
+    s->history_valid = true;
+    s->occ_k = mapping.k;
+    s->occ_c = mapping.c;
+    s->occ_d = cell;
+    float a[32] = {};
+    a[0] = mapping.k;
+    a[1] = mapping.c;
+    a[2] = in.dither && fmt == 0 ? 1.0f : 0.0f; /* a target of half floats is dithered by the tone mapping */
+    a[3] = cell;
+    ZrGpuTexture *apply_inputs[4] = {factor, now, in.depth, in.base};
+    if (in.later) {
+        in.later->program = s->light_apply[fmt];
+        std::copy(apply_inputs, apply_inputs + 4, in.later->inputs);
+        std::memcpy(in.later->params, a, sizeof(a));
+        return true;
+    }
+    zr_gpu_image_pass(gpu, s->light_apply[fmt], in.target, apply_inputs, a, sizeof(a));
+    return true;
+}
+
 bool occlusion(ZrGpuDevice *gpu, State *s, const OcclusionInputs &in) {
     if (!gpu || !s || !in.target || !in.depth || !in.base || in.width <= 0 || in.height <= 0)
         return false;
+    if (occlusion_light())
+        return light_occlusion(gpu, s, in);
     const ZrViewParams &view = in.view;
     const ZrViewCamera &camera = view.camera;
     ZrViewDepthMapping mapping;
@@ -726,6 +896,12 @@ bool occlusion(ZrGpuDevice *gpu, State *s, const OcclusionInputs &in) {
     a[2] = in.dither ? 1.0f : 0.0f;
     a[3] = cell;
     ZrGpuTexture *apply_inputs[4] = {factor, now, in.depth, in.base};
+    if (in.later) {
+        in.later->program = s->occ_apply[fmt_idx];
+        std::copy(apply_inputs, apply_inputs + 4, in.later->inputs);
+        std::memcpy(in.later->params, a, sizeof(a));
+        return true;
+    }
     zr_gpu_image_pass(gpu, s->occ_apply[fmt_idx], in.target, apply_inputs, a, sizeof(a));
     return true;
 }
@@ -1224,7 +1400,8 @@ bool tonemap(ZrGpuDevice *gpu, State *s, const TonemapInputs &in) {
         return false;
     float p[64] = {};
     p[0] = static_cast<float>(in.mode);
-    p[1] = 0.0f; /* Format-aware dithering is performed in present.wgsl. */
+    static const bool shortcut = zr_phone_way("ZOHAR_TONE_SHORTCUT");
+    p[1] = shortcut && in.mode == ZR_TONE_MAPPING_AGX ? 1.0f : 0.0f;
     p[2] = (in.hdr_display && in.hdr_peak_ratio > 1.01f) ? std::clamp(in.hdr_peak_ratio, 1.0f, 32.0f) : 1.0f;
     if (in.target_swap && *in.target_swap == in.target) {
         int sw = 0, sh = 0;

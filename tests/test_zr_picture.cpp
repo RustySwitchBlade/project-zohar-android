@@ -1632,6 +1632,84 @@ void test_occlusion_slanted_and_temporal() {
     }
 }
 
+/* The light occlusion searches half of the texels in each picture, a checkerboard that changes sides
+ * (occlusion_light_resolve). A texel alone on its surface, as in a grate or in hair before a far wall, has no
+ * neighbour that says anything about it in the pictures that leave it out: it keeps what the pictures before found
+ * and does not blink at every second picture. */
+void test_occlusion_light_alone() {
+    const int usage = ZR_GPU_USAGE_TARGET | ZR_GPU_USAGE_SAMPLED | ZR_GPU_USAGE_COPY_SOURCE | ZR_GPU_USAGE_COPY_DEST;
+    const int w = 32, h = 16;
+    const std::string src = zr_picture::program_source("occlusion_light_resolve");
+    ZTEST_CHECK(!src.empty());
+    const int inputs[3] = {ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_UNFILTERED, ZR_GPU_IMAGE_UNFILTERED};
+    ZrGpuImageProgram *prog =
+        zr_gpu_image_program_create(dev, src.c_str(), "occlusion_light_resolve", ZR_GPU_FORMAT_RGBA16F,
+                                    ZR_GPU_IMAGE_REPLACE, inputs, 3, ZR_GPU_TIMED_OCCLUSION);
+    ZTEST_CHECK(prog != nullptr);
+    if (!prog)
+        return;
+    /* Texels at the distances near by, before a wall a little and far behind them. */
+    const float wall_of[2] = {6.0f, 12.0f};
+    for (const float wall : wall_of) {
+        auto alone = [](int x, int y) { return x % 5 == 2 && y % 4 == 1; };
+        auto distance = [&](int x, int y) { return alone(x, y) ? 5.0f : wall; };
+        auto visible = [&](int x, int y) { return alone(x, y) ? 0.95f : 0.4f; };
+        ZrGpuTexture *level = zr_gpu_texture_create(dev, w, h, ZR_GPU_FORMAT_RGBA16F, usage);
+        ZrGpuTexture *raw = zr_gpu_texture_create(dev, w / 2, h, ZR_GPU_FORMAT_RG16F, usage);
+        ZrGpuTexture *history[2] = {zr_gpu_texture_create(dev, w, h, ZR_GPU_FORMAT_RGBA16F, usage),
+                                    zr_gpu_texture_create(dev, w, h, ZR_GPU_FORMAT_RGBA16F, usage)};
+        std::vector<uint16_t> level_data(static_cast<size_t>(w) * h * 4, 0);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                level_data[(y * w + x) * 4 + 0] = to_half(distance(x, y));
+                level_data[(y * w + x) * 4 + 1] = to_half(0.5f);
+            }
+        zr_gpu_texture_write_packed(dev, level, 0, 0, w, h, level_data.data());
+        std::vector<uint16_t> before, now(static_cast<size_t>(w) * h * 4);
+        float most_change = 0.0f, most_error = 0.0f;
+        for (int picture = 0; picture < 12; picture++) {
+            const int phase = picture & 1;
+            std::vector<uint16_t> raw_data(static_cast<size_t>(w / 2) * h * 2, 0);
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w / 2; x++) {
+                    const int full = x * 2 + ((y + phase) & 1);
+                    raw_data[(y * (w / 2) + x) * 2 + 0] = to_half(visible(full, y));
+                    raw_data[(y * (w / 2) + x) * 2 + 1] = to_half(distance(full, y));
+                }
+            zr_gpu_texture_write_packed(dev, raw, 0, 0, w / 2, h, raw_data.data());
+            float r[64] = {};
+            r[0] = 8.0f;
+            r[1] = picture == 0 ? 1.0f : 0.0f;
+            r[2] = 3.0f;
+            r[3] = static_cast<float>(phase);
+            r[4] = r[8] = 48.0f;
+            r[5] = r[9] = 24.0f;
+            r[6] = r[7] = r[10] = r[11] = 0.01f;
+            r[12] = r[17] = r[22] = 1.0f; /* the camera stands still */
+            r[24] = r[29] = r[34] = 1.0f;
+            ZrGpuTexture *in[3] = {raw, level, history[picture & 1]};
+            ZTEST_CHECK(zr_gpu_image_pass(dev, prog, history[(picture & 1) ^ 1], in, r, sizeof(r)));
+            ZTEST_CHECK_EQ(zr_gpu_read_raw(dev, history[(picture & 1) ^ 1], 0, 0, w, h, now.data()), Z_OK);
+            for (int y = 0; picture >= 4 && y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    const float value = from_half(now[(y * w + x) * 4]);
+                    most_change = std::max(most_change, std::fabs(value - from_half(before[(y * w + x) * 4])));
+                    most_error = std::max(most_error, std::fabs(value - visible(x, y)));
+                }
+            before = now;
+        }
+        std::printf("light occlusion, texels alone at 5 before a wall at %.0f: change %.3f, error %.3f\n", wall,
+                    most_change, most_error);
+        ZTEST_CHECK(most_change < 0.05f);
+        ZTEST_CHECK(most_error < 0.1f);
+        zr_gpu_texture_destroy(dev, level);
+        zr_gpu_texture_destroy(dev, raw);
+        zr_gpu_texture_destroy(dev, history[0]);
+        zr_gpu_texture_destroy(dev, history[1]);
+    }
+    zr_gpu_image_program_destroy(dev, prog);
+}
+
 } // namespace
 
 int main() {
@@ -1645,6 +1723,7 @@ int main() {
     test_dither();
     test_occlusion_main();
     test_occlusion_slanted_and_temporal();
+    test_occlusion_light_alone();
     test_occlusion_translucent();
     test_glow_profile();
     test_tone_mapping_gpu();

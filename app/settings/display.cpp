@@ -365,7 +365,16 @@ void display_restore_overrides(DisplayOverrides *o) {
     o->entries.clear();
 }
 
-const double kSteadyFirstWait = 30;
+/* video.steady_60 (display_steady_turn): the seconds a step has held before one above it that fits is taken, and those
+ * for which a heavy moment is remembered; the part of a picture's time with which the chip is as good as late, and the
+ * part that the heaviest moment remembered may take at a new step. */
+const double kSteadyFitWait = 8, kSteadyMemory = 120, kSteadyFull = 0.94, kSteadyRoom = 0.9;
+/* The seconds without a late one after which the step above is tried although the present time says it does not fit: the
+ * chip's clock follows its load, so that a cool phone may look as busy as a hot one. */
+const double kSteadyTrial = 300;
+/* The heaviest moment assumed before there was one, in milliseconds with 1080 lines: the big attacks of Episode I's
+ * battles take a Pixel 8 Pro 16 to 22 with every effect, most of a battle 12. */
+const double kSteadyFirstPeak = 17, kSteadyFirstPeakHot = 22; /* hot: the phone holds its chip's clock down already */
 
 struct DisplayRuntime {
     DisplayOptions options;
@@ -378,11 +387,10 @@ struct DisplayRuntime {
     bool applying_window = false; /* the window mode is being set: its own change is not applied again */
     bool stopped = false;
     /* video.steady_60 (display_steady_turn): the step below the chosen resolution, the seconds of late and of timely
-     * pictures in a row, how long the pictures must be timely before the step above is tried, how long ago it was,
-     * and the seconds after a change that count for nothing. */
+     * pictures in a row, the seconds after a change that count for nothing, and the heaviest second of the last while:
+     * what its pictures would take on the chip at the chosen resolution, and how long ago it was. */
     int steady_step = 0;
-    bool steady_trying = false; /* the last step up has not proven itself yet */
-    double steady_late = 0, steady_good = 0, steady_wait = kSteadyFirstWait, steady_since_up = 0, steady_settle = 0;
+    double steady_late = 0, steady_good = 0, steady_settle = 0, steady_peak = 0, steady_peak_age = 0;
 };
 
 namespace {
@@ -411,8 +419,9 @@ int current_display_refresh_millihertz(const DisplayRuntime *d) {
     return index >= 0 && index < shown ? displays[index].refresh_millihertz : 0;
 }
 
-/* video.steady_60 holds the other settings within what a phone's graphics chip draws in a sixtieth of a second. It
- * leaves their values alone, which come back when it is turned off. */
+/* video.steady_60 holds the other settings within what a phone's graphics chip draws in a sixtieth of a second: the
+ * rate, the resolution, the bounce light, the reflections, supersampling and the models' vertices. The other effects stay as chosen, in the forms made for
+ * phones (zr_phone_way). It leaves the values alone, which come back when it is turned off. */
 bool steady_60(const DisplayOptions &o) {
     return o.steady_60 && zcfg_get_bool(o.steady_60);
 }
@@ -493,11 +502,15 @@ void apply_vertex_stage(void *user) {
     DisplayRuntime *d = static_cast<DisplayRuntime *>(user);
     if (d->stopped || !d->options.vertex_stage)
         return;
-    const int asked = zcfg_get_int(d->options.vertex_stage);
+    int asked = zcfg_get_int(d->options.vertex_stage);
+    /* The very fast stage takes a phone's chip less than half the time (0.8 instead of 1.9 million cycles a picture in a
+     * battle on a Pixel 8 Pro) and differs in a few pixels. */
+    if (steady_60(d->options) && asked == ZR_VERTEX_STAGE_FAST)
+        asked = ZR_VERTEX_STAGE_VERY_FAST;
     /* The comparison of the native variant is a developer's switch of the environment. */
     const char *native = std::getenv("ZOHAR_VERTEX_STAGE_COMPARE_NATIVE");
     const int use = zr_scene_set_vertex_stage(d->render, asked, native && native[0] == '1');
-    vertex_stage_replaced = use != asked;
+    vertex_stage_replaced = use != asked && use != zcfg_get_int(d->options.vertex_stage);
     zlog_write(d->log, ZLOG_INFO, "vertex stage %s%s%s", zcfg_enum_name(d->options.vertex_stage, use),
                use != asked ? ", in place of " : "",
                use != asked ? zcfg_enum_name(d->options.vertex_stage, asked) : "");
@@ -527,8 +540,7 @@ void apply_shadows(void *user) {
     if (d->stopped || !d->options.shadows)
         return;
     if (d->options.shadow_quality) {
-        const int size = kShadowSizes[zcfg_get_int(d->options.shadow_quality)];
-        zr_scene_set_shadow_size(d->render, steady_60(d->options) ? std::min(size, kShadowSizes[1]) : size);
+        zr_scene_set_shadow_size(d->render, kShadowSizes[zcfg_get_int(d->options.shadow_quality)]);
     }
     if (d->options.shadow_strength)
         zr_scene_set_shadow_strength(d->render, zcfg_get_float(d->options.shadow_strength));
@@ -569,9 +581,9 @@ void apply_picture(void *user) {
     p.fmv_filter = (!d->step && o.fmv_filter) ? zcfg_get_int(o.fmv_filter) : ZR_FMV_FILTER_ORIGINAL;
     /* The pictures per second: the numbered frame rates, or the display's refresh rate. */
     if (steady_60(o)) {
-        p.occlusion = p.bounce = p.reflections = p.lens_flare = 0;
-        p.dof = ZR_DOF_OFF;
-        p.antialiasing_level = std::min<int>(p.antialiasing_level, ZR_ANTIALIASING_2X);
+        p.bounce = p.reflections = 0;
+        if (p.antialiasing == ZR_ANTIALIASING_SSAA)
+            p.antialiasing = ZR_ANTIALIASING_SMAA; /* the scene at 1.5 to 3 times the lines */
     }
     const int rate = frame_rate_in_effect(o);
     if (rate >= 0 && rate < static_cast<int>(sizeof(kFrameRateValues) / sizeof(kFrameRateValues[0]))) {
@@ -643,8 +655,8 @@ void apply_hdr(void *user) {
                    kHdrModes[std::clamp(mode, 0, ZR_HDR_COUNT - 1)], static_cast<double>(paper_white));
 }
 
-/* The resolution's steps under video.steady_60, in parts of the chosen one: 1080, 900, 720 and 600 lines. */
-const double kSteadySteps[] = {1.0, 5.0 / 6.0, 2.0 / 3.0, 5.0 / 9.0};
+/* The resolution's steps under video.steady_60, in parts of the chosen one: 1080, 990, 900, 810, 720 and 600 lines. */
+const double kSteadySteps[] = {1.0, 11.0 / 12.0, 5.0 / 6.0, 3.0 / 4.0, 2.0 / 3.0, 5.0 / 9.0};
 const int kSteadyLastStep = static_cast<int>(sizeof(kSteadySteps) / sizeof(kSteadySteps[0])) - 1;
 /* Never below the lines of the console's own picture. */
 const int kSteadyLeastLines = 448;
@@ -668,6 +680,24 @@ int steady_lines(const DisplayRuntime *d, int step) {
     return lines > kSteadyLeastLines && scaled >= kSteadyLeastLines ? scaled : 0;
 }
 
+/* The part of a picture's time on the chip that is left at a step: the shadow maps and the vertices do not grow with the
+ * pixels. Measured on a Pixel 8 Pro in a battle with every effect: 15.4 ms with 1080 lines and 12.8 with 900 at the same
+ * clock; in the heavy moments, for which this is asked, more of the work is pixels. */
+double steady_part(double lines, double all) {
+    return all > 0 && lines > 0 ? 0.35 + 0.65 * (lines * lines) / (all * all) : 1.0;
+}
+/* Whether the system says that the device is hot enough to be slowed down (zp_device_state). */
+bool device_hot() {
+    char state[160];
+    if (!zp_device_state(state, sizeof(state)))
+        return false;
+    const char *heat = std::strstr(state, "heat ");
+    return heat && !std::strstr(heat, "none") && !std::strstr(heat, "light");
+}
+double steady_share(const DisplayRuntime *d, int step) {
+    return steady_part(steady_lines(d, step), steady_lines(d, 0));
+}
+
 /* Has the chosen resolution drawn, within the limit of video.steady_60. */
 void set_chosen_resolution(DisplayRuntime *d) {
     int value = zcfg_get_int(d->options.resolution);
@@ -689,9 +719,8 @@ void apply_resolution(void *user) {
     if (d->stopped || !d->options.resolution)
         return;
     d->steady_step = 0;
-    d->steady_late = d->steady_good = 0;
-    d->steady_wait = kSteadyFirstWait;
-    d->steady_trying = false;
+    d->steady_late = d->steady_good = d->steady_peak = d->steady_peak_age = 0;
+    d->steady_settle = 1.5; /* the pictures of the second in which it changes are of both kinds */
     set_chosen_resolution(d);
 }
 
@@ -800,7 +829,7 @@ DisplayRuntime *display_start(const DisplayOptions &o, ZpWindow *window, ZrConte
             if (option)
                 zcfg_on_change(option, apply_shape, d);
     if (o.steady_60)
-        for (void (*apply)(void *) : {apply_frame_rate, apply_shadows, apply_picture, apply_resolution})
+        for (void (*apply)(void *) : {apply_frame_rate, apply_vertex_stage, apply_picture, apply_resolution})
             zcfg_on_change(o.steady_60, apply, d);
     if (o.fmv_chroma_smoothing || o.fmv_deblocking) {
         if (o.fmv_chroma_smoothing)
@@ -847,35 +876,53 @@ void display_own_shader_cache() {
 }
 
 void display_steady_turn(DisplayRuntime *d, double seconds, double pictures, double graphics_ms) {
-    if (!d || d->stopped || d->step || !d->options.resolution || !steady_60(d->options) || pictures <= 0)
+    if (!d || d->stopped || d->step || !d->options.resolution || !steady_60(d->options) || pictures <= 0 ||
+        graphics_ms <= 0)
         return;
     if (d->steady_settle > 0) {
         d->steady_settle -= seconds;
         return;
     }
-    d->steady_since_up += seconds;
-    if (d->steady_trying && d->steady_since_up >= 20.0) {
-        d->steady_trying = false; /* it holds */
-        d->steady_wait = kSteadyFirstWait;
-    }
     /* Only when the chip is busy most of a picture's time: fewer lines do not help a processor that is late. The
-     * chip's clock follows its load, so the time alone would not tell. Measured on a Pixel 8 Pro: 0.86 and more of
-     * the time while heat slows the chip and the rate falls below 57, 0.75 at 57 to 59 when the processor is late. */
-    const bool chip = graphics_ms > 0.85 * 1000.0 / pictures;
-    d->steady_late = pictures < 57.0 && chip ? d->steady_late + seconds : 0;
-    d->steady_good = pictures < 58.5 && chip ? 0 : d->steady_good + seconds;
-    int step = d->steady_step;
-    if (d->steady_late >= 2.0 && step < kSteadyLastStep && steady_lines(d, step + 1) > 0) {
-        /* A step that was tried and did not hold is tried less often. */
-        if (d->steady_trying)
-            d->steady_wait = std::min(d->steady_wait * 2.0, 240.0);
-        d->steady_trying = false;
-        step++;
-    } else if (step > 0 && d->steady_good >= d->steady_wait) {
-        step--;
-        d->steady_since_up = 0;
-        d->steady_trying = true;
+     * chip's clock follows its load, so the time alone would not tell. Measured on a Pixel 8 Pro: 0.79 and more of
+     * the time in the second of an explosion, whose worst pictures the average hides, and while heat slows the chip,
+     * 0.75 at 57 to 59 pictures when the processor is late. */
+    const bool chip = graphics_ms > 0.78 * 1000.0 / pictures;
+    const double picture_ms = 1000.0 / 60.0;
+    /* Late, or so near to it that the next bit of heat makes it late. */
+    const bool late = chip && (pictures < 57.0 || graphics_ms > kSteadyFull * picture_ms);
+    d->steady_late = late ? d->steady_late + seconds : 0;
+    d->steady_good = late ? 0 : d->steady_good + seconds;
+    /* A fight is mostly light, with a heavy second whenever something blows up near the camera. The resolution has to fit
+     * the next of these as well, or each would come late: the heaviest second is remembered. Only one in which the chip
+     * was nearly full counts, for in the others its clock may have been lowered. The memory fades by itself, and the
+     * steps above are taken again one by one: the phone may have cooled. */
+    const double whole = graphics_ms / steady_share(d, d->steady_step);
+    const bool first = d->steady_peak <= 0;
+    if (first)
+        d->steady_peak = (device_hot() ? kSteadyFirstPeakHot : kSteadyFirstPeak) * steady_part(steady_lines(d, 0), 1080);
+    d->steady_peak_age += seconds;
+    if (whole >= d->steady_peak && (late || graphics_ms > 0.85 * picture_ms)) {
+        d->steady_peak = whole;
+        d->steady_peak_age = 0;
+    } else if (d->steady_peak_age > kSteadyMemory) {
+        d->steady_peak -= d->steady_peak * std::min(seconds / 90.0, 1.0);
+        d->steady_peak = std::max(d->steady_peak, 1.0);
     }
+    int fits = 0;
+    while (fits < kSteadyLastStep && steady_lines(d, fits + 1) > 0 &&
+           d->steady_peak * steady_share(d, fits) > kSteadyRoom * picture_ms)
+        fits++;
+    int step = d->steady_step;
+    if (first)
+        step = std::max(step, fits);
+    else if ((d->steady_late >= 1.0 || (late && graphics_ms > picture_ms)) && step < kSteadyLastStep &&
+             steady_lines(d, step + 1) > 0)
+        step = std::max(fits, step + 1); /* at once: each step too few would be late again */
+    else if (fits < step && ((d->steady_good >= kSteadyFitWait &&
+                              whole * steady_share(d, step - 1) < kSteadyRoom * picture_ms) ||
+                             d->steady_good >= kSteadyTrial))
+        step--; /* it fits by the present time as well, or after a long while in any case */
     if (step == d->steady_step)
         return;
     if (step > 0 && steady_lines(d, step) == 0)

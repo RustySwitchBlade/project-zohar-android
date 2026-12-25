@@ -29,7 +29,8 @@ struct Inputs {
     bool hdr_display = false;
     float hdr_peak_ratio = 1.0f;
     /* Optional zero-copy target swap: when both target_swap (*target_swap == target) and
-     * swap_scratch (*swap_scratch is a matching RGBA16F STORAGE+TARGET texture) are provided,
+     * swap_scratch (*swap_scratch is a matching RGBA16F TARGET texture, STORAGE too unless
+     * composite_draws) are provided,
      * the fused composite writes directly into *swap_scratch and swaps the two pointers. */
     ZrGpuTexture **target_swap = nullptr;
     ZrGpuTexture **swap_scratch = nullptr;
@@ -52,6 +53,10 @@ int prepare(ZrGpuDevice *gpu, State *state, bool dof, bool lens_flare, bool (*be
 bool apply(ZrGpuDevice *gpu, State *state, const Inputs &in);
 /* True while state holds any allocated GPU textures (for tests verifying clean release). */
 bool has_textures(const State *state);
+/* Whether the composite is drawn as an image pass instead of written by a compute pass. The game target and the
+ * textures it is swapped with are then made without ZR_GPU_USAGE_STORAGE: a phone's card keeps a picture compressed
+ * in memory only when no compute pass can write to it, and moving pictures is much of its work. */
+bool composite_draws();
 /* The source of a program of cinema.wgsl by its name: the shared header and the named section.
  * Empty for a name the file does not have. */
 std::string program_source(const char *name);

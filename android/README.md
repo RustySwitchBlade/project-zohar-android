@@ -65,15 +65,26 @@ adb logcat -s zohar SDL
 
 ## Compiled shaders
 
-A phone's graphics driver needs over a minute to compile the shaders of a game session. The program keeps the result in `cache/shaders/` of its folder on the shared storage (`game.vkcache` and `menus.vkcache`, a few megabytes), so only the first start takes that long. Another version of the graphics driver, or graphics settings that were not used before, compile what is missing once more. The files can be deleted at any time.
+A phone's graphics driver needs over a minute to compile the shaders of a game session. The program keeps the result in `cache/shaders/` of its folder on the shared storage (`game.vkcache` and `menus.vkcache`, a few megabytes), so only the first start takes that long. Another version of the application or of the graphics driver, or graphics settings that were not used before, compile what is missing once more. The files can be deleted at any time.
 
 The graphics library has no function for this. `base/render/gpu/zr_vk_cache.cpp` answers in its place when the library looks up the driver's functions (the linker option `--wrap=dlsym` in `base/CMakeLists.txt`), and gives the driver a pipeline cache where the library names none. A file that is damaged, or with which the program ended early twice in a row, is thrown away.
 
 ## Steady 60 fps
 
-*Steady 60 fps*, first in the Graphics settings and off by default, runs the game at 60 pictures a second and holds back what a phone cannot draw in that time: ambient occlusion, bounce light, reflections, depth of field and lens flare stay off, shadow detail stays at medium or below, smoothing at 2x and the resolution at 1080p or below. When heat makes the phone slow its graphics chip down, the resolution goes down in steps to 900, 720 and 600 lines and comes back later (`display_steady_turn` in `app/settings/display.cpp`). The player's own choices are kept and return when it is turned off.
+*Steady 60 fps*, first in the Graphics settings and off by default, runs the game at 60 pictures a second. The effects the player chose stay on; only bounce light and reflections stay off, SMAA takes the place of supersampling, and the resolution stays at 1080p or below. The resolution follows what the graphics chip can do: in steps of 1080, 990, 900, 810, 720 and 600 lines it goes down when the pictures are late or nearly so, straight to a step that also fits the heaviest moment of the last two minutes, and comes back when that has passed or the phone has cooled. With 1080p or more chosen it starts at 900, since the big attacks of a battle need that, and at 720 on a phone that is hot already (`display_steady_turn` in `app/settings/display.cpp`). At the console's own resolution, which is the default, and at 480p it stays as it is, and so it does on a phone whose graphics driver reports no times. It decides once a second from the figures of the statistics, so a run with `--stats-every 5` lets it react five times as slowly as in play: measure with `--stats-every 1`. The models take the *very fast* vertex stage where *fast* is chosen. The player's own choices are kept and return when it is turned off.
 
-Measured on a Pixel 8 Pro in Episode I at 1080p, with dynamic shadows and anti-aliasing: 59.4 to 59.8 pictures a second in the scene `cf0210`, 58.5 to 59 in a battle. With all the extra effects on and without this setting, the same scene ran at 35 to 40.
+With or without it, the program draws in ways made for phones, which look the same or nearly so (`zr_phone_way` in `base/include/zohar/zr_phone.h`). For measuring, `--env ZOHAR_PHONE_WAYS=0` turns all of them off, on a computer `ZOHAR_PHONE_WAYS=1` turns them on, and each has a switch of its own (`--env NAME=0` or `1`): `ZOHAR_MULTI_DRAW`, `ZOHAR_RUN_STEPS`, `ZOHAR_PLAIN_DRAWS`, `ZOHAR_SHADOW_WINDOW` (512, 1024, 2048 or 4096 texels, 0 for none), `ZOHAR_SHADOW_TRIM`, `ZOHAR_SHADOW_ORDER`, `ZOHAR_SHADOW_SCISSOR`, `ZOHAR_SHADOW_REACH`, `ZOHAR_SHADOW_DEPTH16`, `ZOHAR_CONTACT_SKIP`, `ZOHAR_OCC_LIGHT`, `ZOHAR_JOIN_PASSES`, `ZOHAR_COMPOSITE_DRAWS`, `ZOHAR_TONE_SHORTCUT`, `ZOHAR_NO_SCENE_DITHER`, `ZOHAR_DOF_DIV` (2 to 4), `ZOHAR_EARLY_SUBMIT` and `ZOHAR_FRAME_LATENCY` (1 to 4 pictures, 0 for the library's own). The hints to Android's scheduler (`base/infra/platform/zp_perf_hint.h`) are apart from these: `ZOHAR_PERF_HINT=0`.
+
+Measured on a Pixel 8 Pro in Episode I on December 25, 2026, at 43 °C and charging, with this setting, 1080p chosen, dynamic shadows of high quality, ambient occlusion, SMAA 4x, depth of field, lens flares, AgX and dithering, a figure for each second (`--stats-every 1`):
+
+| Run | Seconds | Mean | Slowest second |
+|---|---|---|---|
+| Battle 2.1 | 75 | 59.9 | 59 |
+| Battle 16.1 | 83 | 59.9 | 59 |
+| Battle 50.1 | 83 | 59.9 | 58 |
+| The scene `cf0210` | 36 | 59.9 | 59 |
+
+Being hot, the phone started at 720 lines and stayed there. The opening seconds of a run, in which it still loads, are not counted. Started at 900 lines instead, each battle had two to four seconds below 58, the slowest 48. The battles play themselves: `--game-arg battle=2.1,switches=1.1.0,pilot=1,kit=1,level=45`. Battle 1.1 is the tutorial, which waits at a message and says little about speed. Episodes II and III have not been measured.
 
 ## Reporting a problem
 
@@ -103,6 +114,7 @@ The play log can be switched off in the settings (Advanced, Tools, Play log).
 
 - Built and packaged: the whole program for arm64 with all three game modules (`libmain.so`, about 33 MB without debug information), SDL, the Java part and the program's files. The package is about 35 MB. The license texts are in it too (`assets/LICENSE.txt` and `assets/licenses/`).
 - Tried on a Pixel 8 Pro (Android 17, Mali-G715), which is the only phone so far: the launcher and its settings, preparing the graphics, and in Episode I the title screen, loading a save of version 0.1.1, walking in the first scene, a battle, the settings over the game, leaving a session and coming back, quitting to the launcher, and the screen that reports a problem.
+- Known problem: on a Samsung Galaxy Note 20 5G (Adreno 650) version 0.4.2-android3 [opened to an empty dark screen](https://github.com/RustySwitchBlade/project-zohar-android/issues/1). The likely cause is a fault of Qualcomm's graphics drivers, which skip the pass that finishes the menus (`resolve_layer` in `base/render/gpu/zr_gpu_styled.cpp`, a pass with nothing drawn in it). Not confirmed on such a phone, and not fixed yet.
 - Not tried yet: a long session, saving inside the game, a real gamepad, and Episodes II and III.
 - Version 0.4.2 on the emulator of the Android SDK (Android 14, graphics in software, so about one picture a second): the launcher, leaving it and coming back, preparing the graphics, Episode I's title screen and a first scene of the field, and the reports of problems.
 - Touch controls in a game session (`TouchControls.java`, `ZoharPadBridge.java`): a directional pad, two sticks, face buttons, shoulders and triggers, Select and Start, which the program sees as a gamepad, and a small Zohar at the top that opens the settings over the game (Escape). While the settings are open the pad makes way and touches act as a pointer. No L3/R3, no way to move or resize the controls yet.

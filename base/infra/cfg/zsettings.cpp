@@ -135,11 +135,8 @@ const EnableRule kEnableRules[] = {
     {"field.quick_heal_notice", "field.quick_heal", "true"},
 #if defined(__ANDROID__)
     {"video.frame_rate", "video.steady_60", "!true"},
-    {"video.occlusion", "video.steady_60", "!true"},
     {"video.bounce_light", "video.steady_60", "!true"},
     {"video.reflections", "video.steady_60", "!true"},
-    {"video.dof", "video.steady_60", "!true"},
-    {"video.lens_flare", "video.steady_60", "!true"},
 #endif
     {"video.shadow_quality", "video.shadows", "dynamic"},
     {"video.shadow_strength", "video.shadows", "dynamic"},

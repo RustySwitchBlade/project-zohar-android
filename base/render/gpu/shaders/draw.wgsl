@@ -1230,3 +1230,20 @@ fn occlusion_sample(occ_factor: texture_2d<f32>, occ_distance: texture_2d<f32>, 
 fn fs_main(in: VertexOut) -> @location(0) vec4f {
     return draw_color(in);
 }
+
+// fs_main for the draws that ask for nothing but a texture times the vertex color: no test, no fog, no levels, no
+// second layer, no factor above 1.0 (plain_fits of zr_gpu.cpp says which). The sheets of light of an attack lie over the
+// whole picture several times, and a phone pays for every option that such a pixel only looks at. The arithmetic is
+// that of layer_color, premultiplied and blend_part_keep, in their order.
+@fragment
+fn fs_plain(in: VertexOut) -> @location(0) vec4f {
+    let texel = textureSample(tex, samp, in.uv);
+    let hdr = (draw.packed0.y & 8u) != 0u;
+    let at = select(texel.a * 255.0, texel.a * 128.0, draw_textured() == 2u);
+    let m = (texel.rgb * 255.0) * (in.color.rgb * 255.0) / 128.0;
+    let rgb = select(min(m, vec3f(255.0)), max(m, vec3f(0.0)), hdr);
+    let af = in.color.a * 255.0;
+    let alpha = select(af, min(at * af / 128.0, 255.0), draw_tcc() != 0u);
+    let color = premultiplied(rgb, alpha, draw.packed0.y & 3u, draw_fix(), false, hdr);
+    return vec4f(color / 255.0, min(alpha / 128.0, 1.0));
+}
