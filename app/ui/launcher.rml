@@ -24,7 +24,7 @@
     </div>
 
     <div class="brand">
-      <span class="brand-name">Project Zohar</span>
+      <span class="brand-name" id="brand">Project Zohar</span>
       <span class="brand-version" id="version"/>
     </div>
   </div>

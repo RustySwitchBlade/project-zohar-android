@@ -1018,6 +1018,7 @@ LauncherHome *home_create(ZrGpuDevice *gpu, int width, int height, int log, bool
     document->AddEventListener(Rml::EventId::Click, h->listener);
     document->AddEventListener(Rml::EventId::Mousemove, h->listener);
     document->AddEventListener(Rml::EventId::Mousedown, h->listener);
+    set_text(document, "brand", kProgramName);
     set_text(document, "version", ZOHAR_VERSION);
     apply_scale(h, width, height);
     document->Show();

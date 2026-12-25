@@ -1,84 +1,72 @@
-# Project Zohar
+# Zohardroid
 
-> **This is an unofficial Android fork.** It adds an Android (arm64) version to [Project Zohar](https://github.com/OpokXeno/project-zohar), a PC port. The original project supports PC only, so please don't report Android problems there.
->
-> - **A very early release, and being worked on.** Expect crashes and missing parts. It is based on version 0.4.2 of the original. What works, what doesn't and how to build it: [android/README.md](android/README.md).
-> - Found a problem? Choose **Report a problem** in the app's menu, or [open an issue](https://github.com/RustySwitchBlade/project-zohar-android/issues).
-> - Early test versions of the app are under [Releases](https://github.com/RustySwitchBlade/project-zohar-android/releases).
-> - As in the original, **no game data is included**. You need your own disc, converted on a computer first.
->
-> Everything below is the original project's README and describes the PC version.
+**An unofficial Android fork of [Project Zohar](https://github.com/OpokXeno/project-zohar)**, the unofficial, fan-made PC port of the *Xenosaga* trilogy for the PlayStation 2.
 
-Project Zohar is an unofficial PC port of the decompiled code of the *Xenosaga* trilogy for the PlayStation 2.
+> **This is a very early release, and it's still being worked on.** Expect crashes, missing parts and slow spots.
 
-> **No game data is included in this repository or in any release.** You need your own legally obtained copy of the games. Project Zohar is an independent project and is not affiliated with the games' developers or publishers.
-> 
-> This project is developed with AI assistance.
+> **I'm not affiliated with the Project Zohar decompilation team in any way.** They made the PC port, and I'm just making an Android port of it. They don't make, check or support this version, so please don't send Android problems to them. [Report them here](https://github.com/RustySwitchBlade/zohardroid/issues) instead.
 
-## Features
+**No game data is included**, here or in any download. You need your own legally obtained copy of the game. Zohardroid is not affiliated with the developers or publishers of *Xenosaga* either.
 
-All enhancements are off by default, so out of the box the games look and play like the originals. Everything below can be configured from the in-game settings menu or the launcher.
+**[Download the newest version](https://github.com/RustySwitchBlade/zohardroid/releases)**
 
-### Display and graphics
-- Internal resolutions from original (`512x448`) up to `4K`.
-- Widescreen and ultrawide aspect ratios (`4:3`, `16:10`, `16:9`, `21:9`, `32:9`) with an adapted HUD and menus.
-- High frame rates (up to 240 FPS, or unlocked), updating movement, animation, cameras, and input every frame rather than interpolating from 30 FPS.
-- HDR output with configurable paper white brightness.
-- Optional visual upgrades: per-pixel lighting, dynamic shadows, ambient occlusion, screen-space reflections, bounce light, anti-aliasing, mipmaps and anisotropic filtering, and a lot more.
+## Where it stands
 
-### Gameplay and quality of life
-- In-game menu settings.
-- Periodic autosaves stored in their own slot, plus a Save Anywhere setting.
-- Quick Heal to restore the party's HP with a single button press.
-- Fast forward and an automatic battle speed multiplier.
-- Separate volume sliders for master, music, sound effects, voices, and movies, plus live audio device switching.
-- PS2 save import and export in the launcher (`.ps2`, `.mcd`, `.mc2`, `.bin` memory card images, folder memory cards, `.psu`, and `.max`).
-- Automatic PlayStation or Xbox button prompts, Keyboard, mouse, and gamepad remapping with per-game profiles, button combos, hold/toggle/turbo modes, and stick calibration.
+| | |
+| --- | --- |
+| **Episode I** | Playable on a Pixel 8 Pro: the title screen, loading a save, walking in the first scene and several battles have been tested. Long sessions and saving inside the game have not. |
+| **Episodes II and III** | Never tried on Android yet. |
+| **Phones** | Tested on a Pixel 8 Pro. A player confirmed that the app opens on a Samsung Galaxy Note 20 5G. Other phones, handhelds and real gamepads haven't been tried, so reports are welcome. |
 
-### Modding and tools
-- Built-in mod manager.
-- Replace textures with PNGs (including HD textures up to 8192px and PBR materials), 3D models with glTF, audio with WAV, movies with MKV, and text, translations, or game data tables (items, enemies, shops) with CSV files.
-- In-game debug overlay (`F1`) with a free camera (`F9`), scene and script inspectors, and render views.
+What this fork adds to the original:
 
-## Getting started
+- Touch controls, and menus made for tapping
+- *Steady 60 fps*, a setting that is off by default. It runs the game at 60 fps and, at higher resolutions such as 1080p, lowers the resolution when your phone can't keep up.
+- *Report a problem*, which fills in a bug report with your phone's details and lets you read it before anything is sent
 
-### Requirements
-- **Linux**, **Windows 10+**, or **macOS** with a GPU or integrated graphics supporting **Vulkan**, **Direct3D 12**, or **Metal**.
-- On Windows, the [Visual C++ Redistributable (x64, 2015–2022)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
-- Your own disc(s) (`.iso`, `.chd`, `.cso`, `.zso`, or folder) of the North American (NTSC-U) or Japanese (NTSC-J) release of the game you want to play (compatible undubs are supported, PAL and *Episode I Reloaded* are not).
+What doesn't work yet:
 
-### Converting your disc and playing
-1. Unpack a release archive (or build from source below) and run `zohar`.
-   - *Windows note:* Release binaries are unsigned, so Windows SmartScreen may show an "Unknown publisher" warning on first launch (click **More info** → **Run anyway**). You can verify downloads against the `.sha256` checksums attached to each release or build from source.
-2. In the launcher, select an episode, choose your disc image (or folder) when prompted, and convert it. For Episode II & III, you can convert Disc 1 and Disc 2 in any order, or start playing with Disc 1 and add Disc 2 later.
-3. Click **Play**.
+- Movies are skipped.
+- Discs can't be converted on the phone. You need a computer for that step.
+- The touch controls have no L3 or R3, and can't be moved or resized.
+- Achievements and the check for new versions are turned off.
 
-In-game shortcuts: `Escape` (or Guide, or R1 + Start) opens Settings, `Tab` (or Share/Touchpad) toggles or holds fast forward, `F11` cycles fullscreen, and `F1` toggles the debug overlay. See [From a disc to a running game](docs/guide/getting-started.md) for default keyboard controls, save paths on Windows/macOS, and troubleshooting.
+## What you need
 
-## Building from source
+- An arm64 phone or handheld with Android 10 or newer and Vulkan 1.1
+- About 8 GB of free space for Episode I
+- Your own disc: the North American or Japanese release. European (PAL) discs, *Episode I Reloaded* and Japanese budget reissues don't work.
+- A computer with [Project Zohar 0.4.2](https://github.com/OpokXeno/project-zohar/releases/tag/0.4.2) to convert the disc, and [`adb`](https://developer.android.com/tools/releases/platform-tools) to copy the result to the phone
 
-Requirements: CMake 3.25+, Ninja, Clang, and Git (Python 3 runs the automated checks). On Linux, building SDL from source requires the windowing and audio development packages listed in [docs/guide/building.md](docs/guide/building.md).
+## Installing
 
-```sh
-sh tools/build/build_ffmpeg.sh   # optional: builds FFmpeg once for movie playback
-cmake --preset dev
-cmake --build --preset dev
-ctest --preset dev
-```
+1. Download the `.apk` from [Releases](https://github.com/RustySwitchBlade/zohardroid/releases) and install it. Android asks you to allow apps from outside the Play Store. Up to version 0.4.2-android6, the app is still called Project Zohar on the phone.
+2. Open the app once, then close it. This makes its folders.
+3. On the computer, convert your disc with Project Zohar. For Episode I, the result is the folder `data/x1` in [Project Zohar's user folder](docs/guide/getting-started.md#the-user-folder).
+4. Turn on USB debugging in the phone's developer options, connect the phone by USB, and copy that folder over. The target ends with `data/`, not with `x1`:
 
-The first configure downloads the pinned third-party libraries automatically. Built binaries are placed at `build/dev/app/zohar`, `build/dev/tools/zconv`, and `build/dev/tools/zmod`.
+   ```sh
+   adb push path/to/data/x1 /sdcard/Android/data/io.github.projectzohar.android/files/data/
+   ```
 
-See [docs/guide/building.md](docs/guide/building.md) for other presets (`debug`, `release`, `asan`), Windows and macOS instructions, and building a release archive.
+5. Open the app and press **Play**. The first start takes a minute or more while it compiles the shaders. Later starts are much faster.
 
-## Documentation
+To update, install the new `.apk` over the old one. Your game data, saves and settings stay. **Uninstalling the app deletes them.**
 
-- [From a disc to a running game](docs/guide/getting-started.md): setup, supported discs, controls, and saves
-- [Running the program](docs/guide/running.md): settings, display and graphics options, input profiles, and CLI options
-- [Modding guide](docs/modding/README.md): installing mods and creating your own
-- [Building](docs/guide/building.md): build requirements, presets, platform notes, and packaging
-- [Full documentation index](docs/README.md): architecture, base layer, Episode I, II, and III technical docs, and tools
-- [CONTRIBUTING.md](CONTRIBUTING.md): contribution guidelines and legal rules
+## Found a problem?
 
-## License
+Choose **Report a problem** in the app's menu, or press and hold the app's icon if it doesn't start. You can read the whole report first. The app then opens a filled-in issue on GitHub in your browser, where you sign in (a free account is enough) and send it. You can also [open an issue](https://github.com/RustySwitchBlade/zohardroid/issues) yourself. Everyone can read what you post there, so please don't attach game files.
 
-Project Zohar is licensed under the MIT License; see [LICENSE](LICENSE). Third-party components retain their own licenses and are listed in [licenses/README.md](licenses/README.md) (FFmpeg is built as replaceable LGPL shared libraries).
+## Building it yourself
+
+[android/README.md](android/README.md) explains how to build the app, how it fits Android, and what has been measured. The guides in [docs](docs/README.md) come from the original project and describe the PC version.
+
+## Credits and license
+
+Zohardroid is a fork of [Project Zohar](https://github.com/OpokXeno/project-zohar) 0.4.2. The decompilation and the PC port are the work of the Project Zohar contributors, who had no part in the Android version. Only the Android changes were made here. If you want to play on a computer, get the original.
+
+Both are under the MIT License, see [LICENSE](LICENSE). Third-party components keep their own licenses, listed in [licenses/README.md](licenses/README.md).
+
+Like the original, this project is developed with AI assistance.
+
+This repository was called `project-zohar-android` until December 25, 2026.

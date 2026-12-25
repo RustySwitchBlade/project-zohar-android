@@ -1301,7 +1301,7 @@ void report_start_failure(const AppArgs &args, const char *key, bool language_lo
         return;
     if (!language_loaded)
         ui_apply_language_from_settings(log);
-    zp_message_box("Project Zohar", ui_text(key), true);
+    zp_message_box(kProgramName, ui_text(key), true);
 }
 
 /* ---- The program's own controls: what each does in a session ---- */
@@ -1732,7 +1732,7 @@ int app_run_session(const AppArgs &args) {
                    static_cast<double>(perf_resident_kib()) / 1024.0);
 
     ZpWindowDesc desc = {};
-    desc.title = "Project Zohar";
+    desc.title = kProgramName;
     display_window_desc(display_options, &desc);
     desc.hidden = args.hidden;
     s.window = zp_window_create(&desc);
@@ -1762,7 +1762,7 @@ int app_run_session(const AppArgs &args) {
         const std::string english = ui_gpu_failure_text(true);
         zlog_write(s.log, ZLOG_ERROR, "%s", english.c_str());
         if (!args.hidden)
-            zp_message_box("Project Zohar", ui_gpu_failure_text(false).c_str(), true);
+            zp_message_box(kProgramName, ui_gpu_failure_text(false).c_str(), true);
         return Z_EXIT_ERROR;
     }
     /* The images made from the twins' pixels look their replacements up in the mounts above, and may be

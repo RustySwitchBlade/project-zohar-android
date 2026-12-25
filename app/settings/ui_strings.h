@@ -15,6 +15,13 @@
 #include <string>
 #include <vector>
 
+/* The program's name, as the player sees it: the Android version, which other people make, has its own. */
+#ifdef __ANDROID__
+inline constexpr char kProgramName[] = "Zohardroid";
+#else
+inline constexpr char kProgramName[] = "Project Zohar";
+#endif
+
 /* Adds the program's English texts (once). */
 void ui_strings_register();
 /* The text of a key in the chosen language. */

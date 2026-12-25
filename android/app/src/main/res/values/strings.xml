@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Project Zohar</string>
+    <string name="app_name">Zohardroid</string>
     <string name="report_title">Report a problem</string>
     <string name="report_short">Report a problem</string>
     <string name="report_about">Your report opens on GitHub in your browser, where you can check it and change it before you send it. You need a free GitHub account, and everyone can read what you post there.</string>
@@ -26,7 +26,7 @@
     <string name="report_no_browser">No browser was found. Save the report to Downloads instead.</string>
     <string name="report_saved">Saved in Downloads: %1$s</string>
     <string name="report_not_saved">The report could not be saved.</string>
-    <string name="crash_title">Project Zohar closed unexpectedly</string>
+    <string name="crash_title">Zohardroid closed unexpectedly</string>
     <string name="crash_text">Would you like to report it? You will see everything before anything is sent.</string>
     <string name="crash_report">Report it</string>
     <string name="crash_not_now">Not now</string>

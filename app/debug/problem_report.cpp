@@ -1,5 +1,6 @@
 /* The log file of each start and the problem report (problem_report.h). */
 #include "problem_report.h"
+#include "ui_strings.h"
 
 #include "zohar/zdbg_content.h"
 #include "zohar/zdbg_problems.h"
@@ -102,7 +103,7 @@ void replace_folder_name(std::string &text, const std::string &name, const std::
 std::string machine_facts() {
     std::string text;
     char line[512];
-    std::snprintf(line, sizeof(line), "program: Project Zohar %s, %s build, %d-bit, compiled by %s\n", ZOHAR_VERSION,
+    std::snprintf(line, sizeof(line), "program: %s %s, %s build, %d-bit, compiled by %s\n", kProgramName, ZOHAR_VERSION,
 #ifdef NDEBUG
                   "optimised",
 #else
@@ -242,8 +243,8 @@ bool write_window_picture(const std::string &path) {
     return stbi_write_png(path.c_str(), width, height, 3, rgb.data(), width * 3) != 0;
 }
 
+/* After the line that names the program. */
 const char kReadme[] =
-    "A problem report of Project Zohar.\n"
     "\n"
     "It was written on this computer and nothing was sent anywhere. To report the problem, send this folder\n"
     "by hand (as a zip file, for example) to the people you test for, with a few words on what you did just\n"
@@ -305,7 +306,7 @@ int save_report(const char *note, bool with_state, char *result, size_t size) {
     char head[256];
     std::snprintf(head, sizeof(head), "Written on %04d-%02d-%02d at %02d:%02d:%02d, at logic frame %llu.\n", t.year,
                   t.month, t.day, t.hour, t.minute, t.second, static_cast<unsigned long long>(zrt_clock_frame_count()));
-    std::string readme = std::string(kReadme) + "\n" + head;
+    std::string readme = std::string("A problem report of ") + kProgramName + ".\n" + kReadme + "\n" + head;
     if (note && note[0])
         readme += std::string("\nThe tester's note: ") + note + "\n";
     if (with_state)

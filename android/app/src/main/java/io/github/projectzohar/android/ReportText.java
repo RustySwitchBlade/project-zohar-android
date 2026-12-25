@@ -7,7 +7,7 @@ import java.util.List;
 
 /** The text of a report, and the address that opens it as a new issue on GitHub. */
 final class ReportText {
-    static final String PROJECT = "https://github.com/RustySwitchBlade/project-zohar-android";
+    static final String PROJECT = "https://github.com/RustySwitchBlade/zohardroid";
     /** The most of an address that browsers and GitHub take safely, signing in on the way included. */
     private static final int ADDRESS_MOST = 6000;
     private static final int COMMENT_MOST = 2500;

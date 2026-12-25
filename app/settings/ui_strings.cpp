@@ -139,8 +139,13 @@ std::string ui_gpu_failure_text(bool english) {
                              : f.reason == ZR_GPU_FAIL_SHADER_COMPILER ? "gpu.reason.shader_compiler"
                                                                : "gpu.reason.no_adapter";
     const std::vector<std::string> reason_args = {f.adapter, f.backend, f.feature};
+#ifdef __ANDROID__
+    const char *const english_key = "gpu.cannot_run.touch"; /* what ui_format finds by itself */
+#else
+    const char *const english_key = "gpu.cannot_run";
+#endif
     if (english)
-        return english_format("gpu.cannot_run", {english_format(reason_key, reason_args)});
+        return english_format(english_key, {english_format(reason_key, reason_args)});
     return ui_format("gpu.cannot_run", {ui_format(reason_key, {f.adapter, f.backend, f.feature})});
 }
 

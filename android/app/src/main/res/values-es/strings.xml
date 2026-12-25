@@ -25,7 +25,7 @@
     <string name="report_no_browser">No se encontró ningún navegador. Guarda el informe en Descargas.</string>
     <string name="report_saved">Guardado en Descargas: %1$s</string>
     <string name="report_not_saved">No se pudo guardar el informe.</string>
-    <string name="crash_title">Project Zohar se cerró de forma inesperada</string>
+    <string name="crash_title">Zohardroid se cerró de forma inesperada</string>
     <string name="crash_text">¿Quieres informar del problema? Verás todo antes de que se envíe nada.</string>
     <string name="crash_report">Informar</string>
     <string name="crash_not_now">Ahora no</string>

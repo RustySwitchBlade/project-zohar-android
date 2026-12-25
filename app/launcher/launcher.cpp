@@ -2779,7 +2779,7 @@ int app_run_launcher(const AppArgs &args) {
     l.controls = program_controls_create(l.settings.input.program);
     program_controls_on(l.controls, "window_mode", switch_fullscreen, &l);
     ZpWindowDesc desc = {};
-    desc.title = "Project Zohar";
+    desc.title = kProgramName;
     desc.width = 900;
     desc.height = 600;
     /* window=WxH: another size, to see the screens in a small window. */
@@ -2801,7 +2801,7 @@ int app_run_launcher(const AppArgs &args) {
         zlog_write(l.log, ZLOG_ERROR, "%s", english.c_str());
         if (!args.hidden) {
             ui_apply_language_from_settings(l.log);
-            zp_message_box("Project Zohar", ui_gpu_failure_text(false).c_str(), true);
+            zp_message_box(kProgramName, ui_gpu_failure_text(false).c_str(), true);
         }
         return Z_EXIT_ERROR;
     }
@@ -2813,7 +2813,7 @@ int app_run_launcher(const AppArgs &args) {
     if (!l.home && !l.automatic) {
         zlog_write(l.log, ZLOG_ERROR, "the launcher's screens cannot be loaded");
         if (!args.hidden)
-            zp_message_box("Project Zohar", ui_text("launcher.no_screens"), true);
+            zp_message_box(kProgramName, ui_text("launcher.no_screens"), true);
         l.quit = true;
     }
     if (open_word(args.launcher_open, "episode", nullptr))

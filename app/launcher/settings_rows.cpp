@@ -723,7 +723,7 @@ void add_achievement_list(SettingsRows *s, std::vector<SettingsRow> *rows, int t
 }
 
 void add_licenses(SettingsRows *s, std::vector<SettingsRow> *rows) {
-    rows->push_back(named_row(SETTINGS_ROW_ITEM, "Project Zohar", SETTINGS_LINK_LICENSES));
+    rows->push_back(named_row(SETTINGS_ROW_ITEM, kProgramName, SETTINGS_LINK_LICENSES));
     rows->back().text = ZOHAR_VERSION;
     rows->back().about = ui_text("launcher.about_text");
     rows->push_back(named_row(SETTINGS_ROW_HEAD, "launcher.about_components"));
@@ -1153,7 +1153,11 @@ std::vector<SettingsRow> settings_rows_list(SettingsRows *s, int category) {
         for (const auto &game : s->games)
             add_game(s, &rows, game, true);
         rows.push_back(named_row(SETTINGS_ROW_HEAD, "launcher.about"));
+#if defined(__ANDROID__)
+        rows.push_back(named_row(SETTINGS_ROW_TEXT, "Zohardroid (Project Zohar " ZOHAR_VERSION ")"));
+#else
         rows.push_back(named_row(SETTINGS_ROW_TEXT, "Project Zohar " ZOHAR_VERSION));
+#endif
         if (!s->components.empty()) {
             rows.push_back(named_row(SETTINGS_ROW_LINK, "launcher.about_notices"));
             rows.back().page = SETTINGS_PAGE_LICENSES;

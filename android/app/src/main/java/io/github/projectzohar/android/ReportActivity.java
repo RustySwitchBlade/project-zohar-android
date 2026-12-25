@@ -210,7 +210,7 @@ public final class ReportActivity extends Activity {
         final ReportText report = report();
         final String full = report.full();
         final ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-        clipboard.setPrimaryClip(ClipData.newPlainText("Project Zohar",
+        clipboard.setPrimaryClip(ClipData.newPlainText("Zohardroid",
                 full.substring(0, Math.min(full.length(), COPY_MOST))));
         if (open(report.address()))
             Toast.makeText(this, R.string.report_copied, Toast.LENGTH_LONG).show();
@@ -228,7 +228,7 @@ public final class ReportActivity extends Activity {
 
     /** Writes the report and the whole logs to a zip file in the phone's Downloads folder. */
     private void save() {
-        final String name = "project-zohar-report-"
+        final String name = "zohardroid-report-"
                 + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date()) + ".zip";
         final ContentValues values = new ContentValues();
         values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
