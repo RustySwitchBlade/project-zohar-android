@@ -46,7 +46,7 @@ Hashes are checked last against the catalog of known variants (`kVariants`), whi
 
 Both discs of each release share the same boot program hash (`ef0908dd554e43f29c895ea49b15d22a` for North America, `b11cc3cf3490b4f54b520f1b4dfb5b2f` for Japan) and group 0 directory hash (`510139d830c904627ccfb4959d8be5b5` for North America, `41dbf9f605c2b4e3862b7a204aeedbf8` for Japan), and differ in their story group directory hash. A complete disc not named by the catalog is converted as untested, with notes listing the hashes that differ.
 
-The program label keys the save store ([saves](saves.md)). The common pack's `.manifest` records `program`, and each disc pack's `.manifest` records `boot_file` and `data_set` (`unknown` for untested data), which `x3_game_converter.data_identity` reads back. One data folder holds one program: converting a disc of another program replaces `main.zpk` and removes any disc packs that belonged to the previous program.
+The program label keys the save store ([saves](saves.md)). The common pack's `.manifest` records `program`, and each disc pack's `.manifest` records `boot_file` and `data_set` (`unknown` for untested data), which `x3_game_converter.data_identity` reads back. One data folder holds one program: converting a disc of another program replaces `main.zpk` and removes any disc packs that belonged to the previous program, at the end, when the new disc was read whole.
 
 ### A disc of another program
 
@@ -60,7 +60,7 @@ The disc's files sit in archive groups sharing Episode II's format (`zgc::Archiv
 
 Movies (`.sfd`), sound streams (`.adx`), packed event archives (`.xep`) and images (`.jpg`, `.png`) are written with `ZPK_ENTRY_RAW`, because their coding leaves nothing to gain from pack compression. Everything else is compressed at the level in `ConvertOptions` (3 by default).
 
-Each data pack gets one extra entry, `.disc0`, `.disc1` or `.disc2`, holding the directory piece of its group, plus `.manifest`. The writer keeps a journal (`zpk_writer_open_resumable`), so an interrupted conversion resumes where it stopped, reporting every file through the progress callback.
+Each data pack gets one extra entry, `.disc0`, `.disc1` or `.disc2`, holding the directory piece of its group, plus `.manifest`. The files are taken in the order they lie on the disc. The writer keeps a journal (`zpk_writer_open_resumable`), so an interrupted conversion resumes where it stopped, reporting every file through the progress callback. The common pack and the disc's own pack get their names at the end, when the whole disc has been read and, for a [packed image](../base/disc.md#images-in-packed-files), its checksum was right.
 
 ## The XC container
 

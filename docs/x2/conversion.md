@@ -16,7 +16,7 @@ The game came on two discs. Both hold the same programs and a common archive gro
 | `disc1.zpk` | 1 | Disc 1 | 1 |
 | `disc2.zpk` | 2 | Disc 2 | 2 |
 
-The tag is the disc number that the file system selects (`zfs_set_disc`). The files of the other half of the story are not found until the game changes the disc, as on the console ([files and resources](files-and-resources.md#two-discs-in-one-file-system)). `convert_disc` writes the common pack unless a complete one is there, and then the pack of the disc's story group. The identity of the common pack does not name the disc it came from, so when the second disc is converted the common pack is found complete and kept as it is.
+The tag is the disc number that the file system selects (`zfs_set_disc`). The files of the other half of the story are not found until the game changes the disc, as on the console ([files and resources](files-and-resources.md#two-discs-in-one-file-system)). `convert_disc` writes the common pack unless a complete one is there, and then the pack of the disc's story group. Both get their names at the end, when the whole disc has been read and, for a [packed image](../base/disc.md#images-in-packed-files), its checksum was right. The identity of the common pack does not name the disc it came from, so when the second disc is converted the common pack is found complete and kept as it is.
 
 ## Identification
 
@@ -44,7 +44,7 @@ The hashes come last. The boot program's hash, the story group and the hashes of
 
 Both discs have the same hash for the boot program and for group 0. They differ in the hash of the story group. A complete disc that no entry names is converted as untested, and its notes list the hashes that differ.
 
-The program of the data keys the saves ([saves](saves.md)). The common pack's manifest names it (`program`), and a disc pack's manifest names its boot file and variant (`data_set`, `unknown` for untested data), which `x2_game_converter.data_identity` reads back. The folder holds the data of one program: a disc of another program writes its own common pack in place of the one there and removes the disc packs that came from the other program, because they cannot be played with it. Two variants of one program can stand side by side: the common pack then comes from the disc converted last.
+The program of the data keys the saves ([saves](saves.md)). The common pack's manifest names it (`program`), and a disc pack's manifest names its boot file and variant (`data_set`, `unknown` for untested data), which `x2_game_converter.data_identity` reads back. The folder holds the data of one program: a disc of another program writes its own common pack in place of the one there and removes the disc packs that came from the other program, because they cannot be played with it. That happens at the end, when the new disc was read whole. Two variants of one program can stand side by side: the common pack then comes from the disc converted last.
 
 ### A disc of another program
 
@@ -58,7 +58,7 @@ The disc's files sit in archives that a directory lists with a path, a stored si
 
 Movies and sound streams (`.sfd`, `.adx`, `.afs`) are stored without compression in the pack, because their coding leaves nothing to gain. Everything else is offered to the compressor at the level in `ConvertOptions` (3 by default).
 
-Each pack gets one more entry, named `.disc0`, `.disc1` or `.disc2`, which holds the directory piece of its group. The file layer looks for these names to learn which discs have been converted. The pack writer keeps a journal, so a conversion that is stopped goes on where it stopped, and the progress callback reports every file. The render pack builder reports its progress over four passes: the texture set files, the texture files, the effect files and the models.
+Each pack gets one more entry, named `.disc0`, `.disc1` or `.disc2`, which holds the directory piece of its group. The file layer looks for these names to learn which discs have been converted. The files are taken in the order they lie on the disc. The pack writer keeps a journal, so a conversion that is stopped goes on where it stopped, and the progress callback reports every file. The render pack builder reports its progress over four passes: the texture set files, the texture files, the effect files and the models.
 
 ## The render pack
 
@@ -146,7 +146,7 @@ The editable form of a model is a glTF file ([models as glTF](../base/model-form
 
 ## Who runs the converter
 
-The launcher and `zconv convert` run the same steps (`app/conversion.h`). They ask the converter of each game whose disc it is: `x2_game_converter` claims a disc whose boot program is one of the game's releases, whatever its hashes, and says which disc it is, whether it is complete and which variant its data are. A disc that is not complete is refused with the converter's notes, unless `zconv convert` is given `--skip-checks`. Then `convert_disc` writes the packs, the program checks each pack written (the common pack is not checked again when it was kept), and the render pack is built when the one in the folder was not built from the common pack there by this converter (`render_pack_identity`, which includes the twin versions of the manifest). The render pack is made from the common pack alone, so converting the second disc leaves it as it is, and a conversion of either disc again does too.
+The launcher and `zconv convert` run the same steps (`app/conversion.h`). They ask the converter of each game whose disc it is: `x2_game_converter` claims a disc whose boot program is one of the game's releases, whatever its hashes, and says which disc it is, whether it is complete and which variant its data are. A disc that is not complete is refused with the converter's notes, unless `zconv convert` is given `--skip-checks`. Then `convert_disc` writes the packs, the program checks each pack written (the common pack is not checked again when it was kept, unless the disc's own pack was there already too: then a run before was stopped in this check, and nothing is written again), and the render pack is built when the one in the folder was not built from the common pack there by this converter (`render_pack_identity`, which includes the twin versions of the manifest). The render pack is made from the common pack alone, so converting the second disc leaves it as it is, and a conversion of either disc again does too.
 
 The launcher lists the two discs with the product codes of the release the code follows and whether each is converted, and takes either disc in one field. The game can start with the common pack, the render pack and one disc's pack. A missing disc is named in the launcher: the session mounts the packs that are there, and the game's disc check (`xglCdDiskCheck`) answers from the converted discs, so the game plays the half of the story it has and, at the change to the other disc (`GameDiskChange`), waits at the screen that asks for that disc until the player quits. The disc is then converted in the launcher and the play continues from a save.
 

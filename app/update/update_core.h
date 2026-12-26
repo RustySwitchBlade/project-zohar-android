@@ -26,7 +26,7 @@ int update_compare_versions(const std::string &a, const std::string &b);
  * any other address, such as the list of releases that GitHub shows when there is no release. */
 bool update_read_location(const std::string &location, std::string *version, std::string *page);
 
-/* The same for the Android version, which has releases of its own. They are all marked as pre-releases, which the
+/* The same for the Android version, which has releases of its own. Some of them are marked as pre-releases, which the
  * address of the latest release leaves out: so the check reads the list of the newest ones from GitHub's API. */
 #define UPDATE_ANDROID_REPOSITORY "RustySwitchBlade/zohardroid"
 #define UPDATE_ANDROID_URL "https://api.github.com/repos/" UPDATE_ANDROID_REPOSITORY "/releases?per_page=10"

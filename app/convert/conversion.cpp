@@ -10,16 +10,46 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
+#include <utility>
+
+namespace {
+
+/* Whether the name of the boot program lies behind what a quick look reads, and is not just missing. */
+bool boot_name_out_of_reach(ZdDisc *disc) {
+    ZdExtent file;
+    const int found = zd_find_file(disc, "SYSTEM.CNF", &file);
+    char first;
+    return found == Z_ERROR_RANGE ||
+           (found == Z_OK && file.size > 0 && zd_read(disc, &file, 0, &first, 1) == Z_ERROR_RANGE);
+}
+
+} // namespace
 
 DiscMatch::~DiscMatch() {
     if (disc)
         zd_close(disc);
 }
 
-void match_disc(const std::string &path, const std::vector<const ZGameConverter *> &games, DiscMatch &out) {
-    out.disc = zd_open(path.c_str(), &out.open_error);
-    if (!out.disc)
+void match_disc(const std::string &path, const std::vector<const ZGameConverter *> &games, DiscMatch &out, bool quick,
+                DiscWatch watch) {
+    out.watch = std::move(watch);
+    const ZdWatch ask = [](void *user, uint64_t done, uint64_t total) {
+        return (*static_cast<const DiscWatch *>(user))(done, total);
+    };
+    out.disc = zd_open_watched(path.c_str(), quick, out.watch ? ask : nullptr, &out.watch, &out.open_error);
+    if (!out.disc) {
+        out.packed = zd_is_packed_file(path.c_str());
         return;
+    }
+    ZdDiscInfo info;
+    zd_info(out.disc, &info);
+    if (info.partial && !info.boot_file[0] && boot_name_out_of_reach(out.disc)) { /* the long way */
+        zd_close(out.disc);
+        out.disc = nullptr;
+        match_disc(path, games, out, false, std::move(out.watch));
+        return;
+    }
+    out.partial = info.partial;
     for (size_t i = 0; i < games.size(); i++) {
         ZGameDiscIdentity identity;
         if (games[i]->identify(out.disc, &identity) == Z_OK && identity.disc >= 0) {
@@ -72,6 +102,41 @@ void render_step(const ZGameConverter *game, const std::string &folder, const Co
 
 } // namespace
 
+/* The packs of the game that no conversion has checked to the end, when there are any: the render pack is only built
+ * after that. */
+static std::vector<std::string> unchecked_packs(const std::string &folder) {
+    const std::filesystem::path path(std::u8string(folder.begin(), folder.end()));
+    std::vector<std::string> packs;
+    std::error_code ec;
+    if (std::filesystem::exists(path / "render.zpk", ec))
+        return packs;
+    for (const char *name : {"main.zpk", "disc1.zpk", "disc2.zpk"})
+        if (std::filesystem::exists(path / name, ec))
+            packs.push_back(folder + "/" + name);
+    return packs;
+}
+
+/* Checks the packs one after the other. */
+static int verify_packs(const std::vector<std::string> &packs, const ConvertControl &control, ConvertResult &result) {
+    for (size_t i = 0; i < packs.size(); i++) {
+        std::string error;
+        const int status = verify_pack(packs[i], control, error);
+        if (status != Z_OK) {
+            /* Do not leave damaged packs at their final names where pack_present() would treat them as valid
+             * converted data. A stop is no reason to convert everything again: the packs stay, and are checked before
+             * the render pack is built. */
+            std::error_code ec;
+            for (size_t j = i; status != Z_ERROR_BUSY && j < packs.size(); j++)
+                std::filesystem::remove(std::filesystem::path(std::u8string(packs[j].begin(), packs[j].end())), ec);
+            result.outcome = status == Z_ERROR_BUSY ? ConvertOutcome::RenderStopped : ConvertOutcome::NotVerified;
+            result.detail = error;
+            return status;
+        }
+        result.packs.push_back(packs[i]);
+    }
+    return Z_OK;
+}
+
 ConvertResult convert_game_disc(const DiscMatch &match, const ZGameConverter *game, const std::string &folder,
                                 const ConvertControl &control) {
     ConvertResult result;
@@ -100,27 +165,19 @@ ConvertResult convert_game_disc(const DiscMatch &match, const ZGameConverter *ga
     result.files_written = job.files_written;
     result.files_resumed = job.files_resumed;
     if (status != Z_OK) {
-        result.outcome = status == Z_ERROR_BUSY ? ConvertOutcome::Stopped : ConvertOutcome::Failed;
+        result.outcome = status == Z_ERROR_BUSY      ? ConvertOutcome::Stopped
+                         : status == Z_ERROR_CORRUPT ? ConvertOutcome::Damaged
+                                                     : ConvertOutcome::Failed;
         result.detail = job.error;
         return result;
     }
-    for (int i = 0; i < job.pack_count; i++) {
-        std::string error;
-        status = verify_pack(job.packs[i], control, error);
-        if (status != Z_OK) {
-            /* Do not leave unverified or damaged packs at their final names where pack_present()
-             * would treat them as valid converted data. */
-            std::error_code ec;
-            for (int j = i; j < job.pack_count; j++) {
-                const std::string p = job.packs[j];
-                std::filesystem::remove(std::filesystem::path(std::u8string(p.begin(), p.end())), ec);
-            }
-            result.outcome = status == Z_ERROR_BUSY ? ConvertOutcome::Stopped : ConvertOutcome::NotVerified;
-            result.detail = error;
-            return result;
-        }
-        result.packs.push_back(job.packs[i]);
-    }
+    zd_rest(match.disc); /* the rest does not need it */
+    std::vector<std::string> packs(job.packs, job.packs + job.pack_count);
+    for (const std::string &pack : unchecked_packs(folder))
+        if (std::find(packs.begin(), packs.end(), pack) == packs.end())
+            packs.push_back(pack);
+    if (verify_packs(packs, control, result) != Z_OK)
+        return result;
     /* The render pack is built from some of the game's packs. A disc whose conversion left
      * those as they were leaves the render pack current. */
     if (game->render_pack_current(folder.c_str())) {
@@ -134,7 +191,8 @@ ConvertResult convert_game_disc(const DiscMatch &match, const ZGameConverter *ga
 ConvertResult build_game_render_pack(const ZGameConverter *game, const std::string &folder,
                                      const ConvertControl &control) {
     ConvertResult result;
-    render_step(game, folder, control, result);
+    if (verify_packs(unchecked_packs(folder), control, result) == Z_OK)
+        render_step(game, folder, control, result);
     return result;
 }
 

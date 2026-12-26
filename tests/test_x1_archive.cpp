@@ -72,6 +72,11 @@ int main(int argc, char **argv) {
         ZTEST_CHECK_EQ(group.read(f[2], 0, got.data(), 100), Z_OK);
         ZTEST_CHECK(std::memcmp(got.data(), c.data(), 100) == 0);
         ZTEST_CHECK_EQ(group.read(f[2], 50, got.data(), 51), Z_ERROR_RANGE);
+        /* By their places on the disc: the same files, and never a step back. */
+        const std::vector<const x1::ArchiveFile *> placed = group.files_by_position();
+        ZTEST_CHECK_EQ(placed.size(), 3);
+        for (size_t i = 1; i < placed.size(); i++)
+            ZTEST_CHECK(placed[i - 1]->sector < placed[i]->sector);
     }
     x1::ArchiveGroup absent;
     ZTEST_CHECK_EQ(absent.open(disc, 1), Z_ERROR_NOT_FOUND);

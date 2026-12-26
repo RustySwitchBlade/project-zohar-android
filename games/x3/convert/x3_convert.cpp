@@ -172,16 +172,20 @@ XXH128_canonical_t pack_identity(const DiscIdentity &id, int group) {
     return identity;
 }
 
-int write_group(const zgc::ArchiveGroup &archive, const DiscIdentity &id, int group, const std::string &pack_path,
-                const ConvertOptions &options, ConvertReport &report, uint64_t &files_done, uint64_t &bytes_done,
-                uint64_t total_files, uint64_t total_bytes) {
+int write_group(ZdDisc *disc, const zgc::ArchiveGroup &archive, const DiscIdentity &id, int group,
+                const std::string &pack_path, const ConvertOptions &options, ConvertReport &report,
+                uint64_t &files_done, uint64_t &bytes_done, uint64_t total_files, uint64_t total_bytes,
+                ZpkWriter **written) {
     const XXH128_canonical_t identity = pack_identity(id, group);
-    if (group == 0 && pack_complete(pack_path, identity.digest)) {
-        report.common_kept = true;
+    if (pack_complete(pack_path, identity.digest)) {
+        (group == 0 ? report.common_kept : report.story_kept) = true;
+        /* Left by a disc of another program that did not come to its end. */
+        for (const char *suffix : {".part", ".journal"})
+            std::remove((pack_path + suffix).c_str());
         return Z_OK;
     }
-    ZpkWriter *writer =
-        zpk_writer_open_resumable(pack_path.c_str(), ZPK_KIND_MAIN, identity.digest, options.compression_level);
+    ZpkWriter *writer = zpk_writer_open_resumable_from(pack_path.c_str(), ZPK_KIND_MAIN, identity.digest,
+                                                       zd_image_mark(disc), options.compression_level);
     if (!writer) {
         report.error = "cannot write " + pack_path;
         return Z_ERROR_IO;
@@ -189,7 +193,8 @@ int write_group(const zgc::ArchiveGroup &archive, const DiscIdentity &id, int gr
     uint32_t tag = static_cast<uint32_t>(group);
     std::vector<uint8_t> stored;
     int result = Z_OK;
-    for (const zgc::ArchiveFile &f : archive.files()) {
+    for (const zgc::ArchiveFile *file : archive.files_by_position()) {
+        const zgc::ArchiveFile &f = *file;
         files_done++;
         bytes_done += f.stored_size;
         if (zpk_writer_has(writer, f.path.c_str(), tag)) {
@@ -225,13 +230,13 @@ int write_group(const zgc::ArchiveGroup &archive, const DiscIdentity &id, int gr
                 result = zpk_writer_append(writer, stored.data(), n);
             at += n;
         }
-        int end = zpk_writer_end(writer);
+        /* A file that was not read whole is not ended: it would count as complete. */
         if (result == Z_OK)
-            result = end;
+            result = zpk_writer_end(writer);
         if (result != Z_OK) {
-            zpk_writer_suspend(writer);
+            zgc::leave_disc_pack(writer, result);
             report.error = "cannot convert " + f.path;
-            return result; /* the journal keeps what was complete */
+            return result;
         }
         report.bytes_out += f.stored_size;
         report.files_written++;
@@ -260,10 +265,8 @@ int write_group(const zgc::ArchiveGroup &archive, const DiscIdentity &id, int gr
             return result;
         }
     }
-    result = zpk_writer_finish(writer);
-    if (result != Z_OK)
-        report.error = "cannot finish " + pack_path;
-    return result;
+    *written = writer;
+    return Z_OK;
 }
 
 } // namespace
@@ -318,13 +321,18 @@ int identify(ZdDisc *disc, DiscIdentity &out, const Variant *catalog, size_t cou
      * of the disc the boot program names, and the files the code needs are in the common group. */
     zgc::ArchiveGroup common, story;
     result = open_group(disc, 0, common);
+    if (result == Z_ERROR_BUSY) /* stopped (ZdWatch) */
+        return result;
     if (result != Z_OK)
         out.missing += "archive group 00 cannot be read (" +
                        (result == Z_ERROR_NOT_FOUND ? std::string("not on the disc")
                                                     : "damaged, error " + std::to_string(result)) +
                        ")\n";
     for (int group = 1; group <= 2 && out.story_group == 0; group++) {
-        if (open_group(disc, group, story) == Z_OK)
+        const int opened = open_group(disc, group, story);
+        if (opened == Z_ERROR_BUSY)
+            return opened;
+        if (opened == Z_OK)
             out.story_group = group;
     }
     if (out.story_group == 0)
@@ -400,8 +408,50 @@ int convert_disc(ZdDisc *disc, const ConvertOptions &options, ConvertReport &rep
         return Z_ERROR_FORMAT;
     if ((result = open_group(disc, 0, common)) != Z_OK || (result = open_group(disc, id.story_group, story)) != Z_OK)
         return result;
+    uint64_t total_files = common.files().size() + story.files().size(), total_bytes = 0;
+    for (const zgc::ArchiveFile &f : common.files())
+        total_bytes += f.stored_size;
+    for (const zgc::ArchiveFile &f : story.files())
+        total_bytes += f.stored_size;
+    report.common_pack_path = options.output_dir + "/" + pack_name(0);
+    report.story_pack_path = options.output_dir + "/" + pack_name(id.story_group);
+    uint64_t files_done = 0, bytes_done = 0;
+    /* Both packs get their names at the end, when the disc was read whole: a damaged packed image is only known then,
+     * and nothing of it may stay. */
+    ZpkWriter *common_writer = nullptr, *story_writer = nullptr;
+    result = write_group(disc, common, id, 0, report.common_pack_path, options, report, files_done, bytes_done,
+                         total_files, total_bytes, &common_writer);
+    if (result != Z_OK)
+        return result;
+    if (report.common_kept) {
+        files_done = common.files().size();
+        bytes_done = 0;
+        for (const zgc::ArchiveFile &f : common.files())
+            bytes_done += f.stored_size;
+    }
+    result = write_group(disc, story, id, id.story_group, report.story_pack_path, options, report, files_done,
+                         bytes_done, total_files, total_bytes, &story_writer);
+    if (result != Z_OK) {
+        if (common_writer)
+            zgc::leave_disc_pack(common_writer, result);
+        return result;
+    }
+    if (!common_writer && !story_writer)
+        return Z_OK;
+    result = zgc::check_whole_disc(disc, report.error);
+    if (result == Z_OK && common_writer) {
+        result = zgc::finish_disc_pack(common_writer, report.common_pack_path, report.error);
+        common_writer = nullptr;
+    }
+    if (result != Z_OK) {
+        if (common_writer)
+            zgc::leave_disc_pack(common_writer, result);
+        if (story_writer)
+            zgc::leave_disc_pack(story_writer, result);
+        return result;
+    }
     /* The folder holds the data of one program. The packs of the discs of another program cannot be
-     * played with the common pack of this one, which replaces theirs, so they are removed. */
+     * played with the common pack of this one, which has taken the place of theirs, so they are removed. */
     const std::string program = id.release ? id.release->program : "";
     for (int group = 1; group <= 2; group++) {
         const std::string path = options.output_dir + "/" + pack_name(group);
@@ -412,26 +462,7 @@ int convert_disc(ZdDisc *disc, const ConvertOptions &options, ConvertReport &rep
                        pack_program(manifest).c_str());
         }
     }
-    uint64_t total_files = common.files().size() + story.files().size(), total_bytes = 0;
-    for (const zgc::ArchiveFile &f : common.files())
-        total_bytes += f.stored_size;
-    for (const zgc::ArchiveFile &f : story.files())
-        total_bytes += f.stored_size;
-    report.common_pack_path = options.output_dir + "/" + pack_name(0);
-    report.story_pack_path = options.output_dir + "/" + pack_name(id.story_group);
-    uint64_t files_done = 0, bytes_done = 0;
-    result = write_group(common, id, 0, report.common_pack_path, options, report, files_done, bytes_done, total_files,
-                         total_bytes);
-    if (result != Z_OK)
-        return result;
-    if (report.common_kept) {
-        files_done = common.files().size();
-        bytes_done = 0;
-        for (const zgc::ArchiveFile &f : common.files())
-            bytes_done += f.stored_size;
-    }
-    return write_group(story, id, id.story_group, report.story_pack_path, options, report, files_done, bytes_done,
-                       total_files, total_bytes);
+    return story_writer ? zgc::finish_disc_pack(story_writer, report.story_pack_path, report.error) : Z_OK;
 }
 
 namespace {
@@ -1608,7 +1639,8 @@ int game_convert_disc(ZdDisc *disc, ZGameConvertJob *job) {
         copy_text(job->error, sizeof(job->error), report.error);
         return result;
     }
-    if (!report.common_kept)
+    /* A disc that is converted again, because its check was stopped, is checked whole. */
+    if (!report.common_kept || report.story_kept)
         copy_text(job->packs[job->pack_count++], sizeof(job->packs[0]), report.common_pack_path);
     copy_text(job->packs[job->pack_count++], sizeof(job->packs[0]), report.story_pack_path);
     return result;
@@ -1620,8 +1652,10 @@ uint64_t game_bytes_done(ZdDisc *disc, const char *folder) {
         return 0;
     const std::string common = std::string(folder) + "/" + pack_name(0);
     const bool kept = pack_complete(common, pack_identity(id, 0).digest);
+    const std::string story = std::string(folder) + "/" + pack_name(id.story_group);
+    const bool story_kept = pack_complete(story, pack_identity(id, id.story_group).digest);
     return zgc::pack_file_bytes(kept ? common : common + ".part") +
-           zgc::pack_file_bytes(std::string(folder) + "/" + pack_name(id.story_group) + ".part");
+           zgc::pack_file_bytes(story_kept ? story : story + ".part");
 }
 
 int game_build_render_pack(ZGameConvertJob *job) {

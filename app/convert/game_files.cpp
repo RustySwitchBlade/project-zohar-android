@@ -65,6 +65,19 @@ uint64_t game_files_bytes(const ZGameModule *game, const std::string &folder) {
     return bytes;
 }
 
+uint64_t game_files_reused(const ZGameModule *game, const std::string &folder, int disc, bool same_program) {
+    const auto bytes = [&folder](const std::string &name) { return file_bytes(to_path(folder) / name); };
+    const std::string common = game->main_pack;
+    if (game->disc_count == 1)
+        return bytes(common + ".part");
+    uint64_t reused = bytes(common + ".part") + (same_program ? bytes(common) : 0);
+    if (disc >= 0 && disc < game->disc_count && game->discs[disc].pack) {
+        const std::string own = game->discs[disc].pack;
+        reused += bytes(own + ".part") + (same_program ? bytes(own) : 0);
+    }
+    return reused;
+}
+
 bool game_files_remove(const ZGameModule *game, const std::string &folder, std::string &failed) {
     for (const std::string &name : game_pack_names(game)) {
         for (const char *suffix : kSuffixes) {

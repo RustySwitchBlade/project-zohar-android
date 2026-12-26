@@ -82,6 +82,7 @@ struct ConvertReport {
      * file whose data end early (zgc::arx_expand) is expanded with zeros past its end. */
     std::vector<std::string> notes;
     bool common_kept = false;    /* main.zpk was there already and was left as it is */
+    bool story_kept = false;     /* and the pack of this disc */
     std::string common_pack_path, story_pack_path;
     std::string error;
 };

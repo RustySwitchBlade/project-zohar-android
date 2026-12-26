@@ -90,6 +90,9 @@ int ArchiveGroup::open(ZdDisc *disc, int group, ArchiveNames names, const char *
             break;
         if (found->extent.size % ZD_SECTOR_SIZE != 0)
             return Z_ERROR_CORRUPT;
+        /* An image that was not copied whole ends before the files that its directory names. */
+        if (info.sector_count != 0 && found->extent.location + found->extent.size / ZD_SECTOR_SIZE > info.sector_count)
+            return Z_ERROR_CORRUPT;
         pieces_.push_back({found->extent, sector});
         sector += found->extent.size / ZD_SECTOR_SIZE;
     }
@@ -108,7 +111,12 @@ int ArchiveGroup::open(ZdDisc *disc, int group, ArchiveNames names, const char *
     result = read_bytes(0, directory.data(), directory.size());
     if (result != Z_OK)
         return result;
-    return parse_directory(directory);
+    result = parse_directory(directory);
+    for (const ArchiveFile &f : files_) /* so does a piece that was copied out of the disc in part */
+        if (result == Z_OK &&
+            f.sector + (static_cast<uint64_t>(f.stored_size) + ZD_SECTOR_SIZE - 1) / ZD_SECTOR_SIZE > total_sectors_)
+            result = Z_ERROR_CORRUPT;
+    return result;
 }
 
 namespace {
@@ -249,6 +257,16 @@ int ArchiveGroup::read_bytes(uint64_t position, void *out, size_t size) const {
     return Z_OK;
 }
 
+std::vector<const ArchiveFile *> ArchiveGroup::files_by_position() const {
+    std::vector<const ArchiveFile *> files;
+    files.reserve(files_.size());
+    for (const ArchiveFile &f : files_)
+        files.push_back(&f);
+    std::stable_sort(files.begin(), files.end(),
+                     [](const ArchiveFile *a, const ArchiveFile *b) { return a->sector < b->sector; });
+    return files;
+}
+
 int ArchiveGroup::read(const ArchiveFile &file, uint64_t offset, void *out, size_t size) const {
     if (offset > file.stored_size || size > file.stored_size - offset)
         return Z_ERROR_RANGE;
@@ -269,6 +287,29 @@ int ArchiveGroup::directory_hash(uint8_t out[16]) const {
     XXH128_canonicalFromHash(&canonical, XXH3_128bits(directory.data(), directory.size()));
     std::memcpy(out, canonical.digest, 16);
     return Z_OK;
+}
+
+void leave_disc_pack(ZpkWriter *writer, int result) {
+    if (result == Z_ERROR_CORRUPT)
+        zpk_writer_abort(writer);
+    else
+        zpk_writer_suspend(writer);
+}
+
+int check_whole_disc(ZdDisc *disc, std::string &error) {
+    const int result = zd_check(disc);
+    if (result != Z_OK)
+        error = result == Z_ERROR_BUSY      ? "interrupted"
+                : result == Z_ERROR_CORRUPT ? "the checksum of the disc image is wrong"
+                                            : "the rest of the disc image cannot be read";
+    return result;
+}
+
+int finish_disc_pack(ZpkWriter *writer, const std::string &pack_path, std::string &error) {
+    const int result = zpk_writer_finish(writer);
+    if (result != Z_OK)
+        error = "cannot finish " + pack_path;
+    return result;
 }
 
 } // namespace zgc

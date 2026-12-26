@@ -31,6 +31,7 @@ namespace {
 
 const uint32_t kMagic = 0x314B505Au; /* "ZPK1" */
 const size_t kHeaderSize = 64;
+const size_t kIdentityAt = 40; /* in the header */
 const size_t kRecordSize = 64;
 const size_t kChunkRecordSize = 12;
 const uint32_t kChunkRawBit = 0x80000000u;
@@ -232,12 +233,36 @@ static uint64_t journal_load(const std::string &journal_path, std::vector<Writer
     return end_of_data;
 }
 
+/* Where a part file says what its entries were taken from. In a finished pack it is zero. */
+static const size_t kSourceAt = kIdentityAt + 16;
+static_assert(kSourceAt + 8 == kHeaderSize);
+
+static ZpkWriter *writer_create(const char *path, uint32_t kind, const uint8_t identity[16], uint64_t source,
+                                int compression_level);
+
 ZpkWriter *zpk_writer_open_resumable(const char *path, uint32_t kind, const uint8_t identity[16],
                                      int compression_level) {
+    return zpk_writer_open_resumable_from(path, kind, identity, 0, compression_level);
+}
+
+ZpkWriter *zpk_writer_open_resumable_from(const char *path, uint32_t kind, const uint8_t identity[16], uint64_t source,
+                                          int compression_level) {
     std::string part = std::string(path) + ".part", journal_path = std::string(path) + ".journal";
     std::vector<WriterEntry> entries;
     uint64_t resume_at = journal_load(journal_path, entries);
     std::FILE *existing = entries.empty() ? nullptr : std::fopen(part.c_str(), "rb+");
+    /* What another disc left is not continued: its files have the same names, with other contents. Nor what another
+     * copy of this one left, which can have been damaged. A part that has the header of a finished pack came from a
+     * whole image: only its name is missing. */
+    uint8_t left[kHeaderSize] = {};
+    if (existing && identity &&
+        (std::fread(left, 1, kHeaderSize, existing) != kHeaderSize ||
+         std::memcmp(left + kIdentityAt, identity, 16) != 0 ||
+         (get_u32(left) != kMagic && get_u64(left + kSourceAt) != source))) {
+        std::fclose(existing);
+        existing = nullptr;
+        entries.clear();
+    }
     ZpkWriter *w;
     if (existing) {
         /* Continue: keep the entries the journal vouches for and write after them. */
@@ -277,7 +302,7 @@ ZpkWriter *zpk_writer_open_resumable(const char *path, uint32_t kind, const uint
                 w->failed = true;
         }
     } else {
-        w = zpk_writer_create(part.c_str(), kind, identity, compression_level);
+        w = writer_create(part.c_str(), kind, identity, source, compression_level);
         if (!w)
             return nullptr;
         w->journal = std::fopen(journal_path.c_str(), "wb");
@@ -297,6 +322,11 @@ uint64_t zpk_writer_entry_count(const ZpkWriter *w) {
 }
 
 ZpkWriter *zpk_writer_create(const char *path, uint32_t kind, const uint8_t identity[16], int compression_level) {
+    return writer_create(path, kind, identity, 0, compression_level);
+}
+
+static ZpkWriter *writer_create(const char *path, uint32_t kind, const uint8_t identity[16], uint64_t source,
+                                int compression_level) {
     std::FILE *file = std::fopen(path, "wb");
     /* A pack that another user put there can be replaced, although not written to: on Android the packs copied from a
      * computer belong to the shell. */
@@ -314,7 +344,10 @@ ZpkWriter *zpk_writer_create(const char *path, uint32_t kind, const uint8_t iden
     w->hash_state = XXH3_createState();
     w->cctx = ZSTD_createCCtx();
     w->pending.reserve(ZPK_CHUNK_SIZE);
+    /* No header yet, so that nothing takes this for a pack, but whose it is. */
     uint8_t header[kHeaderSize] = {};
+    std::memcpy(header + kIdentityAt, w->identity, 16);
+    put_u64(header + kSourceAt, source);
     if (std::fwrite(header, 1, kHeaderSize, file) != kHeaderSize)
         w->failed = true;
     return w;
@@ -369,8 +402,7 @@ int zpk_writer_add(ZpkWriter *w, const char *key, const void *data, size_t size,
     int result = zpk_writer_begin(w, key, tag, flags);
     if (result == Z_OK)
         result = zpk_writer_append(w, data, size);
-    int end = zpk_writer_end(w);
-    return result != Z_OK ? result : end;
+    return result == Z_OK ? zpk_writer_end(w) : result; /* an entry that was not written whole is not ended */
 }
 
 static void writer_free(ZpkWriter *w) {
@@ -393,7 +425,10 @@ void zpk_writer_abort(ZpkWriter *w) {
 }
 
 void zpk_writer_suspend(ZpkWriter *w) {
-    journal_flush(w);
+    /* After a write that failed (the drive is full) the end of the entries before it can be lost too. Those that the
+     * journal does not hold yet are written again by the next run. */
+    if (!std::ferror(w->file))
+        journal_flush(w);
     writer_free(w);
 }
 
@@ -465,7 +500,7 @@ int zpk_writer_finish(ZpkWriter *w) {
     put_u64(header + 16, index_offset);
     put_u64(header + 24, packed_size);
     put_u64(header + 32, w->entries.size());
-    std::memcpy(header + 40, w->identity, 16);
+    std::memcpy(header + kIdentityAt, w->identity, 16);
     ok = ok && std::fseek(w->file, 0, SEEK_SET) == 0 && std::fwrite(header, 1, kHeaderSize, w->file) == kHeaderSize;
     ok = ok && std::fflush(w->file) == 0;
     /* A resumed run may have left bytes of the interrupted entry after the index. */
@@ -483,7 +518,9 @@ int zpk_writer_finish(ZpkWriter *w) {
     std::string part = w->path, final_path = w->final_path;
     writer_free(w);
     if (!final_path.empty()) {
-        std::remove(final_path.c_str());
+#ifdef _WIN32
+        std::remove(final_path.c_str()); /* the others replace it in one step */
+#endif
         if (std::rename(part.c_str(), final_path.c_str()) != 0)
             return Z_ERROR_IO;
         std::remove((final_path + ".journal").c_str());
@@ -608,7 +645,7 @@ ZpkPack *zpk_open(const char *path, int *error) {
     uint64_t index_offset = get_u64(header + 16);
     uint64_t index_size = get_u64(header + 24);
     pack->entry_count = get_u64(header + 32);
-    std::memcpy(pack->identity, header + 40, 16);
+    std::memcpy(pack->identity, header + kIdentityAt, 16);
     if (index_offset > pack->size || index_size > pack->size - index_offset || index_size > (1ull << 31))
         return fail(Z_ERROR_CORRUPT);
     std::vector<uint8_t> packed_index(static_cast<size_t>(index_size));

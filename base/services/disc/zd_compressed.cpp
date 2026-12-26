@@ -131,8 +131,10 @@ class ChdImage final : public SectorSource {
             uint64_t number = offset / hunk_bytes;
             if (number != cached_hunk) {
                 cached_hunk = UINT64_MAX;
-                if (chd_read(chd, static_cast<uint32_t>(number), hunk.data()) != CHDERR_NONE)
-                    return Z_ERROR_CORRUPT;
+                /* A drive that is gone is told from damage: what was converted so far is good then. */
+                const chd_error result = chd_read(chd, static_cast<uint32_t>(number), hunk.data());
+                if (result != CHDERR_NONE)
+                    return result == CHDERR_READ_ERROR ? Z_ERROR_IO : Z_ERROR_CORRUPT;
                 cached_hunk = number;
             }
             size_t in_hunk = static_cast<size_t>(offset % hunk_bytes);

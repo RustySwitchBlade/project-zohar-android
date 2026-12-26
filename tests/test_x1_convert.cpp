@@ -1,4 +1,6 @@
 /* The packed file coder, the resumable pack writer and a whole conversion of a synthetic disc. */
+#include "../base/services/disc/zd_internal.h"
+#include "packed_files.h"
 #include "synthetic_iso.h"
 #include "conversion.h"
 #include "engine/zgc_arx.h"
@@ -6,10 +8,15 @@
 #include "zohar/zfs.h"
 #include "ztest.h"
 
+#include <algorithm>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 static void write_file(const std::filesystem::path &path, const std::vector<uint8_t> &data) {
     std::ofstream out(path, std::ios::binary);
@@ -173,6 +180,103 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* What was begun with one disc is not continued with another, whose files have the same names. */
+    {
+        const std::string path = (dir / "other.zpk").string();
+        const std::vector<uint8_t> a = synthetic_iso::pattern(60000, 1), b = synthetic_iso::pattern(60000, 2);
+        const uint8_t first[16] = {1}, second[16] = {2};
+        for (const uint8_t *disc : {first, first, second}) {
+            ZpkWriter *w = zpk_writer_open_resumable(path.c_str(), ZPK_KIND_MAIN, disc, 3);
+            ZTEST_CHECK(w != nullptr);
+            static int run = 0;
+            ZTEST_CHECK_EQ(zpk_writer_has(w, "a", 0), run++ == 1);
+            if (!zpk_writer_has(w, "a", 0))
+                ZTEST_CHECK_EQ(zpk_writer_add(w, "a", disc == first ? a.data() : b.data(), a.size(), 0, 0), Z_OK);
+            zpk_writer_suspend(w);
+        }
+        ZpkWriter *w = zpk_writer_open_resumable(path.c_str(), ZPK_KIND_MAIN, second, 3);
+        ZTEST_CHECK(zpk_writer_has(w, "a", 0));
+        ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_OK);
+        int error = 0;
+        ZpkPack *pack = zpk_open(path.c_str(), &error);
+        ZTEST_CHECK(pack != nullptr);
+        if (pack) {
+            std::vector<uint8_t> got(b.size());
+            ZTEST_CHECK_EQ(zpk_read(pack, 0, 0, got.data(), got.size()), Z_OK);
+            ZTEST_CHECK(got == b);
+            zpk_close(pack);
+        }
+    }
+
+    /* Nor with another copy of the same disc. What told them apart is not in the finished pack. */
+    {
+        const std::string path = (dir / "copies.zpk").string();
+        const std::vector<uint8_t> a = synthetic_iso::pattern(60000, 1);
+        const uint8_t disc[16] = {1};
+        const uint64_t sources[] = {7, 7, 0, 0, 9};
+        const bool continued[] = {false, true, false, true, false};
+        for (int i = 0; i < 5; i++) {
+            ZpkWriter *w = zpk_writer_open_resumable_from(path.c_str(), ZPK_KIND_MAIN, disc, sources[i], 3);
+            ZTEST_CHECK(w != nullptr);
+            ZTEST_CHECK_EQ(zpk_writer_has(w, "a", 0), continued[i]);
+            if (!zpk_writer_has(w, "a", 0))
+                ZTEST_CHECK_EQ(zpk_writer_add(w, "a", a.data(), a.size(), 0, 0), Z_OK);
+            if (i < 4)
+                zpk_writer_suspend(w);
+            else
+                ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_OK);
+        }
+        std::ifstream pack(path, std::ios::binary);
+        char header[64] = {};
+        pack.read(header, sizeof(header));
+        ZTEST_CHECK(std::all_of(header + 56, header + 64, [](char c) { return c == 0; }));
+        pack.close();
+        /* Finished, but without its name: it goes on. */
+        ZpkWriter *w = zpk_writer_open_resumable_from((path + "2").c_str(), ZPK_KIND_MAIN, disc, 7, 3);
+        ZTEST_CHECK_EQ(zpk_writer_add(w, "a", a.data(), a.size(), 0, 0), Z_OK);
+        zpk_writer_suspend(w);
+        std::filesystem::rename(path, path + "2.part");
+        w = zpk_writer_open_resumable_from((path + "2").c_str(), ZPK_KIND_MAIN, disc, 7, 3);
+        ZTEST_CHECK(zpk_writer_has(w, "a", 0));
+        ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_OK);
+    }
+
+#if defined(__linux__)
+    /* A drive that is full: the end of the file written before is lost with the one that does not fit, so it does not
+     * count as complete either. */
+    {
+        const std::string path = (dir / "full.zpk").string();
+        const std::vector<uint8_t> a = synthetic_iso::pattern(60000, 1), b = synthetic_iso::pattern(60000, 2);
+        std::signal(SIGXFSZ, SIG_IGN);
+        rlimit before = {};
+        getrlimit(RLIMIT_FSIZE, &before);
+        rlimit small = before;
+        small.rlim_cur = 58000;
+        ZpkWriter *w = zpk_writer_open_resumable(path.c_str(), ZPK_KIND_MAIN, nullptr, 3);
+        setrlimit(RLIMIT_FSIZE, &small);
+        int result = zpk_writer_add(w, "a", a.data(), a.size(), 0, ZPK_ENTRY_RAW);
+        if (result == Z_OK)
+            result = zpk_writer_add(w, "b", b.data(), b.size(), 0, ZPK_ENTRY_RAW);
+        ZTEST_CHECK_EQ(result, Z_ERROR_IO);
+        zpk_writer_suspend(w);
+        setrlimit(RLIMIT_FSIZE, &before);
+        w = zpk_writer_open_resumable(path.c_str(), ZPK_KIND_MAIN, nullptr, 3);
+        for (const char *key : {"a", "b"})
+            if (!zpk_writer_has(w, key, 0))
+                ZTEST_CHECK_EQ(zpk_writer_add(w, key, (*key == 'a' ? a : b).data(), 60000, 0, ZPK_ENTRY_RAW), Z_OK);
+        ZTEST_CHECK_EQ(zpk_writer_finish(w), Z_OK);
+        int error = 0;
+        ZpkPack *pack = zpk_open(path.c_str(), &error);
+        ZTEST_CHECK(pack != nullptr);
+        if (pack) {
+            ZTEST_CHECK_EQ(zpk_entry_count(pack), 2);
+            for (uint64_t i = 0; i < zpk_entry_count(pack); i++)
+                ZTEST_CHECK_EQ(zpk_verify_entry(pack, i), Z_OK);
+            zpk_close(pack);
+        }
+    }
+#endif
+
     /* ---- A whole conversion of a synthetic disc, interrupted and resumed ---- */
     std::string cnf = "BOOT2 = cdrom0:\\TEST_000.01;1\r\n";
     write_file(dir / "disc" / "SYSTEM.CNF", std::vector<uint8_t>(cnf.begin(), cnf.end()));
@@ -264,6 +368,83 @@ int main(int argc, char **argv) {
             bytes[i] ^= 0xFF;
         write_file(dir / "out" / "damaged.zpk", bytes);
         ZTEST_CHECK(verify_pack((dir / "out" / "damaged.zpk").string(), ConvertControl{}, verify_error) != Z_OK);
+    }
+
+    /* ---- The same disc as an image of two layers in a packed file ---- */
+    {
+        std::vector<uint8_t> image = packed_files::two_layer_image(dir / "disc", '2');
+
+        /* As little memory as makes the reads wait in the middle of files. */
+        zd::PackedSizes sizes;
+        sizes.ahead = 24 << 10;
+        sizes.back = 6 << 10;
+        sizes.piece = 4 << 10;
+        sizes.start = 17 * 2048;
+        sizes.keep = 8 << 10; /* not the movie's piece of the archive, which is hundreds of megabytes on a real disc */
+        zd::packed_sizes(sizes);
+        const std::vector<std::string> expected = packed_files::pack_entries(report.pack_path);
+        ZTEST_CHECK_EQ(expected.size(), 6);
+        const std::vector<packed_files::Item> files = {{"Disc.iso", image}};
+        const std::string path = (dir / "disc.packed").string();
+        options.output_dir = (dir / "out packed").string();
+        options.progress = nullptr;
+        std::filesystem::create_directories(options.output_dir);
+        const auto out_file = [&](const char *name) {
+            return std::filesystem::exists(std::filesystem::path(options.output_dir) / name);
+        };
+        for (const std::vector<uint8_t> &good :
+             {packed_files::make_7z(files, {0x21}, {0}, packed_files::plain_lzma2(files)),
+              packed_files::make_zip(files, 8)}) {
+            /* Damaged in the movie, which the checksum shows, or a part that cannot be unpacked: nothing is left. */
+            std::vector<uint8_t> bad = good;
+            bad[bad.size() / 2] ^= 1;
+            write_file(path, bad);
+            ZdDisc *packed = zd_open(path.c_str(), &error);
+            if (packed) {
+                report = {};
+                ZTEST_CHECK(x1::convert_main_pack(packed, options, report) != Z_OK);
+                zd_close(packed);
+            }
+            ZTEST_CHECK(!out_file("main.zpk") && !out_file("main.zpk.part") && !out_file("main.zpk.journal"));
+
+            /* Stopped at one moment after another, in the middle of files too, and each time continued. */
+            write_file(path, good);
+            struct Patience {
+                int left;
+            };
+            const ZdWatch wait = [](void *user, uint64_t, uint64_t) {
+                return static_cast<Patience *>(user)->left-- > 0;
+            };
+            int result = Z_ERROR_BUSY, stops = 0;
+            for (int run = 0; result == Z_ERROR_BUSY && run < 3000; run += 3) {
+                Patience patience = {run};
+                packed = zd_open_watched(path.c_str(), false, wait, &patience, &error);
+                result = error;
+                if (packed) {
+                    report = {};
+                    result = x1::convert_main_pack(packed, options, report);
+                    zd_close(packed);
+                }
+                stops += result == Z_ERROR_BUSY;
+                ZTEST_CHECK(result == Z_OK || (result == Z_ERROR_BUSY && !out_file("main.zpk")));
+            }
+            ZTEST_CHECK_EQ(result, Z_OK);
+            ZTEST_CHECK(stops > 20);
+            ZTEST_CHECK(packed_files::pack_entries(report.pack_path) == expected);
+            std::filesystem::remove(report.pack_path);
+        }
+        zd::packed_sizes({});
+
+        /* An image that was not copied whole is not complete, though its directory names every file. */
+        image.resize(image.size() - 3 * 2048);
+        write_file(dir / "cut.iso", image);
+        ZdDisc *cut = zd_open((dir / "cut.iso").string().c_str(), &error);
+        ZTEST_CHECK(cut != nullptr);
+        if (cut) {
+            ZTEST_CHECK_EQ(x1::identify(cut, id), Z_OK);
+            ZTEST_CHECK(id.missing.find("archive group 20 cannot be read") != std::string::npos);
+            zd_close(cut);
+        }
     }
     std::filesystem::remove_all(dir);
     ZTEST_END();

@@ -163,13 +163,16 @@ struct SetupPick {
  * running is false. */
 struct SetupCheck {
     std::thread thread;
-    std::atomic<bool> running{false};
+    std::atomic<bool> running{false}, cancel{false}; /* cancel: the player went back, or the launcher ends */
     bool started = false; /* running, or its results not taken yet */
     size_t game = 0;
     bool any_game = false; /* chosen for a launcher that ended meanwhile: the disc tells which game it is for */
     std::string path;
     bool readable = false;
-    int owner = -1; /* the game the disc is of, -1 for none */
+    bool packed = false; /* not readable: a packed file (DiscMatch.packed) */
+    int open_error = Z_OK;
+    uint64_t partial = 0; /* the size of a packed image of which only the beginning was read (DiscMatch.partial) */
+    int owner = -1;       /* the game the disc is of, -1 for none */
     ZGameDiscIdentity identity = {};
 };
 /* Setting a game up from the main screen: the discs chosen for each game, by its index in
@@ -181,6 +184,7 @@ struct SetupScreen {
     size_t game = 0;                              /* for this game */
     std::string message;                          /* what went wrong in the last step, or a warning */
     std::string good; /* the last message that says something went well: shown as such while it is the message */
+    std::string notice;                           /* what the discs converted one after the other had to say */
     bool converting = false;                      /* a conversion started here has not been reported */
     size_t converting_game = 0;
     SetupView view = SETUP_VIEW_STEP;
@@ -437,14 +441,30 @@ void art_stop(Launcher *l) {
         l->art.thread.join();
 }
 
-/* A size in MiB or GiB. */
+/* A size in MiB or GiB. On Android in MB or GB, as the phone's own settings count: who makes room there reads both. */
 std::string size_text(uint64_t bytes) {
     char text[32];
+#if defined(__ANDROID__)
+    if (bytes >= 1000000000ull)
+        std::snprintf(text, sizeof(text), "%.2f GB", static_cast<double>(bytes) / 1e9);
+    else
+        std::snprintf(text, sizeof(text), "%.0f MB", static_cast<double>(bytes) / 1e6);
+    return text;
+#endif
     if (bytes >= (1ull << 30))
         std::snprintf(text, sizeof(text), "%.2f GiB", static_cast<double>(bytes) / static_cast<double>(1ull << 30));
     else
         std::snprintf(text, sizeof(text), "%.1f MiB", static_cast<double>(bytes) / static_cast<double>(1ull << 20));
     return text;
+}
+
+/* What to say about a file that is no disc for the program. */
+const char *refused_file_key(bool packed, int open_error) {
+    if (open_error == Z_ERROR_IO || open_error == Z_ERROR_NOT_FOUND)
+        return "launcher.convert.unreadable";
+    if (!packed)
+        return "launcher.convert.not_a_disc";
+    return open_error == Z_ERROR_CORRUPT ? "launcher.convert.damaged" : "launcher.convert.packed_file";
 }
 
 /* Converts a disc into the data of its game, or with an empty disc path builds the render pack
@@ -515,6 +535,7 @@ void convert_thread(Launcher *l, const ZGameModule *game, std::string disc_path,
             outcome = "launcher.convert.no_space";
             args = {size_text(result.bytes_needed), size_text(result.bytes_free)};
             break;
+        case ConvertOutcome::Damaged: outcome = "launcher.convert.damaged"; break;
         }
         if (!ok && result.outcome != ConvertOutcome::Stopped && result.outcome != ConvertOutcome::RenderStopped)
             detail = result.detail;
@@ -528,7 +549,17 @@ void convert_thread(Launcher *l, const ZGameModule *game, std::string disc_path,
         }
     } else {
         DiscMatch match;
-        match_disc(disc_path, game_converters(), match);
+        /* Where a packed image has to be unpacked before the converter comes to the next file: until the disc is
+         * recognised, and up to the place where a stopped conversion goes on. */
+        match_disc(disc_path, game_converters(), match, false, [&c](uint64_t done, uint64_t total) {
+            if (total) {
+                c.bytes_done.store(done);
+                c.bytes_total.store(total);
+                std::lock_guard<std::mutex> lock(c.mutex);
+                c.stage = "unpack";
+            }
+            return !c.cancel.load();
+        });
         const ZGameModule *owner = match.game >= 0 ? app_games()[static_cast<size_t>(match.game)] : nullptr;
         if (!game)
             game = owner ? owner : app_games().front();
@@ -536,8 +567,10 @@ void convert_thread(Launcher *l, const ZGameModule *game, std::string disc_path,
             std::lock_guard<std::mutex> lock(c.mutex);
             c.game = game;
         }
-        if (!match.disc) {
-            outcome = "launcher.convert.not_a_disc";
+        if (c.cancel.load()) {
+            outcome = "launcher.convert.stopped";
+        } else if (!match.disc) {
+            outcome = refused_file_key(match.packed, match.open_error);
         } else if (!owner) {
             outcome = "launcher.convert.no_game";
         } else if (owner != game) {
@@ -1494,10 +1527,16 @@ std::string setup_percent(const Conversion &c) {
 
 const char *setup_stage_key(const std::string &stage) {
     return stage == "verify"   ? "launcher.convert.verifying"
+           : stage == "unpack" ? "launcher.convert.unpacking"
            : stage == "render" ? "launcher.convert.rendering"
            : stage == "mods"   ? "launcher.mods.building"
            : stage == "art"    ? "launcher.convert.artwork"
                                : "launcher.convert.reading";
+}
+
+/* Whether a conversion was begun that goes on when the disc is converted again. */
+bool setup_begun(const Launcher *l, size_t index) {
+    return index < l->setup.bytes.size() && l->setup.bytes[index] != 0 && !l->data[index].any_disc();
 }
 
 /* The line of the bar for a game. */
@@ -1518,6 +1557,8 @@ std::string setup_status(Launcher *l, size_t index) {
     case SETUP_UNSUPPORTED: return ui_text("launcher.home.unsupported");
     case SETUP_GRAPHICS: return ui_text("launcher.home.not_finished");
     case SETUP_NOT_CONVERTED:
+        if (setup_begun(l, index))
+            return ui_text("launcher.home.not_finished");
         return ui_text(several ? "launcher.home.not_converted_discs" : "launcher.home.not_converted");
     case SETUP_LOOKING: return ui_text("launcher.setup.checking");
     case SETUP_NO_DISC: break;
@@ -1629,7 +1670,7 @@ void setup_choose(Launcher *l, bool folder) {
         zp_open_folder_dialog(l->window, ui_text("launcher.disc_dialog"), setup_chosen, &pick);
     else
         zp_open_disc_dialog(l->window, ui_text("launcher.disc_dialog"), ui_text("launcher.setup.filter"),
-                            "iso;chd;cso;zso", setup_chosen, &pick);
+                            "iso;chd;cso;zso;7z;zip", setup_chosen, &pick);
 }
 
 void setup_choose_dest(Launcher *l) {
@@ -1685,12 +1726,21 @@ void setup_check(Launcher *l, size_t index, const std::string &path, bool any_ga
     check.any_game = any_game;
     check.path = path;
     check.started = true;
+    l->setup.message.clear(); /* of the file chosen before */
+    check.cancel.store(false);
     check.running.store(true);
     check.thread = std::thread([&check]() {
         zp_thread_set_name("disc check");
         DiscMatch match;
-        match_disc(check.path, game_converters(), match);
+        match_disc(check.path, game_converters(), match, true,
+                   [&check](uint64_t, uint64_t) { return !check.cancel.load(); });
         check.readable = match.disc != nullptr;
+        check.packed = match.packed;
+        check.open_error = match.open_error;
+        ZdDiscInfo info = {};
+        if (match.partial)
+            zd_info(match.disc, &info);
+        check.partial = info.sector_count * ZD_SECTOR_SIZE;
         check.owner = match.game;
         check.identity = match.identity;
         check.running.store(false);
@@ -1722,29 +1772,44 @@ void setup_take_disc(Launcher *l) {
     const ZGameModule *game = app_games()[check.game];
     const ZGameDiscIdentity &identity = check.identity;
     setup_open(l, check.game);
+    bool taken = false;
     if (!check.readable) {
-        s.message = ui_text("launcher.convert.not_a_disc");
+        s.message = ui_text(refused_file_key(check.packed, check.open_error));
     } else if (check.owner < 0) {
         s.message = ui_text("launcher.convert.no_game");
     } else if (check.owner != static_cast<int>(check.game)) {
         const ZGameModule *owner = app_games()[static_cast<size_t>(check.owner)];
         s.message = ui_format("launcher.setup.other_game", {disc_name(identity.disc), owner->label, game->label});
-    } else if (!identity.complete) {
+    } else if (!identity.complete && !check.partial) {
         s.message =
             ui_format("launcher.setup.incomplete", {disc_name(identity.disc)}) + setup_detail(l, identity.notes);
     } else if (!identity.supported && !l->args.start_unsupported) {
         s.message = ui_format("launcher.setup.unsupported", {identity.release});
     } else {
         const size_t disc = static_cast<size_t>(identity.disc);
+        taken = true;
         s.chosen[check.game][disc] = check.path;
         s.looks[check.game][disc].found(check.path);
         setup_look(l);
-        s.message = identity.variant[0] == '\0' ? ui_text("launcher.convert.untested") : "";
+        s.message = identity.variant[0] == '\0' && !check.partial ? ui_text("launcher.convert.untested") : "";
+        /* The conversion counts the room exactly, but for a packed image only after minutes. */
+        const uint64_t needed = check.partial + check.partial / 20;
+        const GameDataState &state = l->data[check.game];
+        const uint64_t reused =
+            game_files_reused(game, game_folder(l, game), identity.disc,
+                              state.identified && std::strcmp(state.identity.program, identity.program) == 0);
+        if (check.partial && s.bytes_free != 0 && needed > s.bytes_free + reused)
+            s.message = ui_format("launcher.convert.no_space", {size_text(needed - reused), size_text(s.bytes_free)});
         if (!disc_choices_write(data_folder_default(game->id), s.chosen[check.game]))
             zlog_write(l->log, ZLOG_WARN, "setup: the chosen disc of %s could not be remembered", game->id);
         if (setup_disc_converted(l, check.game, identity.disc))
             s.message = ui_format("launcher.setup.already", {disc_name(identity.disc)});
     }
+    /* The dialog goes on showing a disc chosen before, so the message says which file it is about. */
+    const auto &shown = s.chosen[check.game];
+    if (!taken && std::any_of(shown.begin(), shown.end(),
+                              [&check](const std::string &path) { return !path.empty() && path != check.path; }))
+        s.message = disc_choice_name(check.path, 44) + ": " + s.message;
 }
 
 /* Converts the chosen discs of the game one after the other. */
@@ -1786,10 +1851,12 @@ void setup_poll(Launcher *l) {
     if (s.check.started && !s.check.running.load()) {
         s.check.thread.join();
         s.check.started = false;
-        if (s.check.any_game && s.check.owner >= 0)
-            s.check.game = static_cast<size_t>(s.check.owner);
-        read_data_state(l, true);
-        setup_take_disc(l);
+        if (!s.check.cancel.load()) {
+            if (s.check.any_game && s.check.owner >= 0)
+                s.check.game = static_cast<size_t>(s.check.owner);
+            read_data_state(l, true);
+            setup_take_disc(l);
+        }
     }
     if (!s.converting || l->conversion.running.load())
         return;
@@ -1817,15 +1884,28 @@ void setup_poll(Launcher *l) {
     if (!succeeded) {
         s.message.clear();
         setup_open(l, s.converting_game);
-        s.message = message + setup_detail(l, detail);
+        s.message = message + setup_detail(l, detail) + (s.notice.empty() ? "" : " " + s.notice);
+        s.notice.clear();
+        /* Stopped when nothing was left to do but a check of the data. */
+        if (l->conversion.cancel.load() && setup_step(l, s.converting_game) == SETUP_READY &&
+            setup_waiting_discs(l, s.converting_game).empty())
+            s.message.clear();
         return;
     }
+    /* A version that was not tested. Of a packed image that is only known now. */
+    if (s.notice.find(detail) == std::string::npos)
+        s.notice += (s.notice.empty() ? "" : " ") + detail;
     /* The next disc, when it was not this one that stays unconverted. */
     const std::vector<int> waiting = setup_waiting_discs(l, s.converting_game);
     if (!waiting.empty() && static_cast<int>(waiting.size()) < s.waiting_before) {
         s.waiting_before = static_cast<int>(waiting.size());
         setup_convert(l, s.converting_game);
         return;
+    }
+    if (!s.notice.empty()) {
+        setup_open(l, s.converting_game);
+        s.message.swap(s.notice);
+        s.notice.clear();
     }
 }
 
@@ -1979,6 +2059,9 @@ HomeDialog setup_dialog(Launcher *l) {
     case SETUP_NOT_CONVERTED:
         d.title = ui_format(several ? "launcher.setup.convert_discs" : "launcher.setup.convert_disc", {game->label});
         d.text = ui_text("launcher.setup.convert_text");
+        /* Also for a launcher that was ended meanwhile, as a phone does with a program in the background. */
+        if (d.message.empty() && !other_running && setup_begun(l, s.game))
+            d.message = ui_text("launcher.convert.stopped");
         break;
     case SETUP_GRAPHICS:
         d.title = ui_format("launcher.setup.graphics", {game->label});
@@ -2124,8 +2207,10 @@ void setup_button(Launcher *l, int id) {
     case SETUP_BUTTON_HIDE:
     case SETUP_BUTTON_CLOSE:
     case HOME_DIALOG_BACK:
-        if (id == HOME_DIALOG_BACK && s.check.started)
+        if (id == HOME_DIALOG_BACK && s.check.started) {
+            s.check.cancel.store(true);
             break;
+        }
         /* Back from the question goes to the data it was asked from. */
         if (id == HOME_DIALOG_BACK && s.view == SETUP_VIEW_DELETE)
             s.view = SETUP_VIEW_DATA;
@@ -3011,6 +3096,7 @@ int app_run_launcher(const AppArgs &args) {
         l.conversion.thread.join();
     art_stop(&l);
     update_destroy(l.updater);
+    l.setup.check.cancel.store(true);
     if (l.setup.check.thread.joinable())
         l.setup.check.thread.join();
     /* A game still playing goes on without the launcher. */

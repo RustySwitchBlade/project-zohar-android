@@ -78,6 +78,7 @@ struct ConvertReport {
     uint64_t bytes_in = 0, bytes_out = 0;
     std::vector<std::string> notes; /* what the conversion met that a disc of the catalog does not have */
     bool common_kept = false;       /* main.zpk was there already and was left as it is */
+    bool story_kept = false;        /* and the pack of this disc */
     std::string common_pack_path, story_pack_path;
     std::string error;
 };

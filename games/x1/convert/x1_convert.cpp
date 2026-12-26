@@ -183,6 +183,8 @@ int identify(ZdDisc *disc, DiscIdentity &out, const Variant *catalog, size_t cou
     for (int g = 0; g < 3; g++) {
         ArchiveGroup group;
         result = group.open(disc, g);
+        if (result == Z_ERROR_BUSY) /* stopped (ZdWatch) */
+            return result;
         if (result != Z_OK) {
             out.missing += "archive group " + std::to_string(g) + "0 cannot be read (" +
                            (result == Z_ERROR_NOT_FOUND ? std::string("not on the disc")
@@ -255,8 +257,8 @@ int convert_main_pack(ZdDisc *disc, const ConvertOptions &options, ConvertReport
     XXH128_canonical_t identity;
     XXH128_canonicalFromHash(&identity, XXH3_128bits(identity_text.data(), identity_text.size()));
     report.pack_path = options.output_dir + "/main.zpk";
-    ZpkWriter *writer =
-        zpk_writer_open_resumable(report.pack_path.c_str(), ZPK_KIND_MAIN, identity.digest, options.compression_level);
+    ZpkWriter *writer = zpk_writer_open_resumable_from(report.pack_path.c_str(), ZPK_KIND_MAIN, identity.digest,
+                                                       zd_image_mark(disc), options.compression_level);
     if (!writer) {
         report.error = "cannot write " + report.pack_path;
         return Z_ERROR_IO;
@@ -265,7 +267,8 @@ int convert_main_pack(ZdDisc *disc, const ConvertOptions &options, ConvertReport
     std::vector<uint8_t> stored, expanded;
     uint64_t files_done = 0, bytes_done = 0;
     for (int g = 0; g < 3; g++) {
-        for (const ArchiveFile &f : groups[g].files()) {
+        for (const ArchiveFile *file : groups[g].files_by_position()) {
+            const ArchiveFile &f = *file;
             files_done++;
             bytes_done += f.stored_size;
             if (zpk_writer_has(writer, f.path.c_str(), 0)) {
@@ -313,16 +316,15 @@ int convert_main_pack(ZdDisc *disc, const ConvertOptions &options, ConvertReport
                         result = zpk_writer_append(writer, stored.data(), n);
                     at += n;
                 }
-                int end = zpk_writer_end(writer);
+                /* A file that was not read whole is not ended: it would count as complete. */
                 if (result == Z_OK)
-                    result = end;
+                    result = zpk_writer_end(writer);
                 report.bytes_out += f.stored_size;
             }
             if (result != Z_OK) {
                 if (report.error.empty())
                     report.error = "cannot convert " + f.path;
-                /* The journal keeps what was complete. */
-                zpk_writer_suspend(writer);
+                zgc::leave_disc_pack(writer, result);
                 return result;
             }
             report.files_written++;
@@ -339,10 +341,12 @@ int convert_main_pack(ZdDisc *disc, const ConvertOptions &options, ConvertReport
             return result;
         }
     }
-    result = zpk_writer_finish(writer);
-    if (result != Z_OK)
-        report.error = "cannot finish " + report.pack_path;
-    return result;
+    result = zgc::check_whole_disc(disc, report.error);
+    if (result != Z_OK) {
+        zgc::leave_disc_pack(writer, result);
+        return result;
+    }
+    return zgc::finish_disc_pack(writer, report.pack_path, report.error);
 }
 
 std::string twin_entry_name(const uint8_t key[16]) {

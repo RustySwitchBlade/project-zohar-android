@@ -208,6 +208,8 @@ set_tests_properties(test_za_dev_silent PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=
 zohar_test(test_zfs test_zfs.cpp)
 zohar_test(test_zd test_zd.cpp)
 target_link_libraries(test_zd PRIVATE zohar_lz4 miniz)
+zohar_test(test_zd_packed test_zd_packed.cpp)
+target_link_libraries(test_zd_packed PRIVATE miniz)
 
 # A session with a small pack made by the test: the program reserves memory, mounts the pack,
 # opens a hidden window, runs the game's threads for ten frames and checks the run.
@@ -391,11 +393,11 @@ target_link_libraries(test_x1_texture_twin PRIVATE zohar_x1_convert zohar_xxhash
 zohar_test(test_x1_lex test_x1_lex.cpp)
 target_link_libraries(test_x1_lex PRIVATE zohar_x1_convert zohar_xxhash)
 zohar_test(test_x1_convert test_x1_convert.cpp)
-target_link_libraries(test_x1_convert PRIVATE zohar_x1_convert zohar_app_convert)
+target_link_libraries(test_x1_convert PRIVATE zohar_x1_convert zohar_app_convert miniz)
 # The conversion of every game's discs through the game's converter, as the launcher and zconv
 # run it, on small discs in the layouts of both games.
 zohar_test(test_game_convert test_game_convert.cpp)
-target_link_libraries(test_game_convert PRIVATE zohar_app_convert zohar_x1_convert zohar_x2_convert zohar_x3_convert)
+target_link_libraries(test_game_convert PRIVATE zohar_app_convert zohar_x1_convert zohar_x2_convert zohar_x3_convert miniz)
 # The user's own discs identified by their structure and named by the catalog: VARIANT=PATH items,
 # for example "SLUS-20469=/discs/episode1.iso;Undub v1.0b=/discs/episode1-undub.iso". Skipped without.
 set(ZOHAR_TEST_DISCS "" CACHE STRING "Discs the data test identifies, as VARIANT=PATH items")

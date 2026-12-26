@@ -7,6 +7,8 @@
  * game's data is in its folder. The discs are small folders written by the test in the layouts of
  * the three games. */
 #include "conversion.h"
+#include "../base/services/disc/zd_internal.h"
+#include "packed_files.h"
 #include "synthetic_iso.h"
 #include "x1_convert.h"
 #include "x2_convert.h"
@@ -15,6 +17,7 @@
 #include "zohar/zfs.h"
 #include "ztest.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -386,7 +389,19 @@ int main(int argc, char **argv) {
         DiscMatch none;
         match_disc((dir / "not_a_disc.iso").string(), games, none);
         ZTEST_CHECK(none.disc == nullptr);
+        ZTEST_CHECK(!none.packed);
         ZTEST_CHECK_EQ(none.game, -1);
+        /* A packed file whose image cannot be read, and the first part of a zip that is not complete. */
+        write_file(dir / "packed.rar", {'R', 'a', 'r', '!', 0x1A, 7, 1, 0});
+        std::vector<uint8_t> start(5000, 7);
+        std::copy_n("PK\3\4", 4, start.begin());
+        write_file(dir / "packed.zip", start);
+        DiscMatch packed, part;
+        match_disc((dir / "packed.rar").string(), games, packed);
+        ZTEST_CHECK(packed.disc == nullptr && packed.packed && packed.open_error != Z_ERROR_CORRUPT);
+        match_disc((dir / "packed.zip").string(), games, part);
+        ZTEST_CHECK(part.disc == nullptr && part.packed);
+        ZTEST_CHECK_EQ(part.open_error, Z_ERROR_CORRUPT);
     }
     {
         /* Each converter refuses another game's disc, whatever the caller allows. */
@@ -502,10 +517,11 @@ int main(int argc, char **argv) {
         GameDataState state = game_data_state(&x2, x2_folder.string());
         ZTEST_CHECK(state.every_disc() && state.can_start());
 
-        /* The same disc again: its pack is written again, the rest stays. */
+        /* The same disc again: its packs are there, so they are only checked. */
         result = convert_game_disc(m, &x2_game_converter, x2_folder.string(), control);
         ZTEST_CHECK(result.outcome == ConvertOutcome::Ready);
-        ZTEST_CHECK_EQ(result.packs.size(), 1);
+        ZTEST_CHECK_EQ(result.packs.size(), 2);
+        ZTEST_CHECK_EQ(result.files_written, 0);
         ZTEST_CHECK(!result.render_built);
         ZTEST_CHECK(game_data_state(&x2, x2_folder.string()).can_start());
 
@@ -630,12 +646,32 @@ int main(int argc, char **argv) {
         GameDataState state = game_data_state(&x3, x3_folder.string());
         ZTEST_CHECK(state.every_disc() && state.can_start());
 
-        /* The same disc again: its pack is written again with the same identity, so every render pack stays. */
+        /* The same disc again: its packs are there, so they are only checked, and every render pack stays. */
         result = convert_game_disc(m, &x3_game_converter, x3_folder.string(), control);
         ZTEST_CHECK(result.outcome == ConvertOutcome::Ready);
-        ZTEST_CHECK_EQ(result.packs.size(), 1);
+        ZTEST_CHECK_EQ(result.packs.size(), 2);
+        ZTEST_CHECK_EQ(result.files_written, 0);
         ZTEST_CHECK(!result.render_built);
         ZTEST_CHECK(game_data_state(&x3, x3_folder.string()).can_start());
+
+        /* Stopped while the data are checked: the next run writes nothing again, and needs no room for it. */
+        const std::filesystem::path stopped = dir / "data" / "x3_stopped_check";
+        std::filesystem::create_directories(stopped);
+        bool checking = false;
+        control.progress = [&](const ZGameConvertProgress &p) {
+            checking = checking || !std::strcmp(p.stage, "verify");
+        };
+        control.stop_requested = [&]() { return checking; };
+        result = convert_game_disc(m, &x3_game_converter, stopped.string(), control);
+        ZTEST_CHECK(result.outcome == ConvertOutcome::RenderStopped);
+        ZTEST_CHECK(result.files_written > 0);
+        control = {};
+        control.test_free_bytes = 100000;
+        result = convert_game_disc(m, &x3_game_converter, stopped.string(), control);
+        ZTEST_CHECK(result.outcome == ConvertOutcome::Ready);
+        ZTEST_CHECK_EQ(result.files_written, 0);
+        ZTEST_CHECK_EQ(result.packs.size(), 2);
+        ZTEST_CHECK(result.render_built && game_data_state(&x3, stopped.string()).can_start());
 
         /* The files of the two halves of the story are in the packs of their discs. */
         ZfsSystem *fs = zfs_create(1);
@@ -681,6 +717,145 @@ int main(int argc, char **argv) {
         ZTEST_CHECK_STR(state.identity.program, "SCAJ-20179");
     }
 
+    /* ---- Episode III from a packed file: damaged and stopped, continued, then a good copy ---- */
+    {
+        const std::vector<uint8_t> image = packed_files::two_layer_image(dir / "x3_disc2", '2');
+        const std::vector<packed_files::Item> files = {{"Disc 2.iso", image}};
+        const std::vector<uint8_t> good = packed_files::make_7z(files, {0x21}, {0}, packed_files::plain_lzma2(files));
+        std::vector<uint8_t> bad = good;
+        /* A byte of font1.bin in the common pack: nothing but the checksum of the whole image shows it. */
+        const size_t at = 22 * 2048 + 100;
+        bad[32 + at + 3 * (at / 5000 + 1)] ^= 1; /* behind the 7z's own header and those of the plain chunks */
+        zd::PackedSizes sizes;
+        sizes.ahead = 24 << 10;
+        sizes.back = 6 << 10;
+        sizes.piece = 4 << 10;
+        sizes.start = 17 * 2048;
+        sizes.keep = 8 << 10;
+        zd::packed_sizes(sizes);
+        const std::filesystem::path folder = dir / "data" / "x3_packed", packed = dir / "x3.7z";
+        std::filesystem::create_directories(folder);
+        const auto left = [&]() {
+            size_t count = 0;
+            for (const auto &item : std::filesystem::directory_iterator(folder))
+                count += item.is_regular_file();
+            return count;
+        };
+        int files_seen = 0, stop_at = 0;
+        ConvertControl control;
+        control.progress = [&](const ZGameConvertProgress &p) {
+            files_seen += std::strcmp(p.stage, "convert") == 0;
+            if (p.files_done + 1 >= p.files_total && stop_at == 0)
+                stop_at = files_seen;
+        };
+        control.stop_requested = [&]() { return stop_at != 0 && files_seen >= stop_at; };
+        const std::vector<std::string> expected = packed_files::pack_entries(x3_folder / "main.zpk");
+        /* Begun with the damaged copy, or with the good one, and continued with a copy that is not damaged: only
+         * the same file is continued. */
+        for (const bool same : {false, true}) {
+            write_file(packed, same ? good : bad);
+            files_seen = stop_at = 0;
+            {
+                DiscMatch m;
+                match_disc(packed.string(), games, m);
+                ZTEST_CHECK(convert_game_disc(m, &x3_game_converter, folder.string(), control).outcome ==
+                            ConvertOutcome::Stopped);
+                ZTEST_CHECK(left() > 0);
+            }
+            if (!same)
+                write_file(packed, good);
+            DiscMatch m;
+            match_disc(packed.string(), games, m);
+            const ConvertResult result = convert_game_disc(m, &x3_game_converter, folder.string(), ConvertControl{});
+            ZTEST_CHECK(result.outcome == ConvertOutcome::Ready);
+            ZTEST_CHECK_EQ(result.files_resumed > 0, same);
+            ZTEST_CHECK(packed_files::pack_entries(folder / "main.zpk") == expected);
+            std::filesystem::remove_all(folder);
+            std::filesystem::create_directories(folder);
+        }
+        {
+            /* A damaged disc of another program over finished data: they stay as they were. A good one that is stopped
+             * leaves them too, and what it left goes when the first disc is converted again. */
+            const std::vector<uint8_t> asia = packed_files::two_layer_image(dir / "x3_asia_disc1", '1');
+            const std::vector<packed_files::Item> asia_files = {{"Disc 1.iso", asia}};
+            const std::vector<uint8_t> asia_good =
+                packed_files::make_7z(asia_files, {0x21}, {0}, packed_files::plain_lzma2(asia_files));
+            std::vector<uint8_t> asia_bad = asia_good;
+            asia_bad[32 + at + 3 * (at / 5000 + 1)] ^= 1;
+            std::filesystem::copy(x3_folder, folder, std::filesystem::copy_options::recursive);
+            const size_t before = left();
+            const std::vector<std::string> disc1 = packed_files::pack_entries(folder / "disc1.zpk");
+            for (const bool damaged : {true, false}) {
+                write_file(packed, damaged ? asia_bad : asia_good);
+                files_seen = stop_at = 0;
+                DiscMatch m;
+                match_disc(packed.string(), games, m);
+                ZTEST_CHECK(m.disc != nullptr && m.game == 2);
+                const ConvertResult result =
+                    convert_game_disc(m, &x3_game_converter, folder.string(), damaged ? ConvertControl{} : control);
+                ZTEST_CHECK(result.outcome == (damaged ? ConvertOutcome::Damaged : ConvertOutcome::Stopped));
+                ZTEST_CHECK(packed_files::pack_entries(folder / "disc1.zpk") == disc1);
+                ZTEST_CHECK(game_data_state(&x3, folder.string()).can_start());
+                ZTEST_CHECK_EQ(left() > before, !damaged);
+            }
+            DiscMatch m;
+            match_disc((dir / "x3_disc1").string(), games, m);
+            ZTEST_CHECK(convert_game_disc(m, &x3_game_converter, folder.string(), ConvertControl{}).outcome ==
+                        ConvertOutcome::Ready);
+            ZTEST_CHECK_EQ(left(), before);
+            std::filesystem::remove_all(folder);
+            std::filesystem::create_directories(folder);
+        }
+        write_file(packed, bad);
+        files_seen = stop_at = 0;
+        {
+            /* Stopped at the last file of the story: neither pack has its name yet. */
+            DiscMatch m;
+            match_disc(packed.string(), games, m);
+            ZTEST_CHECK(m.disc != nullptr && m.game == 2);
+            const ConvertResult result = convert_game_disc(m, &x3_game_converter, folder.string(), control);
+            ZTEST_CHECK(result.outcome == ConvertOutcome::Stopped);
+            ZTEST_CHECK(!std::filesystem::exists(folder / "main.zpk") && left() > 0);
+        }
+        {
+            /* Continued to the end, where the checksum is wrong: nothing is left of it. */
+            DiscMatch m;
+            match_disc(packed.string(), games, m);
+            const ConvertResult result = convert_game_disc(m, &x3_game_converter, folder.string(), ConvertControl{});
+            ZTEST_CHECK(result.outcome == ConvertOutcome::Damaged);
+            ZTEST_CHECK_EQ(left(), 0);
+        }
+        write_file(packed, good);
+        {
+            /* A quick look says which disc it is, and nothing of what it cannot know. When not even the name of the
+             * boot program lies in what it reads, the disc is opened the long way. */
+            zd::PackedSizes quick = sizes;
+            for (const size_t sectors : {60u, 30u}) {
+                quick.quick = sectors * 2048;
+                zd::packed_sizes(quick);
+                DiscMatch m;
+                match_disc(packed.string(), games, m, true);
+                ZTEST_CHECK(m.disc != nullptr && m.game == 2 && m.identity.disc == 1 && m.identity.supported);
+                ZTEST_CHECK_EQ(m.partial, sectors == 60);
+                ZTEST_CHECK_EQ(m.identity.complete, sectors != 60);
+            }
+            zd::packed_sizes(sizes);
+        }
+        {
+            DiscMatch m;
+            match_disc(packed.string(), games, m);
+            ZTEST_CHECK(m.identity.complete && !m.partial);
+            const ConvertResult result = convert_game_disc(m, &x3_game_converter, folder.string(), ConvertControl{});
+            ZTEST_CHECK(result.outcome == ConvertOutcome::Ready);
+            ZTEST_CHECK_EQ(result.packs.size(), 2);
+            ZTEST_CHECK_EQ(result.files_resumed, 0);
+            ZTEST_CHECK(expected.size() > 5 && packed_files::pack_entries(folder / "main.zpk") == expected);
+            ZTEST_CHECK(packed_files::pack_entries(folder / "disc2.zpk") ==
+                        packed_files::pack_entries(x3_folder / "disc2.zpk"));
+        }
+        zd::packed_sizes({});
+    }
+
     /* ---- Episode I: one disc, stopped and continued ---- */
     const std::filesystem::path x1_folder = dir / "data" / "x1";
     std::filesystem::create_directories(x1_folder);
@@ -705,6 +880,31 @@ int main(int argc, char **argv) {
         ZTEST_CHECK_EQ(state.entries, 13); /* twelve files and the manifest */
         ZTEST_CHECK(state.identified && !state.unsupported());
         ZTEST_CHECK_STR(state.identity.program, "SLUS-20469");
+
+        /* Data whose check was stopped are checked before the graphics are built, and not kept when they are damaged.
+         */
+        const std::filesystem::path stopped = dir / "data" / "x1_stopped_check";
+        std::filesystem::create_directories(stopped);
+        bool checking = false;
+        ConvertControl stop;
+        stop.progress = [&](const ZGameConvertProgress &p) { checking = checking || !std::strcmp(p.stage, "verify"); };
+        stop.stop_requested = [&]() { return checking; };
+        ZTEST_CHECK(convert_game_disc(m, &x1_game_converter, stopped.string(), stop).outcome ==
+                    ConvertOutcome::RenderStopped);
+        for (const bool damaged : {false, true}) {
+            if (damaged) {
+                std::filesystem::remove(stopped / "render.zpk");
+                std::fstream pack(stopped / "main.zpk", std::ios::binary | std::ios::in | std::ios::out);
+                pack.seekp(200);
+                pack.write("damaged!", 8);
+            }
+            checking = false;
+            stop.stop_requested = nullptr;
+            result = build_game_render_pack(&x1_game_converter, stopped.string(), stop);
+            ZTEST_CHECK(checking);
+            ZTEST_CHECK(result.outcome == (damaged ? ConvertOutcome::NotVerified : ConvertOutcome::Ready));
+            ZTEST_CHECK_EQ(std::filesystem::exists(stopped / "main.zpk"), !damaged);
+        }
 
         /* Converted again: the main pack is written anew with the same identity, so the render
          * pack stays current. */

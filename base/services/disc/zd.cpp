@@ -5,11 +5,15 @@
 
 #include <xxhash.h>
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <mutex>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <vector>
@@ -43,6 +47,34 @@ bool File::open(const char *path) {
         return false;
     size_ = static_cast<uint64_t>(end);
     return true;
+}
+
+/* The time of the last write, or that of the last change of any kind (on Windows of the creation). */
+static int64_t file_time(std::FILE *file, bool written) {
+#ifdef _WIN32
+    struct _stat64 info;
+    return _fstat64(_fileno(file), &info) == 0
+               ? static_cast<int64_t>(written ? info.st_mtime : info.st_ctime) * 1000000000
+               : 0;
+#else
+    struct stat info;
+    if (fstat(fileno(file), &info) != 0)
+        return 0;
+#ifdef __APPLE__
+    const struct timespec &time = written ? info.st_mtimespec : info.st_ctimespec;
+#else
+    const struct timespec &time = written ? info.st_mtim : info.st_ctim;
+#endif
+    return static_cast<int64_t>(time.tv_sec) * 1000000000 + time.tv_nsec;
+#endif
+}
+
+int64_t File::modified() const {
+    return file_time(file_, true);
+}
+
+int64_t File::placed() const {
+    return file_time(file_, false);
 }
 
 bool File::read_at(uint64_t offset, void *out, size_t size) {
@@ -205,7 +237,7 @@ int ZdDisc::read_dir_uncached(const ZdExtent &dir, std::vector<Entry> &out) {
         e.extent.is_directory = (record[25] & 2) != 0;
         out.push_back(std::move(e));
     }
-    if (second_root.is_directory && dir.location == root.location)
+    if (second_root.is_directory && dir.location == root.location && second_root.location != root.location)
         return read_dir_uncached(second_root, out);
     return Z_OK;
 }
@@ -326,25 +358,27 @@ void trim_right(char *text) {
 }
 
 /* Reads the boot executable's name from SYSTEM.CNF: "BOOT2 = cdrom0:\NAME;1". */
-void read_boot_file(ZdDisc *disc) {
+int read_boot_file(ZdDisc *disc) {
     ZdExtent cnf;
-    if (disc->find("SYSTEM.CNF", &cnf) != Z_OK || cnf.is_directory || cnf.size == 0 || cnf.size > 4096)
-        return;
+    int result = disc->find("SYSTEM.CNF", &cnf);
+    if (result != Z_OK || cnf.is_directory || cnf.size == 0 || cnf.size > 4096)
+        return result;
     std::string text(cnf.size, '\0');
-    if (disc->read(cnf, 0, text.data(), text.size()) != Z_OK)
-        return;
+    result = disc->read(cnf, 0, text.data(), text.size());
+    if (result != Z_OK)
+        return result;
     size_t at = text.find("BOOT2");
     if (at == std::string::npos)
         at = text.find("BOOT");
     if (at == std::string::npos)
-        return;
+        return Z_OK;
     size_t end = text.find_first_of("\r\n", at);
     std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
     size_t start = line.find_last_of(":\\/");
     if (start == std::string::npos)
         start = line.find('=');
     if (start == std::string::npos)
-        return;
+        return Z_OK;
     std::string name = line.substr(start + 1);
     size_t semi = name.find(';');
     if (semi != std::string::npos)
@@ -353,13 +387,16 @@ void read_boot_file(ZdDisc *disc) {
         name.erase(name.begin());
     std::snprintf(disc->info.boot_file, sizeof(disc->info.boot_file), "%s", name.c_str());
     trim_right(disc->info.boot_file);
+    return Z_OK;
 }
 
 int open_image(ZdDisc *disc) {
     uint8_t sector[ZD_SECTOR_SIZE];
+    /* An image that has to be unpacked first can be stopped, or be found to be damaged. */
+    const bool packed = disc->source->kind() == ZD_KIND_PACKED;
     int result = disc->source->read(16, 1, sector);
     if (result != Z_OK)
-        return Z_ERROR_FORMAT;
+        return packed ? result : Z_ERROR_FORMAT;
     if (sector[0] != 1 || std::memcmp(sector + 1, "CD001", 5) != 0)
         return Z_ERROR_FORMAT;
     std::memcpy(disc->info.volume_id, sector + 40, 32);
@@ -376,10 +413,12 @@ int open_image(ZdDisc *disc) {
      * 16 sectors more than the first layer holds, so the second layer's own
      * descriptor (its sector 16) sits exactly at that size in the image. */
     uint64_t volume_sectors = read_u32(sector + 80);
-    if (volume_sectors > 16 && volume_sectors + 1 <= disc->info.sector_count) {
+    if (volume_sectors > 16 && volume_sectors + 1 <= disc->info.sector_count && !disc->info.partial) {
         uint8_t second[ZD_SECTOR_SIZE];
-        if (disc->source->read(volume_sectors, 1, second) == Z_OK && second[0] == 1 &&
-            std::memcmp(second + 1, "CD001", 5) == 0) {
+        result = disc->source->read(volume_sectors, 1, second);
+        if (result != Z_OK && packed)
+            return result;
+        if (result == Z_OK && second[0] == 1 && std::memcmp(second + 1, "CD001", 5) == 0) {
             disc->info.layer_count = 2;
             disc->info.layer_break = volume_sectors - 16;
             disc->second_root.location = read_u32(second + 156 + 2) + second[156 + 1] + disc->info.layer_break;
@@ -393,6 +432,10 @@ int open_image(ZdDisc *disc) {
 } // namespace
 
 ZdDisc *zd_open(const char *path, int *error) {
+    return zd_open_watched(path, false, nullptr, nullptr, error);
+}
+
+ZdDisc *zd_open_watched(const char *path, bool quick, ZdWatch watch, void *user, int *error) {
     int local_error = Z_OK;
     if (!error)
         error = &local_error;
@@ -413,18 +456,61 @@ ZdDisc *zd_open(const char *path, int *error) {
     if (!disc->source && *error == Z_ERROR_FORMAT)
         disc->source = zd::open_cso(path, error);
     if (!disc->source && *error == Z_ERROR_FORMAT)
+        disc->source = zd::open_packed(path, quick, watch, user, error);
+    if (!disc->source && *error == Z_ERROR_FORMAT)
         disc->source = zd::open_raw_iso(path, error);
     if (!disc->source)
         return nullptr;
+    disc->info.partial = quick && disc->source->in_order();
     *error = open_image(disc.get());
     if (*error != Z_OK)
         return nullptr;
-    read_boot_file(disc.get());
+    /* A disc without the file is one all the same, but not one that is damaged there or that was stopped. */
+    const int result = read_boot_file(disc.get());
+    if (result == Z_ERROR_BUSY || (disc->source->in_order() && (result == Z_ERROR_CORRUPT || result == Z_ERROR_IO))) {
+        *error = result;
+        return nullptr;
+    }
     return disc.release();
+}
+
+bool zd_is_packed_file(const char *path) {
+    static const std::string_view kPacked[] = {
+        {"7z\xBC\xAF\x27\x1C", 6},
+        {"PK\3\4", 4},           /* zip */
+        {"PK\7\10", 4},          /* zip in parts, its first */
+        {"Rar!\x1A\7", 6},       /* of version 4 and of 5 */
+        {"\x1F\x8B\10", 3},      /* gzip */
+        {"\3757zXZ\0", 6},       /* xz */
+        {"BZh", 3},              /* bzip2 */
+        {"\x28\xB5\x2F\xFD", 4}, /* zstd */
+    };
+    zd::File file;
+    char head[6];
+    return file.open(path) && file.read_at(0, head, sizeof(head)) &&
+           std::any_of(std::begin(kPacked), std::end(kPacked), [&](std::string_view magic) {
+               return std::string_view(head, sizeof(head)).substr(0, magic.size()) == magic;
+           });
 }
 
 void zd_close(ZdDisc *disc) {
     delete disc;
+}
+
+int zd_check(ZdDisc *disc) {
+    std::lock_guard<std::mutex> lock(disc->mutex);
+    return disc->source ? disc->source->check() : Z_OK;
+}
+
+uint64_t zd_image_mark(ZdDisc *disc) {
+    std::lock_guard<std::mutex> lock(disc->mutex);
+    return disc->source ? disc->source->mark() : 0;
+}
+
+void zd_rest(ZdDisc *disc) {
+    std::lock_guard<std::mutex> lock(disc->mutex);
+    if (disc->source)
+        disc->source->rest();
 }
 
 int zd_info(ZdDisc *disc, ZdDiscInfo *out) {

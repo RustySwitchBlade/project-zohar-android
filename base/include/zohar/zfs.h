@@ -33,6 +33,10 @@ ZpkWriter *zpk_writer_create(const char *path, uint32_t kind, const uint8_t iden
  * earlier run exist, the writer continues after the last complete entry of that run. */
 ZpkWriter *zpk_writer_open_resumable(const char *path, uint32_t kind, const uint8_t identity[16],
                                      int compression_level);
+/* The same for a pack whose identity can come from several places: source tells them apart (zd_image_mark), and what an
+ * earlier run took from another one is not continued. It is not part of the finished pack. */
+ZpkWriter *zpk_writer_open_resumable_from(const char *path, uint32_t kind, const uint8_t identity[16], uint64_t source,
+                                          int compression_level);
 /* True when the writer already holds an entry with this key and tag (from an earlier run). */
 bool zpk_writer_has(const ZpkWriter *w, const char *key, uint32_t tag);
 uint64_t zpk_writer_entry_count(const ZpkWriter *w);

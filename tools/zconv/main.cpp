@@ -34,7 +34,8 @@
 #include <system_error>
 #include <vector>
 
-static const char *const kKinds[] = {"ISO image", "folder", "CHD image", "CSO image", "ZSO image"};
+static const char *const kKinds[] = {"ISO image", "folder",    "CHD image",
+                                     "CSO image", "ZSO image", "ISO image in a packed file"};
 
 static void print_entry(void *, const char *name, const ZdExtent *extent) {
     if (extent->is_directory)
@@ -43,12 +44,31 @@ static void print_entry(void *, const char *name, const ZdExtent *extent) {
         std::printf("  %-28s %12" PRIu64 "\n", name, extent->size);
 }
 
+/* ZdWatch: how far the unpacking of an image in a packed file is, on the way to what is read. */
+static bool print_unpacking(void *, uint64_t done, uint64_t total) {
+    static uint64_t last_percent = 101;
+    const uint64_t percent = total ? done * 100 / total : last_percent;
+    if (percent != last_percent) {
+        last_percent = percent;
+        std::fprintf(stderr, "\runpack %3llu%% (%llu of %llu MiB)%s", static_cast<unsigned long long>(percent),
+                     static_cast<unsigned long long>(done >> 20), static_cast<unsigned long long>(total >> 20),
+                     percent >= 99 ? "\n" : "");
+    }
+    return true;
+}
+
+static const char *open_error_text(int error) {
+    return error == Z_ERROR_NOT_FOUND     ? "not found"
+           : error == Z_ERROR_UNSUPPORTED ? "not a disc image this tool reads, or packed in a way it does not read"
+           : error == Z_ERROR_CORRUPT     ? "damaged or not complete"
+                                          : "not a disc image this tool reads";
+}
+
 static ZdDisc *open_disc(const char *path) {
     int error = 0;
-    ZdDisc *disc = zd_open(path, &error);
+    ZdDisc *disc = zd_open_watched(path, false, print_unpacking, nullptr, &error);
     if (!disc)
-        std::fprintf(stderr, "zconv: cannot open '%s' (%s)\n", path,
-                     error == Z_ERROR_NOT_FOUND ? "not found" : "not a disc image this tool reads");
+        std::fprintf(stderr, "zconv: cannot open '%s' (%s)\n", path, open_error_text(error));
     return disc;
 }
 
@@ -504,10 +524,10 @@ static int cmd_convert(const char *path, const char *output, bool skip_checks, i
     /* The steps of the launcher's conversion (app/conversion.h): the disc's packs, a check of
      * each pack written, and the render pack when the one in the folder is not current. */
     DiscMatch match;
-    match_disc(path, games(), match);
+    match_disc(path, games(), match, false,
+               [](uint64_t done, uint64_t total) { return print_unpacking(nullptr, done, total); });
     if (!match.disc) {
-        std::fprintf(stderr, "zconv: cannot open '%s' (%s)\n", path,
-                     match.open_error == Z_ERROR_NOT_FOUND ? "not found" : "not a disc image this tool reads");
+        std::fprintf(stderr, "zconv: cannot open '%s' (%s)\n", path, open_error_text(match.open_error));
         return 1;
     }
     if (match.game < 0) {
@@ -543,6 +563,9 @@ static int cmd_convert(const char *path, const char *output, bool skip_checks, i
         std::fprintf(stderr, "zconv: not enough free space: %llu MiB needed, %llu MiB free\n",
                      static_cast<unsigned long long>(result.bytes_needed >> 20),
                      static_cast<unsigned long long>(result.bytes_free >> 20));
+        return 1;
+    case ConvertOutcome::Damaged:
+        std::fprintf(stderr, "\nzconv: the disc image is damaged: %s\n", result.detail.c_str());
         return 1;
     default: std::fprintf(stderr, "\nzconv: %s\n", result.detail.c_str()); return 1;
     }

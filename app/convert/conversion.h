@@ -27,30 +27,40 @@ struct ConvertControl {
     int64_t test_free_bytes = -1;
 };
 
+/* Asked while a packed disc image is unpacked on the way to what is read (ZdWatch, zd.h): how far that is, of what.
+ * Both are 0 while there is nothing worth showing. Returns false to stop. */
+using DiscWatch = std::function<bool(uint64_t bytes_done, uint64_t bytes_total)>;
+
 /* A disc and the game it belongs to. The disc stays open until the match is destroyed. */
 struct DiscMatch {
     ZdDisc *disc = nullptr; /* null when the path is not a disc image or folder the program reads */
     int open_error = Z_OK;
-    int game = -1; /* the index in the list of the game whose disc it is, -1 for none */
+    bool packed = false;  /* no disc: a packed file whose image cannot be read in it, or a damaged one (open_error) */
+    bool partial = false; /* only the beginning of a packed image was read: identity.complete and variant say nothing */
+    int game = -1;        /* the index in the list of the game whose disc it is, -1 for none */
     ZGameDiscIdentity identity = {};
+    DiscWatch watch; /* in use as long as the disc is open */
     DiscMatch() = default;
     DiscMatch(const DiscMatch &) = delete;
     DiscMatch &operator=(const DiscMatch &) = delete;
     ~DiscMatch();
 };
 
-/* Opens a disc and asks the converter of each game of the list whose disc it is. */
-void match_disc(const std::string &path, const std::vector<const ZGameConverter *> &games, DiscMatch &out);
+/* Opens a disc and asks the converter of each game of the list whose disc it is. For an image in a packed file that
+ * takes minutes, which the watch can follow and end, or a moment with quick, for all but whether it is complete. */
+void match_disc(const std::string &path, const std::vector<const ZGameConverter *> &games, DiscMatch &out,
+                bool quick = false, DiscWatch watch = {});
 
 enum class ConvertOutcome {
     Ready,         /* the disc's packs are written and checked, and the render pack is current */
     Incomplete,    /* a disc of the game that is not complete: nothing was written */
-    Stopped,       /* stopped while the disc was read or a pack checked: a new run continues */
+    Stopped,       /* stopped while the disc was read: a new run continues */
     Failed,        /* the disc could not be converted */
     NotVerified,   /* a written pack did not pass the check */
-    RenderStopped, /* stopped while the render pack was built: no render pack is left */
+    RenderStopped, /* stopped while a pack was checked or the render pack built: no render pack is left */
     RenderFailed,  /* the render pack could not be built */
     NoSpace,       /* the folder's drive has too little room for the disc's data: nothing was written */
+    Damaged,       /* the disc image is damaged, or the packed file that holds it: nothing is left of this run */
 };
 
 struct ConvertResult {

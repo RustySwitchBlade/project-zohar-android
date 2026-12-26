@@ -15,6 +15,7 @@ You need your own disc of the game. Each episode plays from its North American r
 | `.iso` | A plain image of the disc |
 | `.chd` | A compressed image |
 | `.cso`, `.zso` | Compressed images made of blocks |
+| `.7z`, `.zip` | A packed file with one `.iso` in it. It is unpacked while it is read, without a copy on the drive. Converting takes a few minutes longer |
 | A folder | A folder that holds the files of the disc |
 
 The converter identifies the disc before it writes anything, by its structure: the release its boot program names, archives that open and parse, and the files the game needs. Which discs do what:

@@ -23,6 +23,7 @@ add_library(zohar_base STATIC
     infra/platform/zp_pace.cpp
     services/disc/zd.cpp
     services/disc/zd_compressed.cpp
+    services/disc/zd_packed.cpp
     services/fs/zpk.cpp
     services/fs/zfs.cpp
     services/mod/zmod.cpp
@@ -100,7 +101,7 @@ get_target_property(_fp_strict_options zohar_fp_strict INTERFACE_COMPILE_OPTIONS
 set_source_files_properties(runtime/zrt.cpp runtime/zmem.cpp script/zbc.cpp render/services/zr_scene.cpp
     render/services/zr_scene_history.cpp render/services/zr_frame.cpp render/services/zr_vstage.cpp
     render/services/zr_effects.cpp render/services/zr_levels.cpp PROPERTIES COMPILE_OPTIONS "${_fp_strict_options}")
-target_link_libraries(zohar_base PRIVATE zohar_warnings zohar_stb zohar_toml zohar_xxhash zohar_zstd zohar_lz4 zohar_chdr zohar_wgpu zohar_imgui zohar_rmlui zohar_smaa SDL3::SDL3)
+target_link_libraries(zohar_base PRIVATE zohar_warnings zohar_stb zohar_toml zohar_xxhash zohar_zstd zohar_lz4 zohar_chdr chdr-lzma zohar_wgpu zohar_imgui zohar_rmlui zohar_smaa SDL3::SDL3)
 
 # The compiled shaders are kept between two starts (zr_vk_cache.h): the call with which the graphics library
 # finds the driver goes through that file.

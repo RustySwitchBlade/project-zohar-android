@@ -1,6 +1,6 @@
 # The launcher's conversion driven from the command line (--launcher-open convert=DISC), in hidden
 # runs on small folders written here: a file that is not a disc, a disc of no game the program
-# has, discs of Episode II and Episode III without the game's archives, those discs given to
+# has, packed files that cannot be read, discs of Episode II and Episode III without the game's archives, those discs given to
 # Episode I's section, and render packs asked for games without data. Each run must end with an
 # error status, say why in the log and leave no pack. Last the main screen is drawn with
 # no data. Needs -DPROGRAM=<zohar> -DOUT=<folder>.
@@ -17,6 +17,10 @@ folder_disc("${_root}/discs/other_game" "SLUS_999.99")
 folder_disc("${_root}/discs/x2_disc2" "SLUS_211.33")
 folder_disc("${_root}/discs/x3_disc2" "SLUS_214.17")
 file(WRITE "${_root}/discs/not_a_disc.iso" "not a disc image")
+string(ASCII 80 75 3 4 _zip)
+file(WRITE "${_root}/discs/packed.zip" "${_zip} the first part of a file of 7 GB, and no more of it")
+string(ASCII 82 97 114 33 26 7 _rar)
+file(WRITE "${_root}/discs/packed.rar" "${_rar} a disc image may be inside")
 
 # launcher(NAME OPEN): one hidden run of the launcher with --launcher-open OPEN on a data folder of
 # its own, its log in _log and its exit status in _result.
@@ -48,6 +52,8 @@ function(refused name open text)
 endfunction()
 
 refused(not_a_disc "convert=${_root}/discs/not_a_disc.iso" "This file is not a disc image the program can read.")
+refused(packed_part "convert=${_root}/discs/packed.zip" "The file with the disc is damaged or not complete.")
+refused(packed_rar "convert=${_root}/discs/packed.rar" "The disc image in this packed file cannot be read here.")
 refused(other_game "convert=${_root}/discs/other_game" "This disc is not from a game the program knows.")
 refused(incomplete "convert=${_root}/discs/x2_disc2"
         "This is Disc 2 of this game, but some files are missing or cannot be read")

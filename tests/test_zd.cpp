@@ -309,6 +309,15 @@ int main(int argc, char **argv) {
         write_file(dir / "audio.chd", make_cd_chd(image, "AUDIO", 0));
         ZTEST_CHECK(zd_open((dir / "audio.chd").string().c_str(), &error) == nullptr);
         ZTEST_CHECK_EQ(error, Z_ERROR_UNSUPPORTED);
+#ifndef _WIN32
+        /* A drive that is gone while a CHD is read: no damage of the file, so what was converted from it is kept. */
+        if (ZdDisc *gone = zd_open((dir / "test.chd").string().c_str(), &error)) {
+            std::filesystem::resize_file(dir / "test.chd", 8192);
+            uint8_t sector[2048];
+            ZTEST_CHECK_EQ(zd_read_sectors(gone, image.size() / 2048 - 1, 1, sector), Z_ERROR_IO);
+            zd_close(gone);
+        }
+#endif
         /* A damaged compressed block reports an error instead of wrong data. */
         std::vector<uint8_t> bad = make_indexed(image, false, 0);
         for (size_t i = bad.size() / 2; i < bad.size() / 2 + 4000; i++)
@@ -374,6 +383,23 @@ int main(int argc, char **argv) {
     ZTEST_CHECK_EQ(error, Z_ERROR_FORMAT);
     ZTEST_CHECK(zd_open((dir / "absent.iso").string().c_str(), &error) == nullptr);
     ZTEST_CHECK_EQ(error, Z_ERROR_NOT_FOUND);
+
+    /* A packed file is no image either, but is told apart. */
+    ZTEST_CHECK(!zd_is_packed_file((dir / "junk.iso").string().c_str()));
+    ZTEST_CHECK(!zd_is_packed_file((dir / "absent.iso").string().c_str()));
+    ZTEST_CHECK(!zd_is_packed_file((dir / "test.iso").string().c_str()));
+    for (const char *start :
+         {"377ABCAF271C0004", "504B030414000000", "504B0708504B0304", "526172211A0700CF", "526172211A070100",
+          "1F8B080000000000", "FD377A585A000004", "425A683931415926", "28B52FFD04880000"}) {
+        std::vector<uint8_t> data = synthetic_iso::pattern(5000, 3);
+        for (size_t i = 0; i < 8; i++)
+            data[i] = static_cast<uint8_t>(std::stoi(std::string(start + 2 * i, 2), nullptr, 16));
+        write_file(dir / "packed.bin", data);
+        ZTEST_CHECK(zd_open((dir / "packed.bin").string().c_str(), &error) == nullptr);
+        ZTEST_CHECK(zd_is_packed_file((dir / "packed.bin").string().c_str()));
+        write_file(dir / "short.bin", std::vector<uint8_t>(data.begin(), data.begin() + 5));
+        ZTEST_CHECK(!zd_is_packed_file((dir / "short.bin").string().c_str()));
+    }
 
     std::filesystem::remove_all(dir);
     ZTEST_END();

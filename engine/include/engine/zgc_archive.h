@@ -13,6 +13,7 @@
 #define ZOHAR_ZGC_ARCHIVE_H
 
 #include "zohar/zd.h"
+#include "zohar/zfs.h"
 
 #include <cstdint>
 #include <string>
@@ -37,6 +38,9 @@ class ArchiveGroup {
      * empty). Returns a ZError, Z_ERROR_NOT_FOUND when the disc has no piece of the group. */
     int open(ZdDisc *disc, int group, ArchiveNames names, const char *root);
     const std::vector<ArchiveFile> &files() const { return files_; }
+    /* The files in the order they lie on the disc, for reading all of them. The directory jumps back and forth: a
+     * packed image, which is unpacked while it is read, would start again at each jump back. */
+    std::vector<const ArchiveFile *> files_by_position() const;
     uint32_t directory_sectors() const { return directory_sectors_; }
     uint64_t total_sectors() const { return total_sectors_; }
     /* Reads stored bytes of a file. */
@@ -62,6 +66,16 @@ class ArchiveGroup {
     ArchiveNames names_ = ArchiveNames::Whole;
     std::string root_;
 };
+
+/* The end of a run that did not come to the end of a pack of the disc's files. What is complete stays for a run that
+ * goes on, but nothing that was read of a damaged image: what came before can be wrong too, and another copy of the
+ * disc would go on after it. */
+void leave_disc_pack(ZpkWriter *writer, int result);
+/* Before a pack gets its name, when the disc was read to its end: an image that has a checksum is checked (zd_check),
+ * so that a pack with its final name is made of a whole image. */
+int check_whole_disc(ZdDisc *disc, std::string &error);
+/* Gives a pack its name. The writer is freed either way. */
+int finish_disc_pack(ZpkWriter *writer, const std::string &pack_path, std::string &error);
 
 } // namespace zgc
 

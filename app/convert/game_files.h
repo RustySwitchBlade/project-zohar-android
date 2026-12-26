@@ -17,6 +17,9 @@ std::vector<std::string> game_pack_names(const ZGameModule *game);
 /* The bytes of the packs in the folder, with what a stopped conversion left of them (NAME.part and
  * NAME.journal). 0 when there are none. */
 uint64_t game_files_bytes(const ZGameModule *game, const std::string &folder);
+/* What of them a conversion of the disc does not write again: what a stopped one left, and for a game of several
+ * discs, when the data there are of the disc's program, the packs that are finished. */
+uint64_t game_files_reused(const ZGameModule *game, const std::string &folder, int disc, bool same_program);
 /* Deletes those files and nothing else. It ends at the first one that cannot be deleted, as while a
  * game plays from it, and names it in failed. */
 bool game_files_remove(const ZGameModule *game, const std::string &folder, std::string &failed);
