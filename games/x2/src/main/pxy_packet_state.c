@@ -68,6 +68,8 @@
 #include "zohar/zr_scene.h"
 #include "x2_options.h"
 
+#include <stdlib.h>
+
 /* The reflection matrix and the words packed into its last column and row. */
 typedef union PxyBreakMatrix {
     Matrix4 rows;
@@ -1791,8 +1793,34 @@ void x2_pxyShadowCastersClear(void) {
 #define BREAK_VIF_MSCNT 0x17u
 #define BREAK_VIF_UNPACK 0x60u
 #define BREAK_BATCH_QUADWORDS 1024u
+#define BREAK_UP_CACHE_SLOTS 64
 
 static int break_up_warned;
+
+typedef struct BreakUpCacheEntry {
+    const PxyHeader *header;
+    int entry_index;
+    uint32_t run_count;
+    int valid;
+    int32_t *counts;
+} BreakUpCacheEntry;
+
+static BreakUpCacheEntry break_up_cache[BREAK_UP_CACHE_SLOTS];
+static int break_up_cache_used;
+static int break_up_cache_next;
+static uint32_t break_up_cache_gen;
+
+static void break_up_cache_clear(void) {
+    int i;
+    for (i = 0; i < break_up_cache_used; i++) {
+        free(break_up_cache[i].counts);
+        break_up_cache[i].counts = 0;
+        break_up_cache[i].header = 0;
+        break_up_cache[i].valid = 0;
+    }
+    break_up_cache_used = 0;
+    break_up_cache_next = 0;
+}
 
 /*
  * The number of the first triangle of each strip of the part's block, in the order of the twin's
@@ -1809,10 +1837,24 @@ static const int32_t *break_up_counts(const PxyPacket *packet, const PxyPart *pa
     const u8 *at, *end;
     int32_t *counts;
     uint32_t runs = 0;
-    int open = 0, over = 0;
+    uint32_t gen;
+    int open = 0, over = 0, i;
 
     if (run_count == 0)
         return 0;
+    gen = x2_models_generation();
+    if (break_up_cache_gen != gen) {
+        break_up_cache_clear();
+        break_up_cache_gen = gen;
+    }
+    for (i = 0; i < break_up_cache_used; i++) {
+        if (break_up_cache[i].header == header && break_up_cache[i].entry_index == part->entryIndex &&
+            break_up_cache[i].run_count == run_count) {
+            if (break_up_cache[i].valid <= 0 || break_up_cache[i].counts == 0)
+                return 0;
+            return x2_nml_frame_copy(break_up_cache[i].counts, (size_t)run_count * sizeof(*counts));
+        }
+    }
     entry = (const PxyTableEntry *)((const u8 *)header + header->entryTableOffset) + part->entryIndex;
     at = (const u8 *)header + entry->offset;
     end = at + (size_t)entry->count * 16;
@@ -1887,15 +1929,41 @@ static const int32_t *break_up_counts(const PxyPacket *packet, const PxyPart *pa
             }
         }
     }
-    if (over || runs != run_count) {
-        if (!break_up_warned) {
-            break_up_warned = 1;
-            zlog_write(zlog_channel("x2.draw"), ZLOG_WARN,
-                       "the break-up of '%s' found %u%s strips in part %d's stream where its twin has %u runs: every "
-                       "strip of it counts its triangles from 0",
-                       header->name, runs, over ? " or more" : "", part->entryIndex, run_count);
+    {
+        int slot;
+        BreakUpCacheEntry *ce;
+
+        if (break_up_cache_used < BREAK_UP_CACHE_SLOTS) {
+            slot = break_up_cache_used++;
+        } else {
+            slot = break_up_cache_next;
+            break_up_cache_next = (break_up_cache_next + 1) % BREAK_UP_CACHE_SLOTS;
+            free(break_up_cache[slot].counts);
+            break_up_cache[slot].counts = 0;
         }
-        return 0;
+        ce = &break_up_cache[slot];
+        ce->header = header;
+        ce->entry_index = part->entryIndex;
+        ce->run_count = run_count;
+        if (over || runs != run_count) {
+            ce->valid = -1;
+            ce->counts = 0;
+            if (!break_up_warned) {
+                break_up_warned = 1;
+                zlog_write(zlog_channel("x2.draw"), ZLOG_WARN,
+                           "the break-up of '%s' found %u%s strips in part %d's stream where its twin has %u runs: "
+                           "every strip of it counts its triangles from 0",
+                           header->name, runs, over ? " or more" : "", part->entryIndex, run_count);
+            }
+            return 0;
+        }
+        ce->counts = malloc((size_t)run_count * sizeof(*counts));
+        if (ce->counts != 0) {
+            memcpy(ce->counts, counts, (size_t)run_count * sizeof(*counts));
+            ce->valid = 1;
+        } else {
+            ce->valid = 0;
+        }
     }
     return counts;
 }
@@ -2427,9 +2495,16 @@ void x2_pxyDrawPartData(void) {
     if (x2_pxyPartStyle == 6 && !screen_sampled_part(&item, model))
         return;
     if (casters_on) {
+        const PxyPacket *root = batch_root_packet(packet);
         ZrCullBlock cull;
 
-        if (packet->header->nJointMatrix != 0 && packet->matrixTable != 0 && packet->center.w > 0.0f) {
+        if (packet != root && root->header->nJointMatrix != 0 && root->matrixTable != 0 && root->center.w > 0.0f) {
+            /* Attached child packets keep local/origin packet->center; use the parent's animated world sphere. */
+            cull.sphere[0] = root->center.x;
+            cull.sphere[1] = root->center.y;
+            cull.sphere[2] = root->center.z;
+            cull.sphere[3] = root->center.w;
+        } else if (packet->header->nJointMatrix != 0 && packet->matrixTable != 0 && packet->center.w > 0.0f) {
             /* Skinned models animate away from bind-pose part->sphere, so use the animated world sphere. */
             cull.sphere[0] = packet->center.x;
             cull.sphere[1] = packet->center.y;

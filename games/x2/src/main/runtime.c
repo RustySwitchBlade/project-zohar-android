@@ -374,6 +374,7 @@ int x2_runtimeSetLastDan(void) {
 int x2_runtimeSetPlayer(SbThread *thread) {
     struct XenoActor *actor = x2_uwamonoRecords[x2_uwamonoCurrentIndex].body.actor;
     int childKey;
+    int childIndex;
 
     if (x2_VM_PLUGIN_CNT_GET(thread) < 5) {
         x2_sbSlotJumpRequest(thread, 2);
@@ -416,12 +417,16 @@ int x2_runtimeSetPlayer(SbThread *thread) {
         x2_vmArgTagIsZero(thread, 11) != 0 ? x2_gameWork.bounceDivisor : (float)x2_vmArgGet(thread, 11) / 100.0f;
     if (x2_vmArgTagIsZero(thread, 12) == 0) {
         childKey = x2_vmArgGet(thread, 12);
+        childIndex = x2_uwamonoFindIndexByShortKey((short)(childKey >= 0 ? childKey : -childKey));
+        if (childIndex == -1) {
+            return 1;
+        }
         if (childKey >= 0) {
             x2_XenoActorAttachChildToJoint(x2_uwamonoRecords[x2_uwamonoCurrentIndex].body.actor,
-                                        x2_uwamonoRecords[x2_uwamonoFindIndexByShortKey((short)childKey)].body.actor, 0x4D);
+                                           x2_uwamonoRecords[childIndex].body.actor, 0x4D);
         } else {
             x2_XenoActorReleaseChild(x2_uwamonoRecords[x2_uwamonoCurrentIndex].body.actor,
-                                  x2_uwamonoRecords[x2_uwamonoFindIndexByShortKey((short)-childKey)].body.actor);
+                                     x2_uwamonoRecords[childIndex].body.actor);
         }
     }
     return 1;
@@ -718,6 +723,9 @@ int x2_runtimeSetElevator(SbThread *call) {
     }
     key = x2_vmArgGet(call, 1);
     index = x2_uwamonoFindIndexByShortKey((short)key);
+    if (index == -1) {
+        return 1;
+    }
     elevatorMotion = x2_vmArgGet(call, 2);
     elevatorArg = x2_vmArgGet(call, 3);
     x2_uwamonoRecords[index].elevatorMotion = elevatorMotion;
@@ -974,7 +982,8 @@ int x2_runtimeSetItai(SbThread *call) {
     end = MAP_RECORD_COUNT;
     if (x2_vmArgTagIsZero(call, 3) == 0 && x2_vmArgGet(call, 3) >= 0) {
         first = x2_uwamonoFindIndexByShortKey((short)x2_vmArgGet(call, 3));
-        end = first + 1;
+        /* A key without a record leaves the range empty: the control bit below is still set. */
+        end = first < 0 ? first : first + 1;
     }
     for (index = first; index < end; index++) {
         if (x2_uwamonoRecords[index].kind != MAP_KIND_FREE && x2_uwamonoRecords[index].body.actor != NULL) {

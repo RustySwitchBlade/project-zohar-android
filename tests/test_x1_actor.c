@@ -427,6 +427,7 @@ static EntryRecord pending;
 static int light_calls;
 static int clear_calls;
 static int clip_calls;
+static int clip_result;
 static int global_position_calls;
 
 static void reset_records(void) {
@@ -487,11 +488,11 @@ STAND_IN void x1_nmlModelSetPixelAlpha(int alpha) {
 STAND_IN void x1_nmlModelClear(void) {
     clear_calls++;
 }
-/* The view test of the model library: everything is in view. */
+/* The view test of the model library: everything is in view unless clip_result overrides it. */
 STAND_IN int x1_nmlModelCalcClip(Vector4 *position) {
     (void)position;
     clip_calls++;
-    return 0;
+    return clip_result;
 }
 STAND_IN int x1_nmlModelAskNonLinearCamera(void) {
     return 0;
@@ -977,6 +978,41 @@ static void test_character(void) {
         actor->flags &= ~0x408u;
         run_frame();
         CHECK_INT(entry_count, face != 0 ? 2 : 1);
+    }
+
+    /* Chr.setVisible(false) sets flag 8 without pausing motion: the hidden early-out in
+     * JNT_computeMatrix leaves matrix_buffer[0] at the identity (matching PS2, so un-hidden
+     * parented map units such as ST2510's Bunnie drink do not stay floating at the actor's
+     * last world position), while a visible frustum-clipped actor still keeps its world
+     * placement matrix so >30fps interpolation never flashes toward world origin. */
+    {
+        JntMatrix *root;
+
+        actor->flags |= 8u;
+        run_frame();
+        CHECK_INT(entry_count, 0);
+        root = (JntMatrix *)actor->jointMatrices;
+        CHECK_NEAR(root[0].elements[3][0], 0.0f, 1e-6);
+        CHECK_NEAR(root[0].elements[3][1], 0.0f, 1e-6);
+        CHECK_NEAR(root[0].elements[3][2], 0.0f, 1e-6);
+        actor->flags &= ~8u;
+        run_frame();
+        CHECK_INT(entry_count, face != 0 ? 2 : 1);
+        root = (JntMatrix *)actor->jointMatrices;
+        CHECK_NEAR(root[0].elements[3][0], 1.5f, 1e-6);
+        CHECK_NEAR(root[0].elements[3][1], 0.25f, 1e-6);
+        CHECK_NEAR(root[0].elements[3][2], -2.0f, 1e-6);
+
+        clip_result = 1;
+        slot->flags |= 0x10000000u;
+        run_frame();
+        root = (JntMatrix *)actor->jointMatrices;
+        CHECK_NEAR(root[0].elements[3][0], 1.5f, 1e-6);
+        CHECK_NEAR(root[0].elements[3][1], 0.25f, 1e-6);
+        CHECK_NEAR(root[0].elements[3][2], -2.0f, 1e-6);
+        slot->flags &= ~0x10000000u;
+        clip_result = 0;
+        run_frame();
     }
 
     /* Dropping the motion gives the rest pose and an idle clock. */

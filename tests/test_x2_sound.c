@@ -318,14 +318,14 @@ static size_t build_prj(uint8_t *out) {
 
 static size_t build_smf(uint8_t *out) {
     static const uint8_t track[] = {
-        0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20, /* tempo 500,000 us */
-        0x00, 0xB0, 0x00, BANK_SLOT,              /* bank select */
-        0x00, 0xC0, 0x00,                         /* program 0 */
-        0x00, 0xB0, 0x63, 0x00,                   /* loop start mark */
-        0x00, 0x90, NOTE_ONE_SHOT, 0x7F,          /* note on */
-        0x81, 0x70, 0x90, NOTE_ONE_SHOT, 0x00,    /* 240 ticks later: its end */
-        0x81, 0x70, 0xB0, 0x63, 0x01,             /* 240 ticks later: loop end mark */
-        0x00, 0xFF, 0x2F, 0x00,                   /* end of track */
+        0x00, 0xFF, 0x51,          0x03,          0x07, 0xA1, 0x20, /* tempo 500,000 us */
+        0x00, 0xB0, 0x00,          BANK_SLOT,                       /* bank select */
+        0x00, 0xC0, 0x00,                                           /* program 0 */
+        0x00, 0xB0, 0x63,          0x00,                            /* loop start mark */
+        0x00, 0x90, NOTE_ONE_SHOT, 0x7F,                            /* note on */
+        0x81, 0x70, 0x90,          NOTE_ONE_SHOT, 0x00,             /* 240 ticks later: its end */
+        0x81, 0x70, 0xB0,          0x63,          0x01,             /* 240 ticks later: loop end mark */
+        0x00, 0xFF, 0x2F,          0x00,                            /* end of track */
     };
 
     memcpy(out, "MThd", 4);
@@ -635,8 +635,7 @@ static void test_adx(void) {
         int16_t spare_history[2] = {history[0][0], history[0][1]};
         int16_t spare[32];
 
-        CHECK_INT(x2_adx_decode_frame(adx + ADX_DATA + ADX_FRAMES * 36, 18, info.coefficient, spare_history, spare),
-                  1);
+        CHECK_INT(x2_adx_decode_frame(adx + ADX_DATA + ADX_FRAMES * 36, 18, info.coefficient, spare_history, spare), 1);
     }
     for (i = 0; i < ADX_SAMPLES; i++) {
         int channel;
@@ -995,7 +994,7 @@ static void test_pitch_bend_vibrato_tune_porta(void) {
     reset_channel_for_extra(SE_UNIT, 0, 0);
     x2_snd_midi(SE_UNIT, message(0xB0, 101, 0));
     x2_snd_midi(SE_UNIT, message(0xB0, 100, 0));
-    x2_snd_midi(SE_UNIT, message(0xB0, 6, 127)); /* unclamped would saturate to 0x3FFF */
+    x2_snd_midi(SE_UNIT, message(0xB0, 6, 127));  /* unclamped would saturate to 0x3FFF */
     x2_snd_midi(SE_UNIT, message(0xE0, 0, 0x60)); /* 0x3000 = +0.5 full bend */
     x2_snd_midi(SE_UNIT, message(0x90, 60, 127));
     voice = find_first_active_voice();
@@ -1082,38 +1081,92 @@ static void test_pitch_bend_vibrato_tune_porta(void) {
 }
 
 static void test_choke_and_polyphony(void) {
-    /* Same-note polyphony when group == 0: two strikes produce two voices, each note_off releases one. */
-    reset_channel_for_extra(SE_UNIT, 0, 0);
-    x2_snd_midi(SE_UNIT, message(0x90, 60, 127));
-    x2_snd_midi(SE_UNIT, message(0x90, 60, 127));
+    /* Same-note polyphony on music unit when group == 0: two strikes produce two voices, each note_off releases one. */
+    reset_channel_for_extra(MUSIC_UNIT, 0, 0);
+    x2_snd_midi(MUSIC_UNIT, message(0x90, 60, 127));
+    x2_snd_midi(MUSIC_UNIT, message(0x90, 60, 127));
     render_peak(480);
     CHECK_INT(active_voices(), 2);
-    x2_snd_midi(SE_UNIT, message(0x80, 60, 0));
+    x2_snd_midi(MUSIC_UNIT, message(0x80, 60, 0));
     render_peak(48000);
     CHECK_INT(active_voices(), 1);
-    x2_snd_midi(SE_UNIT, message(0x80, 60, 0));
+    x2_snd_midi(MUSIC_UNIT, message(0x80, 60, 0));
     render_peak(48000);
     CHECK_INT(active_voices(), 0);
 
     /* Two-layer same-note polyphony: first note_off releases only the first stereo pair. */
-    x2_snd_midi(SE_UNIT, message(0x90, 4, 127)); /* key 4 = 2 layers */
-    x2_snd_midi(SE_UNIT, message(0x90, 4, 127));
+    x2_snd_midi(MUSIC_UNIT, message(0x90, 4, 127)); /* key 4 = 2 layers */
+    x2_snd_midi(MUSIC_UNIT, message(0x90, 4, 127));
     render_peak(480);
     CHECK_INT(active_voices(), 4);
-    x2_snd_midi(SE_UNIT, message(0x80, 4, 0));
+    x2_snd_midi(MUSIC_UNIT, message(0x80, 4, 0));
     render_peak(48000);
     CHECK_INT(active_voices(), 2);
-    x2_snd_midi(SE_UNIT, message(0x80, 4, 0));
+    x2_snd_midi(MUSIC_UNIT, message(0x80, 4, 0));
     render_peak(48000);
     CHECK_INT(active_voices(), 0);
 
     /* Exclusive choke group (KEYp +0x0B = 1): note 3 chokes one-shot note 2 on the same channel. */
-    x2_snd_midi(SE_UNIT, message(0x90, 2, 127)); /* key 2: group 1, one-shot looping */
-    x2_snd_midi(SE_UNIT, message(0x80, 2, 0));   /* one-shot ignores note_off */
+    x2_snd_midi(MUSIC_UNIT, message(0x90, 2, 127)); /* key 2: group 1, one-shot looping */
+    x2_snd_midi(MUSIC_UNIT, message(0x80, 2, 0));   /* one-shot ignores note_off */
     render_peak(4800);
     CHECK_INT(active_voices(), 1);
-    x2_snd_midi(SE_UNIT, message(0x90, 3, 127)); /* key 3: group 1 -> chokes note 2 */
-    x2_snd_midi(SE_UNIT, message(0x80, 3, 0));
+    x2_snd_midi(MUSIC_UNIT, message(0x90, 3, 127)); /* key 3: group 1 -> chokes note 2 */
+    x2_snd_midi(MUSIC_UNIT, message(0x80, 3, 0));
+    render_peak(48000);
+    CHECK_INT(active_voices(), 0);
+}
+
+static void test_effect_restart_and_one_shot_loop(void) {
+    static const struct {
+        int note, voices;
+    } looping_keys[] = {{60, 1}, {4, 2}}; /* 1-layer and 2-layer looping SE */
+    size_t i;
+    int strike;
+
+    /* Repeated strikes of a looping SE replace the previous instance so one stop clears it. */
+    reset_channel_for_extra(SE_UNIT, 0, 0);
+    for (i = 0; i < sizeof(looping_keys) / sizeof(looping_keys[0]); i++) {
+        for (strike = 0; strike < 4; strike++) {
+            x2_snd_midi(SE_UNIT, message(0x90, looping_keys[i].note, 127));
+            render_peak(4800);
+            CHECK_INT(active_voices(), looping_keys[i].voices);
+        }
+        x2_snd_midi(SE_UNIT, message(0x80, looping_keys[i].note, 0));
+        render_peak(48000);
+        CHECK_INT(active_voices(), 0);
+    }
+
+    /* A one-shot SE over a looping ADPCM sample (like CF_KUK11[5] in the fishing minigame)
+     * stops automatically after one playback pass (ENDX) even without note_off, and rapid
+     * re-triggers never stack. */
+    reset_channel_for_extra(SE_UNIT, 0, 0);
+    x2_snd_midi(SE_UNIT, message(0x90, 2, 127)); /* key 2: looping, one_shot=0xFF */
+    render_peak(96);                             /* 2 ms: before first ENDX (5.25 ms) */
+    CHECK_INT(active_voices(), 1);
+    x2_snd_midi(SE_UNIT, message(0x90, 2, 127)); /* rapid re-trigger replaces active voice */
+    render_peak(4800);                           /* past ENDX + release decay */
+    CHECK_INT(active_voices(), 0);
+
+    /* Stopping a looping one-shot SE before ENDX (like CF_KUK[10] window wiping via
+     * x2_seVoiceStop: CC_EXPRESSION=0 + note_off) releases it immediately so a later start
+     * does not unmute or stack a previous instance. */
+    reset_channel_for_extra(SE_UNIT, 0, 0);
+    x2_snd_midi(SE_UNIT, message(0x90, 2, 127));
+    render_peak(96);
+    CHECK_INT(active_voices(), 1);
+    x2_snd_midi(SE_UNIT, message(0xB0, 11, 0));
+    x2_snd_midi(SE_UNIT, message(0x80, 2, 0));
+    render_peak(4800);
+    CHECK_INT(active_voices(), 0);
+
+    /* Non-looping one-shot effects still overlap polyphonically and ignore note_off. */
+    send_note(SE_UNIT, SE_CHANNEL, 0, NOTE_ONE_SHOT);
+    render_peak(480);
+    send_note(SE_UNIT, SE_CHANNEL, 0, NOTE_ONE_SHOT);
+    x2_snd_midi(SE_UNIT, message(0x80 | SE_CHANNEL, NOTE_ONE_SHOT, 0));
+    render_peak(480);
+    CHECK_INT(active_voices(), 2);
     render_peak(48000);
     CHECK_INT(active_voices(), 0);
 }
@@ -1123,12 +1176,12 @@ static void test_cores_and_priority(void) {
     int found_high_pitch;
 
     /* Core 0 (voices 0..23) vs Core 1 (voices 24..47) routing by (layer->mode & 1). */
-    reset_channel_for_extra(SE_UNIT, 0, 0); /* key 0 -> Core 0 */
-    reset_channel_for_extra(SE_UNIT, 1, 1); /* key 1 -> Core 1 */
-    x2_snd_midi(SE_UNIT, message(0x90 | 0, 60, 127));
+    reset_channel_for_extra(MUSIC_UNIT, 0, 0); /* key 0 -> Core 0 */
+    reset_channel_for_extra(MUSIC_UNIT, 1, 1); /* key 1 -> Core 1 */
+    x2_snd_midi(MUSIC_UNIT, message(0x90 | 0, 60, 127));
     CHECK_INT(active_voices_in_core(0), 1);
     CHECK_INT(active_voices_in_core(1), 0);
-    x2_snd_midi(SE_UNIT, message(0x90 | 1, 60, 127));
+    x2_snd_midi(MUSIC_UNIT, message(0x90 | 1, 60, 127));
     CHECK_INT(active_voices_in_core(0), 1);
     CHECK_INT(active_voices_in_core(1), 1);
     x2_snd_all_sound_off();
@@ -1137,19 +1190,19 @@ static void test_cores_and_priority(void) {
 
     /* Priority polarity: 0 = highest, 127 = lowest. Fill Core 0 with 23 prio-0 voices and 1 prio-127
      * voice (at note 72 = 2x pitch). A prio-64 note must steal the prio-127 voice. */
-    reset_channel_for_extra(SE_UNIT, 0, 0);
-    reset_channel_for_extra(SE_UNIT, 1, 0);
-    reset_channel_for_extra(SE_UNIT, 2, 0);
-    x2_snd_set_channel_priority(SE_UNIT, 0, 0);
-    x2_snd_set_channel_priority(SE_UNIT, 1, 127);
-    x2_snd_set_channel_priority(SE_UNIT, 2, 64);
+    reset_channel_for_extra(MUSIC_UNIT, 0, 0);
+    reset_channel_for_extra(MUSIC_UNIT, 1, 0);
+    reset_channel_for_extra(MUSIC_UNIT, 2, 0);
+    x2_snd_set_channel_priority(MUSIC_UNIT, 0, 0);
+    x2_snd_set_channel_priority(MUSIC_UNIT, 1, 127);
+    x2_snd_set_channel_priority(MUSIC_UNIT, 2, 64);
     for (i = 0; i < 23; i++)
-        x2_snd_midi(SE_UNIT, message(0x90 | 0, 60, 127));
-    x2_snd_midi(SE_UNIT, message(0x90 | 1, 72, 127)); /* unique pitch 2 * ZA_PITCH_UNITY */
+        x2_snd_midi(MUSIC_UNIT, message(0x90 | 0, 60, 127));
+    x2_snd_midi(MUSIC_UNIT, message(0x90 | 1, 72, 127)); /* unique pitch 2 * ZA_PITCH_UNITY */
     CHECK_INT(active_voices_in_core(0), 24);
     CHECK_INT(active_voices_in_core(1), 0);
 
-    x2_snd_midi(SE_UNIT, message(0x90 | 2, 60, 127)); /* steals prio-127 voice */
+    x2_snd_midi(MUSIC_UNIT, message(0x90 | 2, 60, 127)); /* steals prio-127 voice */
     CHECK_INT(active_voices_in_core(0), 24);
     found_high_pitch = 0;
     for (i = 0; i < ZA_VOICES_PER_CORE; i++) {
@@ -1165,9 +1218,9 @@ static void test_cores_and_priority(void) {
     x2_snd_all_sound_off();
     render_peak(4800);
     for (i = 0; i < ZA_VOICES_PER_CORE; i++)
-        x2_snd_midi(SE_UNIT, message(0x90 | 0, 60, 127));
+        x2_snd_midi(MUSIC_UNIT, message(0x90 | 0, 60, 127));
     CHECK_INT(active_voices_in_core(0), 24);
-    x2_snd_midi(SE_UNIT, message(0x90 | 1, 72, 127)); /* prio 127 still steals oldest prio-0 voice */
+    x2_snd_midi(MUSIC_UNIT, message(0x90 | 1, 72, 127)); /* prio 127 still steals oldest prio-0 voice */
     found_high_pitch = 0;
     for (i = 0; i < ZA_VOICES_PER_CORE; i++) {
         ZaVoiceInfo info;
@@ -1178,9 +1231,9 @@ static void test_cores_and_priority(void) {
     }
     CHECK_INT(found_high_pitch, 1);
 
-    x2_snd_set_channel_priority(SE_UNIT, 0, 0);
-    x2_snd_set_channel_priority(SE_UNIT, 1, 0);
-    x2_snd_set_channel_priority(SE_UNIT, 2, 0);
+    x2_snd_set_channel_priority(MUSIC_UNIT, 0, 0);
+    x2_snd_set_channel_priority(MUSIC_UNIT, 1, 0);
+    x2_snd_set_channel_priority(MUSIC_UNIT, 2, 0);
     x2_snd_all_sound_off();
     render_peak(4800);
     CHECK_INT(active_voices(), 0);
@@ -1193,13 +1246,15 @@ static void test_sequence_loop_sustain_and_fast_stop(void) {
      *   - note 2  (key 2: one_shot):  must survive loop_end so percussion/one-shots ring out,
      *     while x2_snd_sequence_stop must fast-release even one-shots. */
     static const uint8_t track[] = {
-        0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20, /* tempo 500,000 us */
-        0x00, 0xB0, 0x00, EXTRA_BANK_SLOT,        /* bank select */
-        0x00, 0xC0, 0x00,                         /* program 0 */
-        0x00, 0x90, 0x3C, 0x7F,                   /* note 60 (looping, !one_shot) */
-        0x00, 0x90, 0x02, 0x7F,                   /* note 2  (looping, one_shot) */
-        0x00, 0xB0, 0x63, 0x00,                   /* loop start */
-        0x81, 0x70, 0xB0, 0x63, 0x01,             /* 240 ticks later: loop end */
+        0x00, 0xFF, 0x51, 0x03,
+        0x07, 0xA1, 0x20,                  /* tempo 500,000 us */
+        0x00, 0xB0, 0x00, EXTRA_BANK_SLOT, /* bank select */
+        0x00, 0xC0, 0x00,                  /* program 0 */
+        0x00, 0x90, 0x3C, 0x7F,            /* note 60 (looping, !one_shot) */
+        0x00, 0x90, 0x02, 0x7F,            /* note 2  (looping, one_shot) */
+        0x00, 0xB0, 0x63, 0x00,            /* loop start */
+        0x81, 0x70, 0xB0, 0x63,
+        0x01, /* 240 ticks later: loop end */
         0x00, 0xFF, 0x2F, 0x00,
     };
     uint8_t smf[128];
@@ -1230,6 +1285,79 @@ static void test_sequence_loop_sustain_and_fast_stop(void) {
     render_peak(4800);
     CHECK_INT(active_voices(), 0);
     x2_snd_sequence_free(0x202);
+}
+
+static void test_loop_mark_disarms_fx_nrpn(void) {
+    /* Mirrors 012_lasdan.mid (Space Time Anomaly):
+     *   - Channel 0 configures FX1 Echo via NRPNs ending on 3/19 = 60 (feedback = 60).
+     *   - Channel 0 then sends CC 99 = 0 (loop start / NRPN MSB = 0).
+     *   - Later, Channel 0 sends CC 6 = 0 (Data Entry = 0 during a Channel Reset).
+     * Because CC 99 = 0 must disarm NRPN 3/19, FX1 feedback must stay 60 rather than being
+     * overwritten to 0 (which leaves ZA_REVERB_ECHO at its -99.22% default vWALL). */
+    static const uint8_t track[] = {
+        0x00, 0xFF, 0x51, 0x03,
+        0x07, 0xA1, 0x20,                  /* tempo 500,000 us */
+        0x00, 0xB0, 0x00, EXTRA_BANK_SLOT, /* bank select */
+        0x00, 0xC0, 0x01,                  /* program 1 -> Core 1 */
+        0x00, 0xB0, 0x5B, 0x7F,            /* reverb send = 127 */
+        0x00, 0xB0, 0x63, 0x02,
+        0x00, 0xB0, 0x62, 0x10,
+        0x00, 0xB0, 0x06, ZA_REVERB_ECHO, /* NRPN 2/16 = ECHO */
+        0x00, 0xB0, 0x63, 0x03,
+        0x00, 0xB0, 0x62, 0x10,
+        0x00, 0xB0, 0x06, 100, /* NRPN 3/16 = vol 100 */
+        0x00, 0xB0, 0x63, 0x03,
+        0x00, 0xB0, 0x62, 0x11,
+        0x00, 0xB0, 0x06, 64, /* NRPN 3/17 = pan 64 */
+        0x00, 0xB0, 0x63, 0x03,
+        0x00, 0xB0, 0x62, 0x12,
+        0x00, 0xB0, 0x06, 117, /* NRPN 3/18 = delay 117 */
+        0x00, 0xB0, 0x63, 0x03,
+        0x00, 0xB0, 0x62, 0x13,
+        0x00, 0xB0, 0x06, 60,   /* NRPN 3/19 = feedback 60 */
+        0x00, 0xB0, 0x63, 0x00, /* loop start (CC 99 = 0) -> must disarm NRPN 3/19 */
+        0x00, 0xB0, 0x06, 0x00, /* Channel Reset Data Entry = 0 -> must NOT clobber feedback */
+        0x00, 0x90, 0x3C, 0x7F, /* note 60 on Core 1 */
+        0x81, 0x70, 0x80, 0x3C,
+        0x00, /* 240 ticks (250 ms) later: note off */
+        0x00, 0xFF, 0x2F, 0x00,
+    };
+    uint8_t smf[256];
+    size_t smf_size;
+    int tail_early;
+    int tail_late;
+
+    memcpy(smf, "MThd", 4);
+    put32be(smf + 4, 6);
+    put16be(smf + 8, 0);
+    put16be(smf + 10, 1);
+    put16be(smf + 12, 480);
+    memcpy(smf + 14, "MTrk", 4);
+    put32be(smf + 18, sizeof(track));
+    memcpy(smf + 22, track, sizeof(track));
+    smf_size = 22 + sizeof(track);
+
+    x2_snd_set_effect_type(1, ZA_REVERB_OFF);
+    x2_snd_set_effect_volume(1, 0);
+    x2_snd_channel_reset(MUSIC_UNIT, 0);
+
+    CHECK_INT(x2_snd_sequence_load(0x203, smf, smf_size), 0);
+    CHECK_INT(x2_snd_sequence_play(MUSIC_UNIT, 0x203, MUSIC_PLAYER, 1), 0);
+    CHECK(render_peak(14400) > AUDIBLE); /* 300 ms: note plays + releases */
+    CHECK_INT(active_voices(), 0);
+
+    /* Early echo tail (~0.3..1.0 s) is audible, then decays rapidly with feedback = 60 (~-47%). */
+    tail_early = render_peak(33600);
+    CHECK(tail_early > 100);
+    render_peak(48000 * 3); /* 3 s decay */
+    tail_late = render_peak(24000);
+    printf("echo tail after CC 99=0 + CC 6=0: early %d, late %d\n", tail_early, tail_late);
+    CHECK(tail_late < tail_early / 10);
+
+    x2_snd_sequence_free(0x203);
+    x2_snd_set_effect_type(1, ZA_REVERB_OFF);
+    x2_snd_set_effect_volume(1, 0);
+    render_peak(4800);
 }
 
 static size_t build_adx_custom(uint8_t *out, int channels, uint32_t rate, int frames, int16_t (*signal_fn)(int, int)) {
@@ -1363,8 +1491,10 @@ int main(void) {
     test_reverb_unified_and_core_split();
     test_pitch_bend_vibrato_tune_porta();
     test_choke_and_polyphony();
+    test_effect_restart_and_one_shot_loop();
     test_cores_and_priority();
     test_sequence_loop_sustain_and_fast_stop();
+    test_loop_mark_disarms_fx_nrpn();
     test_adx_mono_and_resample();
 
     x2_snd_shutdown();

@@ -37,6 +37,7 @@ const char *const kIntegerAspects[] = {"4:3", "square", "640x448", "whole-pair"}
 const char *const kPictureAspects[] = {"4:3", "16:10", "16:9", "21:9", "32:9"};
 const int kPictureAspectX[] = {4, 16, 16, 64, 32};
 const int kPictureAspectY[] = {3, 10, 9, 27, 9};
+const char *const kCutsceneAspects[] = {"match", "4:3", "16:10", "16:9", "21:9", "32:9"};
 const char *const kInterfaceWidths[] = {"16:9", "picture"};
 const char *const kFilters[] = {"nearest", "linear", "sharp"};
 const char *const kLineBlends[] = {"game", "off", "on"};
@@ -121,6 +122,8 @@ void display_register_options(ZcfgRegistry *r, DisplayOptions *o) {
     o->integer_aspect = zcfg_register_enum(r, "video.integer_aspect", ZR_ASPECT_4_3, kIntegerAspects, 4, &now);
     now.description_key = "settings.video.aspect";
     o->aspect = zcfg_register_enum(r, "video.aspect", 0, kPictureAspects, 5, &now);
+    now.description_key = "settings.video.cutscene_aspect";
+    o->cutscene_aspect = zcfg_register_enum(r, "video.cutscene_aspect", 0, kCutsceneAspects, 6, &now);
     now.description_key = "settings.video.interface_width";
     o->interface_width = zcfg_register_enum(r, "video.interface_width", 1, kInterfaceWidths, 2, &now);
     now.description_key = "settings.video.filter";
@@ -283,18 +286,21 @@ void display_window_desc(const DisplayOptions &o, ZpWindowDesc *desc) {
     desc->y = desc->positioned ? y : 0;
 }
 
-ZrPresentOptions display_present_options(const DisplayOptions &o, int field_rate_millihertz, bool step) {
+ZrPresentOptions display_present_options(const DisplayOptions &o, int field_rate_millihertz, bool step, bool cutscene) {
     ZrPresentOptions p = {};
     p.scale_mode = zcfg_get_int(o.scale);
     p.filter = zcfg_get_int(o.filter);
     p.vsync = step ? ZR_VSYNC_OFF : zcfg_get_int(o.vsync);
     p.integer_aspect = zcfg_get_int(o.integer_aspect);
     p.line_blend = zcfg_get_int(o.line_blend);
-    if (o.aspect) {
-        const int shape = zcfg_get_int(o.aspect);
-        if (shape > 0 && shape < 5)
-            p.picture_width = zr_picture_width_for(kPictureAspectX[shape], kPictureAspectY[shape]);
+    int shape = o.aspect ? zcfg_get_int(o.aspect) : 0;
+    if (cutscene && o.cutscene_aspect) {
+        const int cutscene_choice = zcfg_get_int(o.cutscene_aspect);
+        if (cutscene_choice > 0 && cutscene_choice <= 5)
+            shape = cutscene_choice - 1;
     }
+    if (shape > 0 && shape < 5)
+        p.picture_width = zr_picture_width_for(kPictureAspectX[shape], kPictureAspectY[shape]);
     if (o.interface_width && zcfg_get_int(o.interface_width) == 0)
         p.interface_width = zr_picture_width_for(16, 9);
     /* At most one picture per field (or per frame of a higher rate), evenly spaced, so that the
@@ -385,6 +391,7 @@ struct DisplayRuntime {
     bool step = false;
     int log = 0;
     bool applying_window = false; /* the window mode is being set: its own change is not applied again */
+    bool cutscene_active = false; /* an in-engine cutscene is on screen */
     bool stopped = false;
     /* video.steady_60 (display_steady_turn): the step below the chosen resolution, the seconds of late and of timely
      * pictures in a row, the seconds after a change that count for nothing, and the heaviest second of the last while:
@@ -399,7 +406,7 @@ void apply_present(void *user) {
     DisplayRuntime *d = static_cast<DisplayRuntime *>(user);
     if (d->stopped)
         return;
-    ZrPresentOptions p = display_present_options(d->options, d->field_rate_millihertz, d->step);
+    ZrPresentOptions p = display_present_options(d->options, d->field_rate_millihertz, d->step, d->cutscene_active);
     /* The limiter spaces the pictures of a higher frame rate by that rate's period, and leaves a
      * rate without limit alone. */
     if (p.limit_period_den != 0 && zstep_active()) {
@@ -779,7 +786,7 @@ DisplayRuntime *display_start(const DisplayOptions &o, ZpWindow *window, ZrConte
     d->step = step;
     d->log = log;
     for (ZcfgOption *option :
-         {o.vsync, o.scale, o.integer_aspect, o.filter, o.line_blend, o.aspect, o.interface_width})
+         {o.vsync, o.scale, o.integer_aspect, o.filter, o.line_blend, o.aspect, o.cutscene_aspect, o.interface_width})
         zcfg_on_change(option, apply_present, d);
     zcfg_on_change(o.field_rate, apply_rate, d);
     if (o.frame_rate) {
@@ -1013,4 +1020,12 @@ void display_cycle_window_mode(DisplayRuntime *d) {
 
 void display_on_display_changed(DisplayRuntime *d) {
     apply_display_change(d);
+}
+
+void display_set_cutscene_active(DisplayRuntime *d, bool active) {
+    if (!d || d->stopped || d->cutscene_active == active)
+        return;
+    d->cutscene_active = active;
+    if (d->options.cutscene_aspect && zcfg_get_int(d->options.cutscene_aspect) != 0)
+        apply_present(d);
 }

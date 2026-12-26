@@ -42,6 +42,7 @@ struct DisplayOptions {
     ZcfgOption *scale = nullptr;           /* ZR_SCALE_ FIT, INTEGER, STRETCH */
     ZcfgOption *integer_aspect = nullptr;  /* ZR_ASPECT_ */
     ZcfgOption *aspect = nullptr;          /* the picture's shape, an index of the list of video.aspect */
+    ZcfgOption *cutscene_aspect = nullptr; /* 0 match video.aspect, else 1..5 for 4:3..32:9 during cutscenes */
     ZcfgOption *interface_width = nullptr; /* 0 the middle 16:9, 1 the picture's edges */
     ZcfgOption *filter = nullptr;          /* ZR_PRESENT_ */
     ZcfgOption *line_blend = nullptr;      /* ZR_LINE_BLEND_ */
@@ -121,8 +122,10 @@ void display_field_period(int field_rate_millihertz, int rate, uint64_t *num, ui
  * primary one. */
 int display_chosen(const DisplayOptions &o);
 void display_window_desc(const DisplayOptions &o, ZpWindowDesc *desc);
-/* The present options from the settings. step: a deterministic run, which waits for nothing. */
-ZrPresentOptions display_present_options(const DisplayOptions &o, int field_rate_millihertz, bool step);
+/* The present options from the settings. step: a deterministic run, which waits for nothing.
+ * cutscene: true while an in-engine cutscene is on screen, applying video.cutscene_aspect. */
+ZrPresentOptions display_present_options(const DisplayOptions &o, int field_rate_millihertz, bool step,
+                                         bool cutscene = false);
 
 /* Command line overrides: KEY=VALUE pairs set after the settings file is read and held for the
  * run (zcfg_hold_for_run), so that a file written during the run or at its end keeps the values
@@ -168,6 +171,8 @@ void display_set_resolution(DisplayRuntime *d, int value);      /* DISPLAY_RESOL
 void display_cycle_window_mode(DisplayRuntime *d);
 /* Refreshes the display-matched frame rate and picture options after a display change event. */
 void display_on_display_changed(DisplayRuntime *d);
+/* Updates whether an in-engine cutscene is on screen, switching video.cutscene_aspect at once. */
+void display_set_cutscene_active(DisplayRuntime *d, bool active);
 /* Gives the graphics driver a folder of the program's own for the shaders it has compiled, where
  * the driver keeps all programs' shaders in one of limited size: once that is full it stores no
  * more, and every run compiles its shaders again as they are first used. Before the first context.

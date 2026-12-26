@@ -1671,6 +1671,10 @@ static ZrGpuPipelineDesc normalize_pipeline_desc(const ZrGpuDevice *d, const ZrG
         keyed.color_format = 0;
     } else {
         keyed.color_format = keyed.color_format ? 1 : 0;
+        if (keyed.color_mask == 0) {
+            keyed.blend_enable = 0;
+            keyed.blend_a = keyed.blend_b = keyed.blend_c = keyed.blend_d = 0;
+        }
     }
     if (keyed.second && !keyed.depth_only)
         keyed.second = static_cast<uint8_t>(1 + d->level_rule);
@@ -2043,6 +2047,10 @@ ZrGpuPipeline *create_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc, co
     const auto program_start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 
     auto it = d->handles.find(prep.key);
+    bool built_handle = false;
+    const auto handle_start =
+        (it == d->handles.end() && zlog_enabled(log_channel(), ZLOG_DEBUG)) ? std::chrono::steady_clock::now()
+                                                                            : std::chrono::steady_clock::time_point();
     if (it != d->handles.end()) {
         p->pipeline = it->second;
     } else if (desc.view != ZR_GPU_VIEW_NONE || desc.polygon_lines) {
@@ -2058,11 +2066,13 @@ ZrGpuPipeline *create_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc, co
         p->pipeline = pipeline;
         if (pipeline)
             d->handles[prep.key] = pipeline;
+        built_handle = true;
     } else {
         const bool told = zlog_enabled(log_channel(), ZLOG_DEBUG);
         const auto start = told ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
         p->pipeline = build_render_pipeline_handle(d->device, prep);
         d->handles[prep.key] = p->pipeline;
+        built_handle = true;
         /* The states made while the game runs are those that zr_gpu_warm_draw_programs leaves out: each can cost a
          * phone seconds the first time. */
         if (told)
@@ -2081,6 +2091,16 @@ ZrGpuPipeline *create_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc, co
                    prep.vertex_entry, p->depth_only ? "no fragment stage" : prep.fragment_entry, prep.lit ? ", lit" : "",
                    p->second ? ", second layer" : "", prep.written ? ", extra outputs" : "",
                    prep.program.dither ? ", dithered" : "", p->discards || p->depth_only ? "" : ", no discards");
+    else if (built_handle && zlog_enabled(log_channel(), ZLOG_DEBUG))
+        zlog_write(log_channel(), ZLOG_DEBUG,
+                   "draw pipeline %zu built in %.1f ms: fmt=%u topo=%u mask=0x%x hd=%u dt=%u dw=%u mt=%u mw=%u "
+                   "bl=%u(%u,%u,%u,%u) lit=%u sec=%u out=0x%x ow=0x%x os=%u occ=%u soft=%u dith=%u part=%d disc=%d",
+                   d->handles.size(),
+                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - handle_start).count(),
+                   desc.color_format, desc.topology, desc.color_mask, desc.has_depth, desc.depth_test, desc.depth_write,
+                   desc.mask_test, desc.mask_write, desc.blend_enable, desc.blend_a, desc.blend_b, desc.blend_c,
+                   desc.blend_d, desc.lighting, desc.second, desc.outputs, desc.output_write, desc.output_source,
+                   desc.occlude, desc.soft_particle, desc.dither, part, prep.discards ? 1 : 0);
     return p;
 }
 
@@ -5684,6 +5704,13 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                 state.output_source = ZR_GPU_OUTPUT_VERTEX;
                 enqueue(state);
                 enqueue_zprepass(state);
+                /* EP1 alpha-correction mask clear on lit/second-layer MRT surfaces. */
+                if (l == 1 && s == 1) {
+                    ZrGpuPipelineDesc mc = state;
+                    mc.mask_write = ZR_MASK_WRITE_CLEAR;
+                    enqueue(mc);
+                    enqueue_zprepass(mc);
+                }
                 if (s == 1) {
                     second_one_zero.outputs = second_one_zero.output_write = static_cast<uint8_t>(sets[k]);
                     second_one_zero.output_source = ZR_GPU_OUTPUT_VERTEX;
@@ -5721,45 +5748,83 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             }
         }
         /* The translucent draws that read the ambient occlusion, which write no depth and so have
-         * neither a second layer nor the dither. */
+         * neither a second layer nor the dither. Warmed for main pass and MRT passes (sets + post_set),
+         * both normal and fixed blend and RGBA/RGB masks. */
         if (desc->occlude) {
-            ZrGpuPipelineDesc state = blended;
-            state.lighting = static_cast<uint8_t>(l);
-            state.occlude = 1;
-            enqueue(state, true);
+            const uint8_t occ_c[] = {ZR_SEL_AS, ZR_SEL_FIX};
+            for (uint8_t c : occ_c) {
+                ZrGpuPipelineDesc state = blended;
+                state.lighting = static_cast<uint8_t>(l);
+                state.blend_c = c;
+                state.occlude = 1;
+                enqueue(state, true);
+                ZrGpuPipelineDesc rgb = state;
+                rgb.color_mask = ZR_COLOR_MASK_RGB;
+                enqueue(rgb, true);
+                for (int k = 0; k < set_count; k++) {
+                    ZrGpuPipelineDesc mo = state;
+                    mo.outputs = static_cast<uint8_t>(sets[k]);
+                    mo.output_write = 0;
+                    mo.output_source = 0;
+                    enqueue(mo, true);
+                }
+                if (have_post_set) {
+                    ZrGpuPipelineDesc mo = state;
+                    mo.outputs = static_cast<uint8_t>(post_set);
+                    mo.output_write = 0;
+                    mo.output_source = 0;
+                    enqueue(mo, true);
+                }
+            }
         }
     }
     if (have_post_set) {
-        ZrGpuPipelineDesc state = opaque;
-        state.dither = desc->dither ? 1 : 0;
-        state.outputs = state.output_write = static_cast<uint8_t>(post_set);
-        state.output_source = ZR_GPU_OUTPUT_VERTEX;
-        enqueue(state);
-        enqueue_zprepass(state);
-        state.output_source = ZR_GPU_OUTPUT_ZERO;
-        enqueue(state);
-        enqueue_zprepass(state);
-        if (state.dither) {
-            state.dither = 0;
+        for (int l = 0; l <= (lit ? 1 : 0); l++) {
+            ZrGpuPipelineDesc state = opaque;
+            state.lighting = static_cast<uint8_t>(l);
+            state.dither = desc->dither ? 1 : 0;
+            state.outputs = state.output_write = static_cast<uint8_t>(post_set);
+            state.output_source = ZR_GPU_OUTPUT_VERTEX;
             enqueue(state);
             enqueue_zprepass(state);
+            if (l == 0) {
+                /* Style-2 alpha-group depth prepass with color_mask = NONE inside post-scene pass. */
+                ZrGpuPipelineDesc dpre = state;
+                dpre.color_mask = 0;
+                enqueue(dpre);
+                state.output_source = ZR_GPU_OUTPUT_ZERO;
+                enqueue(state);
+                enqueue_zprepass(state);
+                if (state.dither) {
+                    state.dither = 0;
+                    enqueue(state);
+                    enqueue_zprepass(state);
+                }
+            }
         }
     }
+    /* Style-2 alpha-group depth prepass with color_mask = NONE inside MRT passes. */
+    for (int k = 0; k < set_count; k++) {
+        ZrGpuPipelineDesc dpre = opaque;
+        dpre.color_mask = 0;
+        dpre.dither = desc->dither ? 1 : 0;
+        dpre.outputs = dpre.output_write = static_cast<uint8_t>(sets[k]);
+        dpre.output_source = ZR_GPU_OUTPUT_VERTEX;
+        enqueue(dpre);
+    }
     if (desc->soft_particle) {
-        const uint8_t soft_blends[][4] = {
-            {ZR_SEL_CS, ZR_SEL_CD, ZR_SEL_AS, ZR_SEL_CD},    /* normal alpha blend */
-            {ZR_SEL_CS, ZR_SEL_ZERO, ZR_SEL_ONE, ZR_SEL_CD}, /* additive (kBlend premultiplies) */
-            {ZR_SEL_ZERO, ZR_SEL_CS, ZR_SEL_ONE, ZR_SEL_CD}, /* subtractive (kBlend premultiplies + zero_clamp) */
-        };
-        for (size_t b = 0; b < sizeof(soft_blends) / sizeof(soft_blends[0]); b++) {
-            ZrGpuPipelineDesc state = blended;
-            state.blend_a = soft_blends[b][0];
-            state.blend_b = soft_blends[b][1];
-            state.blend_c = soft_blends[b][2];
-            state.blend_d = soft_blends[b][3];
-            state.soft_particle = 1;
-            enqueue(state, true);
-        }
+        /* want_soft in zr_frame.cpp only activates for normal alpha blend (CS, CD, AS, CD). */
+        ZrGpuPipelineDesc state = blended;
+        state.soft_particle = 1;
+        enqueue(state, true);
+        ZrGpuPipelineDesc gt = state;
+        gt.depth_test = ZR_DEPTH_GREATER;
+        enqueue(gt, true);
+        ZrGpuPipelineDesc rgb = state;
+        rgb.color_mask = ZR_COLOR_MASK_RGB;
+        enqueue(rgb, true);
+        rgb.depth_test = ZR_DEPTH_GREATER;
+        enqueue(rgb, true);
     }
     /* The depth prepass. */
     ZrGpuPipelineDesc depth = {};
@@ -5779,13 +5844,20 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             {ZR_SEL_ZERO, ZR_SEL_CS, ZR_SEL_ONE, ZR_SEL_CD}, /* ZR_BLEND_SUBTRACT / FIXED_SUBTRACT */
             {ZR_SEL_CS, ZR_SEL_CD, ZR_SEL_FIX, ZR_SEL_CD},   /* ZR_BLEND_FIXED */
         };
-        /* Special X2/X3 VFX blends: dest alpha, difference, darken, darken fixed. */
+        /* Special X1/X2/X3 VFX blends: dest alpha, difference, darken, darken fixed, darken fixed add. */
         const uint8_t special_blends[][4] = {
-            {ZR_SEL_CD, ZR_SEL_CS, ZR_SEL_AD, ZR_SEL_CS},    /* ZR_BLEND_DEST_ALPHA */
-            {ZR_SEL_CS, ZR_SEL_CD, ZR_SEL_AS, ZR_SEL_ZERO},  /* ZR_BLEND_DIFFERENCE */
-            {ZR_SEL_CD, ZR_SEL_ZERO, ZR_SEL_AS, ZR_SEL_ZERO},/* ZR_BLEND_DARKEN */
-            {ZR_SEL_CD, ZR_SEL_ZERO, ZR_SEL_FIX, ZR_SEL_ZERO},/* ZR_BLEND_DARKEN_FIXED */
+            {ZR_SEL_CD, ZR_SEL_CS, ZR_SEL_AD, ZR_SEL_CS},      /* ZR_BLEND_DEST_ALPHA */
+            {ZR_SEL_CS, ZR_SEL_CD, ZR_SEL_AS, ZR_SEL_ZERO},    /* ZR_BLEND_DIFFERENCE */
+            {ZR_SEL_CD, ZR_SEL_ZERO, ZR_SEL_AS, ZR_SEL_ZERO},  /* ZR_BLEND_DARKEN */
+            {ZR_SEL_CD, ZR_SEL_ZERO, ZR_SEL_FIX, ZR_SEL_ZERO}, /* ZR_BLEND_DARKEN_FIXED */
+            {ZR_SEL_CD, ZR_SEL_ZERO, ZR_SEL_FIX, ZR_SEL_CS},   /* ZR_BLEND_DARKEN_FIXED_ADD */
         };
+        int all_sets[ZR_GPU_WARM_OUTPUT_SETS + 1] = {};
+        int all_set_count = 0;
+        for (int k = 0; k < set_count; k++)
+            all_sets[all_set_count++] = sets[k];
+        if (have_post_set)
+            all_sets[all_set_count++] = post_set;
         for (size_t b = 0; b < sizeof(core_blends) / sizeof(core_blends[0]); b++) {
             ZrGpuPipelineDesc state = blended;
             state.blend_a = core_blends[b][0];
@@ -5801,26 +5873,61 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             ZrGpuPipelineDesc always = state;
             always.depth_test = ZR_DEPTH_ALWAYS;
             enqueue(always, true);
-            /* RGB-only color mask (alpha write masked off). */
+            /* RGB-only color mask (alpha write masked off), both GEQUAL and ALWAYS. */
             ZrGpuPipelineDesc rgb = state;
             rgb.color_mask = ZR_COLOR_MASK_RGB;
             enqueue(rgb, true);
+            ZrGpuPipelineDesc rgb_always = rgb;
+            rgb_always.depth_test = ZR_DEPTH_ALWAYS;
+            enqueue(rgb_always, true);
+            /* Depth-writing blended draws (alpha-tested cutouts / break-up pieces / overlays). */
+            if (b == 0 || b == 1 || b == 3) {
+                ZrGpuPipelineDesc dw_always = always;
+                dw_always.depth_write = 1;
+                enqueue(dw_always, true);
+                if (desc->dither) {
+                    ZrGpuPipelineDesc dw_dith = state;
+                    dw_dith.depth_write = 1;
+                    dw_dith.dither = 1;
+                    enqueue(dw_dith, true);
+                    if (lit && b == 0) {
+                        dw_dith.lighting = 1;
+                        enqueue(dw_dith, true);
+                    }
+                }
+            }
+            /* Second-layer normal & additive blends (EP3 battle/VFX). */
+            if (second && b < 2) {
+                ZrGpuPipelineDesc sbl = state;
+                sbl.second = 1;
+                enqueue(sbl, true);
+            }
             /* Lit normal & additive blends. */
             if (lit && b < 2) {
                 ZrGpuPipelineDesc lstate = state;
                 lstate.lighting = 1;
-                enqueue(lstate, b == 0);
+                enqueue(lstate, true);
+                ZrGpuPipelineDesc lrgb = lstate;
+                lrgb.color_mask = ZR_COLOR_MASK_RGB;
+                enqueue(lrgb, true);
             }
-            /* Blended in-pass draws inside MRT passes (outputs != 0, output_write = 0). */
-            for (int k = 0; k < set_count; k++) {
+            /* Blended in-pass draws inside MRT passes (sets + post_set; outputs != 0, output_write = 0). */
+            for (int k = 0; k < all_set_count; k++) {
                 ZrGpuPipelineDesc mrt_b = state;
-                mrt_b.outputs = static_cast<uint8_t>(sets[k]);
+                mrt_b.outputs = static_cast<uint8_t>(all_sets[k]);
                 mrt_b.output_write = 0;
                 mrt_b.output_source = 0;
                 enqueue(mrt_b, true);
-                if (lit && b == 0) {
-                    mrt_b.lighting = 1;
-                    enqueue(mrt_b);
+                ZrGpuPipelineDesc mrt_rgb = mrt_b;
+                mrt_rgb.color_mask = ZR_COLOR_MASK_RGB;
+                enqueue(mrt_rgb, true);
+                if (lit && b < 2) {
+                    ZrGpuPipelineDesc mrt_lit = mrt_b;
+                    mrt_lit.lighting = 1;
+                    enqueue(mrt_lit, true);
+                    ZrGpuPipelineDesc mrt_lit_rgb = mrt_lit;
+                    mrt_lit_rgb.color_mask = ZR_COLOR_MASK_RGB;
+                    enqueue(mrt_lit_rgb, true);
                 }
             }
         }
@@ -5833,6 +5940,10 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             enqueue(state, true);
             state.depth_test = ZR_DEPTH_ALWAYS;
             enqueue(state, true);
+            if (b >= 3) {
+                state.depth_write = 1;
+                enqueue(state, true);
+            }
         }
         /* Line topology (opaque, normal blend, additive). */
         {
@@ -5849,13 +5960,45 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             line_bl.blend_c = ZR_SEL_ONE;
             enqueue(line_bl);
         }
-        /* Opaque RGB-only color mask and mask test states (WHERE_SET / WHERE_CLEAR). */
+        /* Opaque color_mask = NONE / ALPHA / RGB-only, depth-test GREATER/ALWAYS, and mask states. */
         {
+            ZrGpuPipelineDesc none_op = opaque;
+            none_op.color_mask = 0;
+            enqueue(none_op);
+            none_op.depth_test = ZR_DEPTH_ALWAYS;
+            enqueue(none_op);
+
+            /* EP1 alpha-channel-only mask/transition quads (color_mask = ALPHA). */
+            ZrGpuPipelineDesc alpha_op = opaque;
+            alpha_op.color_mask = ZR_COLOR_MASK_ALPHA;
+            alpha_op.depth_write = 0;
+            alpha_op.depth_test = ZR_DEPTH_ALWAYS;
+            alpha_op.mask_write = ZR_MASK_WRITE_SET;
+            enqueue(alpha_op);
+            alpha_op.depth_test = ZR_DEPTH_GREATER;
+            alpha_op.mask_write = ZR_MASK_WRITE_CLEAR;
+            enqueue(alpha_op);
+
+            /* Opaque depth_test GREATER with depth_write 0 (EP1 decals/overlays, main + MRT). */
+            ZrGpuPipelineDesc gt_op = opaque;
+            gt_op.depth_test = ZR_DEPTH_GREATER;
+            gt_op.depth_write = 0;
+            enqueue(gt_op);
+            for (int k = 0; k < set_count; k++) {
+                ZrGpuPipelineDesc mrt_gt = gt_op;
+                mrt_gt.outputs = static_cast<uint8_t>(sets[k]);
+                mrt_gt.output_write = 0;
+                mrt_gt.output_source = 0;
+                enqueue(mrt_gt);
+            }
+
             ZrGpuPipelineDesc rgb_op = opaque;
             rgb_op.color_mask = ZR_COLOR_MASK_RGB;
             enqueue(rgb_op);
-            rgb_op.depth_test = ZR_DEPTH_ALWAYS;
             rgb_op.depth_write = 0;
+            rgb_op.depth_test = ZR_DEPTH_GREATER;
+            enqueue(rgb_op);
+            rgb_op.depth_test = ZR_DEPTH_ALWAYS;
             enqueue(rgb_op);
             for (uint8_t mt : {static_cast<uint8_t>(ZR_MASK_TEST_SET), static_cast<uint8_t>(ZR_MASK_TEST_CLEAR)}) {
                 ZrGpuPipelineDesc mop = opaque;
@@ -5950,8 +6093,21 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             ZrGpuPipelineDesc aux_opaque = opaque;
             aux_opaque.color_format = 0;
             enqueue(aux_opaque);
+            ZrGpuPipelineDesc aux_none = aux_opaque;
+            aux_none.color_mask = 0;
+            enqueue(aux_none);
+            if (lit) {
+                ZrGpuPipelineDesc aux_lit = aux_opaque;
+                aux_lit.lighting = 1;
+                enqueue(aux_lit);
+            }
             aux_opaque.depth_test = ZR_DEPTH_ALWAYS;
             aux_opaque.depth_write = 0;
+            enqueue(aux_opaque);
+            ZrGpuPipelineDesc aux_rgb = aux_opaque;
+            aux_rgb.color_mask = ZR_COLOR_MASK_RGB;
+            enqueue(aux_rgb);
+            aux_opaque.mask_write = ZR_MASK_WRITE_SET;
             enqueue(aux_opaque);
             for (size_t b = 0; b < sizeof(core_blends) / sizeof(core_blends[0]); b++) {
                 ZrGpuPipelineDesc aux_blend = blended;
@@ -5961,18 +6117,47 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                 aux_blend.blend_c = core_blends[b][2];
                 aux_blend.blend_d = core_blends[b][3];
                 enqueue(aux_blend, true);
+                if (b == 0) {
+                    ZrGpuPipelineDesc aux_gt = aux_blend;
+                    aux_gt.depth_test = ZR_DEPTH_GREATER;
+                    enqueue(aux_gt, true);
+                    ZrGpuPipelineDesc aux_dw = aux_blend;
+                    aux_dw.color_mask = ZR_COLOR_MASK_RGB;
+                    aux_dw.depth_write = 1;
+                    enqueue(aux_dw, true);
+                    if (lit) {
+                        ZrGpuPipelineDesc aux_lit_b = aux_blend;
+                        aux_lit_b.lighting = 1;
+                        enqueue(aux_lit_b, true);
+                    }
+                }
+                if (second && b < 2) {
+                    ZrGpuPipelineDesc aux_sec = aux_blend;
+                    aux_sec.second = 1;
+                    enqueue(aux_sec, true);
+                }
                 aux_blend.depth_test = ZR_DEPTH_ALWAYS;
                 enqueue(aux_blend, true);
             }
         }
         /* 2D/UI states for U.M.N. / Mail / Interface (tya_uml, xgl_font, umn_interface2, end_print):
-         * opaque with depth_test ALWAYS/GREATER/GEQUAL + mask_write SET, and normal alpha blend
+         * opaque with depth_test ALWAYS/GREATER/GEQUAL + mask_write CLEAR/SET, and normal alpha blend
          * with depth_test GEQUAL/GREATER + depth_write 1 + mask_write KEEP/SET. */
         {
             ZrGpuPipelineDesc ui_opaque = opaque;
             ui_opaque.depth_test = ZR_DEPTH_ALWAYS;
+            enqueue(ui_opaque);
             ui_opaque.depth_write = 0;
             enqueue(ui_opaque);
+            ui_opaque.mask_write = ZR_MASK_WRITE_CLEAR;
+            enqueue(ui_opaque);
+            ui_opaque.mask_write = ZR_MASK_WRITE_SET;
+            enqueue(ui_opaque);
+            if (desc->dither) {
+                ui_opaque.depth_write = 1;
+                ui_opaque.dither = 1;
+                enqueue(ui_opaque);
+            }
             ui_opaque = opaque;
             ui_opaque.mask_write = ZR_MASK_WRITE_SET;
             enqueue(ui_opaque);
@@ -5984,6 +6169,9 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             ui_blend.depth_write = 1;
             ui_blend.mask_write = ZR_MASK_WRITE_KEEP;
             enqueue(ui_blend);
+            ui_blend.depth_test = ZR_DEPTH_GREATER;
+            enqueue(ui_blend);
+            ui_blend.depth_test = ZR_DEPTH_GEQUAL;
             ui_blend.mask_write = ZR_MASK_WRITE_SET;
             enqueue(ui_blend);
             ui_blend.depth_test = ZR_DEPTH_GREATER;
@@ -6006,32 +6194,36 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
             cut = true;
             return;
         }
-        auto it = d->pipelines.find(pipeline_key(state));
+        auto it = d->pipelines.find(pipeline_key(normalize_pipeline_desc(d, state)));
         if (it == d->pipelines.end())
             return;
-        ZrGpuPipeline *p = it->second;
-        if (above && p->above_plan.count > 0) {
-            for (int k = 0; k < p->above_plan.count; k++) {
-                if (p->above[k])
-                    continue;
+        ZrGpuPipeline *targets[2] = {it->second, it->second->kept_all};
+        for (ZrGpuPipeline *p : targets) {
+            if (!p)
+                continue;
+            if (above && p->above_plan.count > 0) {
+                for (int k = 0; k < p->above_plan.count; k++) {
+                    if (p->above[k])
+                        continue;
+                    const size_t programs = d->programs.size(), handles = d->handles.size();
+                    LazyDraw lazy = lazy_draw_objects(d);
+                    guard();
+                    ZrGpuPipeline *ap = above_pipeline(d, p, k);
+                    if (!stands(ap, true, programs, handles, lazy)) {
+                        delete ap;
+                        p->above[k] = nullptr;
+                    }
+                }
+            }
+            if (p->needs_zero_clamp && !p->zero_clamp) {
                 const size_t programs = d->programs.size(), handles = d->handles.size();
                 LazyDraw lazy = lazy_draw_objects(d);
                 guard();
-                ZrGpuPipeline *ap = above_pipeline(d, p, k);
-                if (!stands(ap, true, programs, handles, lazy)) {
-                    delete ap;
-                    p->above[k] = nullptr;
+                ZrGpuPipeline *zp = zero_clamp_pipeline(d, p);
+                if (!stands(zp, true, programs, handles, lazy)) {
+                    delete zp;
+                    p->zero_clamp = nullptr;
                 }
-            }
-        }
-        if (p->needs_zero_clamp && !p->zero_clamp) {
-            const size_t programs = d->programs.size(), handles = d->handles.size();
-            LazyDraw lazy = lazy_draw_objects(d);
-            guard();
-            ZrGpuPipeline *zp = zero_clamp_pipeline(d, p);
-            if (!stands(zp, true, programs, handles, lazy)) {
-                delete zp;
-                p->zero_clamp = nullptr;
             }
         }
     };
@@ -6104,6 +6296,8 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                     for (int k = 0; k < plan.count; k++) {
                         const ZrGpuPipelineDesc adesc = above_part_desc(keyed, plan, k);
                         queue_spec(adesc, &plan.draws[k], k + 1, true);
+                        if (keyed.view == ZR_GPU_VIEW_NONE)
+                            queue_spec(adesc, &plan.draws[k], k + 1, false);
                     }
                     if (keyed.color_format != 0 && keyed.blend_enable && (keyed.color_mask & ZR_COLOR_MASK_RGB) != 0) {
                         WGPUBlendState bs = {};
@@ -6113,6 +6307,8 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                             const ZrGpuPipelineDesc zdesc = zero_clamp_desc(keyed);
                             const AboveDraw clamp_op = zero_clamp_above_op();
                             queue_spec(zdesc, &clamp_op, 3, true);
+                            if (keyed.view == ZR_GPU_VIEW_NONE)
+                                queue_spec(zdesc, &clamp_op, 3, false);
                         }
                     }
                 }
@@ -6242,19 +6438,24 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                         cut = true;
                         break;
                     }
-                    if (p->above_plan.count > 0) {
-                        for (int k = 0; k < p->above_plan.count; k++) {
-                            if (p->above[k])
-                                continue;
-                            const ZrGpuPipelineDesc adesc = above_part_desc(p->desc, p->above_plan, k);
-                            commit_handle(pipeline_handle_key(adesc, k + 1, !adesc.depth_only));
-                            above_pipeline(d, p, k);
+                    ZrGpuPipeline *targets[2] = {p, p->kept_all};
+                    for (ZrGpuPipeline *tp : targets) {
+                        if (!tp)
+                            continue;
+                        if (tp->above_plan.count > 0) {
+                            for (int k = 0; k < tp->above_plan.count; k++) {
+                                if (tp->above[k])
+                                    continue;
+                                const ZrGpuPipelineDesc adesc = above_part_desc(tp->desc, tp->above_plan, k);
+                                commit_handle(pipeline_handle_key(adesc, k + 1, !adesc.depth_only && tp->discards));
+                                above_pipeline(d, tp, k);
+                            }
                         }
-                    }
-                    if (p->needs_zero_clamp && !p->zero_clamp) {
-                        const ZrGpuPipelineDesc zdesc = zero_clamp_desc(p->desc);
-                        commit_handle(pipeline_handle_key(zdesc, 3, !zdesc.depth_only && p->discards));
-                        zero_clamp_pipeline(d, p);
+                        if (tp->needs_zero_clamp && !tp->zero_clamp) {
+                            const ZrGpuPipelineDesc zdesc = zero_clamp_desc(tp->desc);
+                            commit_handle(pipeline_handle_key(zdesc, 3, !zdesc.depth_only && tp->discards));
+                            zero_clamp_pipeline(d, tp);
+                        }
                     }
                 }
             }
@@ -6315,11 +6516,11 @@ int zr_gpu_warm_draw_program_count(ZrGpuDevice *d, const ZrGpuWarmDesc *desc) {
     states += lit_n * sec_n * (set_count + dither_n);
     /* l==0 && s==0 zero-output draws for each output set (dithered + undithered). */
     states += set_count * dither_n;
-    /* Translucent occluded draws (lit_n), post-scene output set, soft particles. */
+    /* Translucent occluded draws (lit_n), post-scene output set (lit + zero), soft particles. */
     if (desc->occlude)
         states += lit_n;
     if (have_post_set)
-        states += 1 + dither_n;
+        states += lit_n + dither_n;
     if (desc->soft_particle)
         states += 1;
     /* Every colour draw state warms 2 programs (with and without discards), plus 1 depth-only. */

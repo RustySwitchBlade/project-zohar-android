@@ -595,6 +595,10 @@ typedef struct ZGameModule {
     unsigned picture_additions;
     /* RetroAchievements. Null for a game without them. */
     const ZGameAchievements *achievements;
+    /* True while an in-engine cutscene is on screen (not field dialogue, battle, menu, or
+     * pre-rendered movie): video.cutscene_aspect applies while it is. Main thread. Null for a
+     * game without in-engine cutscenes. */
+    bool (*in_cutscene_view)(void);
 } ZGameModule;
 
 ZOHAR_EXTERN_C_END

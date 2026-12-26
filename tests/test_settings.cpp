@@ -117,6 +117,34 @@ int main(int argc, char **argv) {
     ZTEST_CHECK_STR(zcfg_enum_name(display.anisotropy, 4), "16x");
     ZTEST_CHECK_STR(place(display.vsync).c_str(), "display/frames");
     ZTEST_CHECK_STR(place(display.aspect).c_str(), "display/picture");
+    ZTEST_CHECK_STR(place(display.cutscene_aspect).c_str(), "display/picture");
+    ZTEST_CHECK_EQ(zcfg_get_int(display.cutscene_aspect), 0);
+    ZTEST_CHECK_STR(zcfg_enum_name(display.cutscene_aspect, 0), "match");
+    ZTEST_CHECK_STR(zcfg_enum_name(display.cutscene_aspect, 1), "4:3");
+    ZTEST_CHECK_STR(zcfg_enum_name(display.cutscene_aspect, 3), "16:9");
+    ZTEST_CHECK_STR(zcfg_enum_name(display.cutscene_aspect, 5), "32:9");
+    {
+        /* Cutscene aspect ratio override: applies only during cutscenes and only when not "match". */
+        zcfg_set_int(display.aspect, 3);          /* 21:9 */
+        zcfg_set_int(display.cutscene_aspect, 0); /* match */
+        ZrPresentOptions gameplay = display_present_options(display, 59940, false, false);
+        ZrPresentOptions cutscene_match = display_present_options(display, 59940, false, true);
+        ZTEST_CHECK_EQ(gameplay.picture_width, zr_picture_width_for(64, 27));
+        ZTEST_CHECK_EQ(cutscene_match.picture_width, zr_picture_width_for(64, 27));
+
+        zcfg_set_int(display.cutscene_aspect, 1); /* 4:3 */
+        ZrPresentOptions gameplay_still_wide = display_present_options(display, 59940, false, false);
+        ZrPresentOptions cutscene_4_3 = display_present_options(display, 59940, false, true);
+        ZTEST_CHECK_EQ(gameplay_still_wide.picture_width, zr_picture_width_for(64, 27));
+        ZTEST_CHECK_EQ(cutscene_4_3.picture_width, 0);
+
+        zcfg_set_int(display.cutscene_aspect, 3); /* 16:9 */
+        ZrPresentOptions cutscene_16_9 = display_present_options(display, 59940, false, true);
+        ZTEST_CHECK_EQ(cutscene_16_9.picture_width, zr_picture_width_for(16, 9));
+
+        zcfg_reset(display.aspect);
+        zcfg_reset(display.cutscene_aspect);
+    }
     ZTEST_CHECK_STR(place(input.keyboard_pad).c_str(), "input/");
     ZTEST_CHECK_STR(place(ui.font).c_str(), "ui/");
     ZTEST_CHECK_STR(place(autosave_options.minutes).c_str(), "game/saves");

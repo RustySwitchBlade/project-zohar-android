@@ -1615,7 +1615,7 @@ if(TARGET zohar_x2_port)
     # The script debugger and the detectors, on the game's own script machine. The whole game goes in, as it
     # goes into the program.
     if(ZOHAR_GAME_LINK_TESTS)
-        foreach(_test test_x2_script_debug test_x2_detectors test_x2_probes test_x2_step test_x2_debug_actions test_x2_render test_x2_episode1_saves test_x2_quick_heal test_x2_cheats test_x2_mef_draw)
+        foreach(_test test_x2_script_debug test_x2_detectors test_x2_probes test_x2_step test_x2_debug_actions test_x2_render test_x2_episode1_saves test_x2_quick_heal test_x2_cheats test_x2_mef_draw test_x2_objx)
             zohar_test(${_test} ${_test}.c)
             foreach(_unit port main ov01 ov02)
                 target_link_libraries(${_test} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,zohar_x2_${_unit}>")

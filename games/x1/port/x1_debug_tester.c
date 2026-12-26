@@ -172,6 +172,19 @@ bool x1_debug_in_cutscene(void) {
     return x1_GameLoopState.kind == GAME_MODE_CF_MAIN && (x1_GameLoopState.current_event_id & 0x10000000) != 0;
 }
 
+bool x1_debug_in_cutscene_view(void) {
+    int kind;
+
+    if (!in_game_loop())
+        return false;
+    kind = x1_GameLoopState.kind == GAME_MODE_PAUSE ? x1_GameLoopState.saved_kind : x1_GameLoopState.kind;
+    if (kind == GAME_MODE_BATTLE)
+        return false;
+    if (kind == GAME_MODE_CF_EVENT || x1_SCRIPT_getEventActiveFlag() != 0)
+        return true;
+    return kind == GAME_MODE_CF_MAIN && (x1_GameLoopState.current_event_id & 0x10000000) != 0;
+}
+
 /* ---- The module's sentences ---- */
 
 static void where(char *buffer, size_t size, int english) {
@@ -678,7 +691,7 @@ static void draw_items(void *user) {
     }
     zdbg_combo(text("x1.debug.items.which"), items, count, &sItem);
     zdbg_input_int(text("x1.debug.items.count"), &sCount);
-    sCount = sCount < -DATA_BOX_QUANTITY_MAX ? -DATA_BOX_QUANTITY_MAX
+    sCount = sCount < -DATA_BOX_QUANTITY_MAX  ? -DATA_BOX_QUANTITY_MAX
              : sCount > DATA_BOX_QUANTITY_MAX ? DATA_BOX_QUANTITY_MAX
                                               : sCount;
     snprintf(line, sizeof(line), "x1.give_item category=%s id=%d count=%d", word, sItem, sCount);

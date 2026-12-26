@@ -94,6 +94,10 @@ bool x3_debug_in_cutscene(void) {
     return false;
 }
 
+bool x3_debug_in_cutscene_view(void) {
+    return x3_eventViewerIsRunning() != 0;
+}
+
 static bool in_minigame(void) {
     return x3_debug_in_game() && x3_overlay_current() == OVERLAY_MINIGAME;
 }

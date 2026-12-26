@@ -252,4 +252,5 @@ const ZGameModule x1_game_module = {
     &x1_save_transfer,
     ZGAME_PICTURE_REFLECTIONS,
     &x1_achievements,
+    x1_debug_in_cutscene_view,
 };

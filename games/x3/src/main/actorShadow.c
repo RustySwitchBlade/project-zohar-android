@@ -22,6 +22,10 @@ void x3_actorDrawShadowByType(XenoActor *actor) {
     }
     /* With the render services' own shadows the actor's model casts its shadow from its geometry. */
     if (x3_frame_dynamic_shadows()) {
+        /* Attached child actors (weapons, shields, accessories) share their parent's batch and
+         * follow its shadow casting via batch_root_packet() in pxy_packet_state.c. */
+        if (actor->parent != 0)
+            return;
         switch (actor->shadowKind) {
         case 0:
         case 1:

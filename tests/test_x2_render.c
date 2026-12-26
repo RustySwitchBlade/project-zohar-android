@@ -2,8 +2,14 @@
  * every frame after the text, leaves the depth at its farthest, so that text drawn at the
  * nearest depth with the depth test GREATER is drawn again on the next frame while the clear
  * at the start of a frame is switched off (xglRenderClearSkipOn). The chapter-end screen asks
- * its question so, over a picture that writes no depth. The game's code is linked in as it is
+ * its question so, over a picture that writes no depth. The rows that a list window limits its text
+ * to end with its frame: the pause menu after it is drawn whole. The game's code is linked in as it is
  * in the program; no game data is read. Without a graphics device the test is skipped. */
+#include "main/gr_screen.h"
+#include "main/msg_slot_core.h"
+#include "main/msg_text_draw.h"
+#include "main/msg_window_open.h"
+#include "main/xgl_font.h"
 #include "main/xgl_render.h"
 #include "x2_frame.h"
 #include "zohar/zlog.h"
@@ -68,6 +74,43 @@ static void question_frame(void) {
     x2_xglRenderFrame();
 }
 
+/* A sprite over the whole screen under the scissor of the moment, as the menus draw their pieces. */
+static void menu_sprite(void) {
+    ZrFrame *frame = x2_frame_current();
+    ZrState state;
+    Zr2dVertex corners[2] = {{0, 0, 0, 0x80FFFFFFu, 0, 0, 1, 255},
+                             {ZR_GAME_WIDTH * 16, ZR_GAME_HEIGHT * 16, 0, 0x80FFFFFFu, 0, 0, 1, 255}};
+
+    zr_state_default(&state);
+    state.depth_test = ZR_DEPTH_ALWAYS;
+    x2_grScissorApply(&state);
+    x2_frame_layer_begin(ZR_LAYER_INTERFACE);
+    zr_2d_set_state(frame, &state);
+    zr_2d_sprite(frame, corners);
+    x2_frame_layer_end();
+}
+
+/* A list window's text is queued at the window's depth and the whole screen set back at depth 0, which the
+ * font draws first: the frame ends with the window's rows set. The next frame starts without them. */
+static void list_window_scissor(void) {
+    static MsgWindow window;
+
+    x2_xglFontSetFlags(1); /* the font takes text (the program switches it on with its sheets) */
+    memset(&window, 0, sizeof(window));
+    window.current_index = -1;
+    CHECK(x2_msgWindowOpenNextSlot(&window));
+    /* No letters: their widths come from the font's sheets, which are game data. */
+    window.slots[0].u.list.text = "";
+    x2_msgWindowDrawLineList(&window.slots[0]);
+    x2_xglRenderFrame();
+    menu_sprite();
+    x2_xglRenderFrame();
+    read_target();
+    CHECK(near(256, 4, 255, 255, 255));
+    CHECK(near(256, 224, 255, 255, 255));
+    CHECK(near(256, 444, 255, 255, 255));
+}
+
 int main(void) {
     ZrContextDesc desc;
     ZGameRunArgs args;
@@ -96,6 +139,10 @@ int main(void) {
     read_target();
     CHECK(near(100, 40, 255, 255, 255));
     CHECK(near(300, 300, 64, 64, 64));
+
+    list_window_scissor();
+    for (i = 0; i < 2; i++)
+        question_frame();
 
     /* With a fade on, the text is drawn on every frame too, under the fade. */
     x2_xglRenderGlobalFadeSet(0.0f, 0.0f, 0.0f, 0.5f);

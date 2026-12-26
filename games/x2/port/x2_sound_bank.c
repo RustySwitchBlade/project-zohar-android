@@ -198,6 +198,17 @@ static bool placeholder_name(const uint8_t *name) {
     return memcmp(name, VSF_PLACEHOLDER_NAME, length) == 0;
 }
 
+/* Whether the first end block of a sample's ADPCM data repeats (looping sample). */
+static bool sample_loops(const uint8_t *data, uint32_t size) {
+    uint32_t offset;
+
+    for (offset = 0; offset + ZA_BLOCK_BYTES <= size; offset += ZA_BLOCK_BYTES) {
+        if ((data[offset + 1] & ZA_BLOCK_END) != 0)
+            return (data[offset + 1] & ZA_BLOCK_REPEAT) != 0;
+    }
+    return false;
+}
+
 int x2_snd_bank_load_vsf(int slot, const void *vsf, size_t size, uint32_t address) {
     const uint8_t *data = vsf;
     X2SndBankSlot *s;
@@ -278,6 +289,7 @@ int x2_snd_bank_load_vsf(int slot, const void *vsf, size_t size, uint32_t addres
         /* Sample 0 of every bank and the gaps of a bank are placeholders whose data is not
          * ADPCM. */
         sample->silent = i == 0 || placeholder_name(record + VSF_RECORD_NAME);
+        sample->loops = !sample->silent && sample_loops(record + VSF_RECORD_BYTES, sample->size);
         if (sample->size != 0)
             za_bank_write(x2_snd.bank, offset, record + VSF_RECORD_BYTES, sample->size);
         offset += sample->size;

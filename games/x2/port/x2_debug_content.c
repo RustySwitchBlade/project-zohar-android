@@ -174,6 +174,10 @@ bool x2_debug_in_cutscene(void) {
     return false;
 }
 
+bool x2_debug_in_cutscene_view(void) {
+    return x2_debug_in_game() && (x2_gameWork.control & CONTROL_CFE_SCENE) != 0;
+}
+
 void x2_debug_state_text(char *buffer, int size, int detail) {
     char place[16], state[96];
     const char *args[2] = {place, state};
@@ -189,7 +193,8 @@ void x2_debug_state_text(char *buffer, int size, int detail) {
     snprintf(place, sizeof(place), "%d", x2_gameWork.mapId);
     if (detail == 0) {
         x2_debug_format(buffer, (size_t)size, 1,
-                        x2_battle_tools_in_battle() ? "x2.debug.state.battle_short" : "x2.debug.state.field_short", args, 1);
+                        x2_battle_tools_in_battle() ? "x2.debug.state.battle_short" : "x2.debug.state.field_short",
+                        args, 1);
         return;
     }
     if (x2_battle_tools_in_battle()) {

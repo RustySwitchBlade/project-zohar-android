@@ -38,6 +38,9 @@ int x2_uwamonoSetDoorAll(SbThread *thread) {
     }
     shortKey = x2_vmArgGet(thread, 1);
     recordIndex = x2_uwamonoFindIndexByShortKey(shortKey);
+    if (recordIndex == -1) {
+        return 1;
+    }
     record = &x2_uwamonoRecords[recordIndex];
     if (record->partnerLink != -1) {
         linkedRecord = &x2_uwamonoRecords[record->partnerLink];
@@ -238,6 +241,9 @@ int x2_uwamonoSetKowaremonoAll(SbThread *thread) {
     }
     shortKey = x2_vmArgGet(thread, 1);
     recordIndex = x2_uwamonoFindIndexByShortKey(shortKey);
+    if (recordIndex == -1) {
+        return 1;
+    }
     {
         record = &x2_uwamonoRecords[recordIndex];
         if (x2_vmArgTagIsZero(thread, 2) != 0) {
@@ -403,6 +409,9 @@ int x2_uwamonoSetCollisionSize(SbThread *thread) {
     retry:
         again = 0;
         recordIndex = x2_uwamonoFindIndexByShortKey(shortKey);
+        if (recordIndex == -1) {
+            return 1;
+        }
         {
             /* The form's size of the record. */
         float *scaleRecord = &x2_uwamonoRecords[recordIndex].extent.x;
@@ -470,6 +479,9 @@ int x2_setCollisionScale(SbThread *thread) {
     }
     records = x2_uwamonoRecords;
     recordIndex = x2_uwamonoFindIndexByShortKey(x2_vmArgGet(thread, 1));
+    if (recordIndex == -1) {
+        return 1;
+    }
     {
         /* The form's size of the record. */
         float *scaleRecord = &x2_uwamonoRecords[recordIndex].extent.x;

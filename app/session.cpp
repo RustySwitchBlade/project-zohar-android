@@ -1210,6 +1210,8 @@ bool service(void *user) {
     /* The free camera moves by the wall time since the last turn, whatever the game's speed. */
     bug_note_turn(s);
     zdbg_freecam_turn(zp_time_ns(), input_taken(s));
+    if (s->display && s->game && s->game->in_cutscene_view)
+        display_set_cutscene_active(s->display, s->game->in_cutscene_view());
     if (s->overlay) {
         zi_set_blocked(s->no_input || input_taken(s));
         /* Building the overlay creates, writes and frees its textures on the device, and its

@@ -56,6 +56,7 @@ static uint16_t last_set_entry;   /* 1-based slot index, 0 for none */
 static int active_models;
 static int active_sets;
 static uint64_t use_clock;
+static uint32_t models_gen;
 
 static int log_channel(void) {
     static int channel = -1;
@@ -406,8 +407,10 @@ void x2_models_release_range(const void *start, size_t size) {
                 models_changed = 1;
             }
         }
-        if (models_changed)
+        if (models_changed) {
+            models_gen++;
             model_buckets_rebuild();
+        }
     }
     if (active_sets > 0) {
         for (i = 0; i < SET_SLOTS; i++) {
@@ -425,6 +428,7 @@ void x2_models_release_range(const void *start, size_t size) {
 void x2_models_release_all(void) {
     int i;
 
+    models_gen++;
     if (active_models > 0) {
         for (i = 0; i < MODEL_SLOTS; i++)
             if (models[i].address)
@@ -439,4 +443,8 @@ void x2_models_release_all(void) {
         memset(set_buckets, 0, sizeof(set_buckets));
         last_set_entry = 0;
     }
+}
+
+uint32_t x2_models_generation(void) {
+    return models_gen;
 }

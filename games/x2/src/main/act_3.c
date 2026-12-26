@@ -1301,16 +1301,19 @@ void x2_ACT_DrawShadow(XenoActor *actor) {
     }
     /* With the render services' own shadows the actor's model casts its shadow from its geometry. */
     if (x2_frame_dynamic_shadows()) {
+        /* Attached child actors (weapons, shields, accessories) share their parent's batch and
+         * follow its shadow casting via batch_root_packet() in pxy_packet_state.c. Do not let a
+         * child's default CFE shadowType cast a detached shadow when the parent does not. */
+        if (actor->parent != 0)
+            return;
         switch (actor->shadowType) {
         case 0:
-            /* Field NPCs/characters often have shadowType 0 to save PS2 shadow passes; let visible
-             * opaque field character actors cast dynamic shadows too (matching Episode I). */
-            if (!(actor->drawFlags & 4) && !(actor->drawFlags & 0x8000000) && actor->alpha > 0.0f &&
-                actor->kind >= 0x10000 && actor->kind <= 0x6FFFF && actor->moved >= 0 &&
-                actor->moved < MAP_RECORD_COUNT &&
-                x2_uwamonoRecords[actor->moved].body.actor == actor &&
-                (x2_uwamonoRecords[actor->moved].kind == MAP_KIND_ACTOR ||
-                 x2_uwamonoRecords[actor->moved].kind == MAP_KIND_ACTOR_STATIC)) {
+            /* Field NPCs/characters and CFE cutscene characters/mechs often have shadowType 0 to
+             * save PS2 shadow passes (or because PS2's small drop-circle shadow did not fit); let
+             * visible opaque character/mech/enemy actors cast dynamic shadows too. */
+            if (!(actor->drawFlags & 4) && !(actor->drawFlags & 0x8000000) && actor->alpha >= 0.5f &&
+                ((actor->kind >= 0x10000 && actor->kind <= 0x6FFFF) ||
+                 (actor->kind >= 0x80000 && actor->kind <= 0x8FFFF))) {
                 x2_pxyMarkShadowCaster(actor->rsrc[XAct_Rsrc_MDL]);
             }
             break;
@@ -1319,6 +1322,14 @@ void x2_ACT_DrawShadow(XenoActor *actor) {
         case 3:
         case 8:
         case 9: break;
+        case SHADOW_TYPE_DROP_CIRCLE:
+            /* CFE loads map objects (RES_KIND_MOBJ = 0x70000, e.g. cockpit interiors like mobj037)
+             * with default shadowType = 6 (a small ground circle on PS2). Do not turn an enclosing
+             * map-object structure into a 3D shadow caster from that default drop-circle mode. */
+            if ((actor->kind & 0xFF0000) == 0x70000)
+                break;
+            x2_pxyMarkShadowCaster(actor->rsrc[XAct_Rsrc_MDL]);
+            break;
         default: x2_pxyMarkShadowCaster(actor->rsrc[XAct_Rsrc_MDL]); break;
         }
         return;

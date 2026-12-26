@@ -224,6 +224,7 @@ The input settings are described in [Input and remapping](#input-and-remapping).
 | `video.scale` | `fit` | `fit`, `integer`, `square-pixels` or `stretch` |
 | `video.integer_aspect` | `4:3` | `4:3`, `square`, `640x448` or `whole-pair`, for the integer scale |
 | `video.aspect` | `4:3` | `4:3`, `16:10`, `16:9`, `21:9` or `32:9`: the shape of the game's picture, applied at the next frame |
+| `video.cutscene_aspect` | `match` | `match`, `4:3`, `16:10`, `16:9`, `21:9` or `32:9`: aspect ratio override during in-engine cutscenes (`match` follows `video.aspect`), applied at the next frame |
 | `video.interface_width` | `picture` | `16:9` or `picture`: how far the interface's edge elements go in a picture wider than 16:9 |
 | `video.filter` | `nearest` | `linear`, `nearest` or `sharp` |
 | `video.line_blend` | `off` | `game`, `off` or `on` |

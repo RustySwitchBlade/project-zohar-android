@@ -23,6 +23,7 @@ const Place kPlaces[] = {
     {"video.exclusive_resolution", "display", "window"},
     {"video.pause_unfocused", "display", "window"},
     {"video.aspect", "display", "picture"},
+    {"video.cutscene_aspect", "display", "picture"},
     {"video.interface_width", "display", "picture"},
     {"video.hdr", "display", "picture"},
     {"video.hdr_paper_white", "display", "picture"},

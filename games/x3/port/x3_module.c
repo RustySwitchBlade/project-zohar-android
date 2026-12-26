@@ -36,6 +36,7 @@ __attribute__((weak)) void x3_debug_state_text(char *buffer, int size, int detai
 __attribute__((weak)) void x3_debug_stats_text(char *buffer, int size);
 __attribute__((weak)) bool x3_debug_in_battle(void);
 __attribute__((weak)) bool x3_debug_in_cutscene(void);
+__attribute__((weak)) bool x3_debug_in_cutscene_view(void);
 __attribute__((weak)) int x3_debug_tools_read_option(void);
 __attribute__((weak)) void x3_script_debug_reset(void);
 __attribute__((weak)) int x3_script_debug_set_break(const char *text);
@@ -257,4 +258,5 @@ const ZGameModule x3_game_module = {
     &x3_save_transfer,
     ZGAME_PICTURE_REFLECTIONS | ZGAME_PICTURE_GLOW,
     &x3_achievements,
+    x3_debug_in_cutscene_view,
 };

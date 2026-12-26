@@ -106,6 +106,10 @@ void x2_scriptRegisterModules(void) {
     x2_runtimeInitState();
 }
 
+/* PORT: a script may name a record that does not exist (any more). The original changed the memory before
+ * uwamonoRecords then, which did no harm on the console. Here the natives of this file leave such a call without
+ * effect, as the original's own "move" and "setParent" do. */
+
 /* Native "getParam": [key], param. With a key: the position (0..2, hundredths) or the rotation
  * (3..5, hundredths of a degree) of that record, for MAP_KIND_ACTOR, MODEL and ACTOR_STATIC.
  * Without a key: 6 the current actor's kind, 7 the state argument (-2 when the game was loaded
@@ -312,6 +316,9 @@ int x2_objxRotate(SbThread *thread) {
     }
     key = x2_vmArgGet(thread, 1);
     index = x2_uwamonoFindIndexByShortKey((short)key);
+    if (index == -1) {
+        return 1;
+    }
     frames = x2_vmArgTagIsZero(thread, 2) != 0 ? 0 : x2_vmArgGet(thread, 2);
     angle[0] = x2_vmArgTagIsZero(thread, 3) != 0 ? x2_uwamonoRecords[index].rotationCoords[0]
                                               : (float)x2_vmArgGet(thread, 3) / 100.0f / 180.0f * 3.1415927f;
@@ -369,6 +376,9 @@ int x2_objxScale(SbThread *thread) {
     }
     key = x2_vmArgGet(thread, 1);
     index = x2_uwamonoFindIndexByShortKey((short)key);
+    if (index == -1) {
+        return 1;
+    }
     frames = x2_vmArgTagIsZero(thread, 2) != 0 ? 0 : x2_vmArgGet(thread, 2);
     scale.vector.x =
         x2_vmArgTagIsZero(thread, 3) != 0 ? x2_uwamonoRecords[index].scale.x : (float)x2_vmArgGet(thread, 3) / 100.0f;
@@ -441,6 +451,9 @@ int x2_objxTransparent(SbThread *thread) {
     }
     key = x2_vmArgGet(thread, 1);
     index = x2_uwamonoFindIndexByShortKey((short)key);
+    if (index == -1) {
+        return 1;
+    }
     if (x2_vmArgTagIsZero(thread, 2) == 0) {
         frames = x2_vmArgGet(thread, 2);
     } else {
@@ -483,6 +496,9 @@ int x2_objxOffsetPivot(SbThread *thread) {
     }
     key = x2_vmArgGet(thread, 1);
     index = x2_uwamonoFindIndexByShortKey((short)key);
+    if (index == -1) {
+        return 1;
+    }
     record = &x2_uwamonoRecords[index];
     record->pivot.x = x2_vmArgTagIsZero(thread, 2) != 0 ? record->pivot.x : (float)x2_vmArgGet(thread, 2) / 100.0f;
     record->pivot.y = x2_vmArgTagIsZero(thread, 3) != 0 ? record->pivot.y : (float)x2_vmArgGet(thread, 3) / 100.0f;
@@ -513,7 +529,9 @@ int x2_objxEnableFlags(SbThread *thread) {
         target = x2_vmArgGet(thread, 3);
     }
     if (target == -1) {
-        x2_uwamonoRecords[index].flags |= bits;
+        if (index != -1) {
+            x2_uwamonoRecords[index].flags |= bits;
+        }
     } else if (target == 99) {
         for (i = 0; i < MAP_RECORD_COUNT; i++) {
             if (x2_uwamonoRecords[i].kind != MAP_KIND_FREE) {
@@ -551,6 +569,10 @@ int x2_objxDisableFlags(SbThread *thread) {
     bits = x2_vmArgGet(thread, 2);
     target = x2_vmArgTagIsZero(thread, 3) != 0 ? -1 : x2_vmArgGet(thread, 3);
     if (target == -1) {
+        /* The colour block puzzle of the Omega System (place 5110) names its destroyed blocks here. */
+        if (index == -1) {
+            return 1;
+        }
         first = index;
         last = index + 1;
     } else {
@@ -587,6 +609,9 @@ int x2_objxSetRotateTurn(SbThread *thread) {
     }
     key = x2_vmArgGet(thread, 1);
     index = x2_uwamonoFindIndexByShortKey((short)key);
+    if (index == -1) {
+        return 1;
+    }
     x2_uwamonoRecords[index].rotationOrder = x2_vmArgGet(thread, 2);
     return 1;
 }
@@ -609,6 +634,9 @@ int x2_objxSetParent(SbThread *thread) {
     }
     other = x2_vmArgTagIsZero(thread, 2) != 0 ? -1 : x2_uwamonoFindIndexByShortKey((short)x2_vmArgGet(thread, 2));
     if (x2_vmArgTagIsZero(thread, 3) == 0) {
+        if (other == -1) {
+            return 1;
+        }
         if (x2_uwamonoRecords[other].body.actor != 0) {
             x2_sefSetRecordOwner(x2_uwamonoRecords[index].handles[0], x2_uwamonoRecords[other].body.actor);
             x2_XenoActorPushMatrix(x2_uwamonoRecords[other].body.actor);
@@ -631,8 +659,10 @@ int x2_uwamonoSetTarget(int index, int target, short flag) {
     int i;
     float roll;
 
-    if (x2_uwamonoRecords[index].kind == MAP_KIND_ACTOR_STATIC || x2_uwamonoRecords[index].kind == MAP_KIND_ACTOR ||
-        x2_uwamonoRecords[target].kind == MAP_KIND_ACTOR_STATIC || x2_uwamonoRecords[target].kind == MAP_KIND_ACTOR) {
+    /* Without a target there is nothing to walk to, for an actor record too. */
+    if (target >= 0 &&
+        (x2_uwamonoRecords[index].kind == MAP_KIND_ACTOR_STATIC || x2_uwamonoRecords[index].kind == MAP_KIND_ACTOR ||
+         x2_uwamonoRecords[target].kind == MAP_KIND_ACTOR_STATIC || x2_uwamonoRecords[target].kind == MAP_KIND_ACTOR)) {
         x2_uwamonoRecords[index].parent = target;
         for (i = 0; i < 128; i++) {
             x2_Get_MiddlePoint(&x2_uwamonoRecords[index].position, &x2_uwamonoRecords[target].position, (short)i, 128,
@@ -702,12 +732,17 @@ int x2_objxSetPair(SbThread *thread) {
     index[0] = x2_uwamonoFindIndexByShortKey((short)key);
     key = x2_vmArgGet(thread, 2);
     index[1] = x2_uwamonoFindIndexByShortKey((short)key);
-    if (x2_uwamonoRecords[index[1]].kind == MAP_KIND_EFFECT) {
+    if (index[0] == -1) {
+        return 1;
+    }
+    if (index[1] != -1 && x2_uwamonoRecords[index[1]].kind == MAP_KIND_EFFECT) {
         x2_sefSetRecordOwner(x2_uwamonoRecords[index[1]].handles[0], x2_uwamonoRecords[index[0]].body.actor);
     } else {
         record = &x2_uwamonoRecords[index[0]];
         record->partnerLink = index[1];
-        x2_uwamonoRecords[index[1]].partnerLink = index[0];
+        if (index[1] != -1) {
+            x2_uwamonoRecords[index[1]].partnerLink = index[0];
+        }
     }
     return 1;
 }
@@ -725,6 +760,9 @@ int x2_setStepMove(SbThread *thread) {
     }
     key = x2_vmArgGet(thread, 1);
     index = x2_uwamonoFindIndexByShortKey((short)key);
+    if (index == -1) {
+        return 1;
+    }
     step = (float)x2_vmArgGet(thread, 2) / 10.0f;
     speed = (float)x2_vmArgGet(thread, 3) / 100.0f;
     if (x2_vmArgGet(thread, 2) == -1) {
@@ -748,6 +786,9 @@ int x2_setStepRotate(SbThread *thread) {
     }
     key = x2_vmArgGet(thread, 1);
     index = x2_uwamonoFindIndexByShortKey((short)key);
+    if (index == -1) {
+        return 1;
+    }
     step = (float)x2_vmArgGet(thread, 2) / 10.0f;
     speed = (float)x2_vmArgGet(thread, 3) / 100.0f;
     if (x2_vmArgGet(thread, 2) == -1) {
@@ -775,6 +816,9 @@ int x2_objxChangeId(SbThread *thread) {
     }
     key = x2_vmArgGet(thread, 1);
     index = x2_uwamonoFindIndexByShortKey((short)key);
+    if (index == -1) {
+        return 1;
+    }
     groundId = x2_vmArgGet(thread, 2);
     ground = x2_UnduDataGetHeader(0x100, groundId);
     slot = &uwamonoSlotTable[index];
@@ -794,6 +838,9 @@ int x2_objxFootId(SbThread *thread) {
     }
     key = x2_vmArgGet(thread, 1);
     index = x2_uwamonoFindIndexByShortKey((short)key);
+    if (index == -1) {
+        return 1;
+    }
     x2_uwamonoRecords[index].body.motions->footId = x2_vmArgGet(thread, 2);
     return 1;
 }

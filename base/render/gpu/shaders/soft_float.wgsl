@@ -201,15 +201,16 @@ fn sf_div(a_in: u32, b_in: u32) -> u32 {
     let mid = q0 * b1 + q1 * b0;
     var p_lo = p00 + (mid << 16u);
     var p_hi = q1 * b1 + (mid >> 16u) + select(0u, 1u, p_lo < p00);
-    // Adjust q so q * mb <= N < (q + 1) * mb (exact RTZ quotient).
-    while (p_hi > n_hi || (p_hi == n_hi && p_lo > n_lo)) {
+    // Adjust q so q * mb <= N < (q + 1) * mb (exact RTZ quotient). Bounded to prevent a
+    // miscompiled native seed or carry from hanging the GPU.
+    for (var iter = 0u; iter < 16u && (p_hi > n_hi || (p_hi == n_hi && p_lo > n_lo)); iter = iter + 1u) {
         p_hi = p_hi - select(0u, 1u, p_lo < mb);
         p_lo = p_lo - mb;
         q = q - 1u;
     }
     var r_lo = n_lo - p_lo;
     var r_hi = n_hi - p_hi - select(0u, 1u, n_lo < p_lo);
-    while (r_hi > 0u || r_lo >= mb) {
+    for (var iter = 0u; iter < 16u && (r_hi > 0u || r_lo >= mb); iter = iter + 1u) {
         r_hi = r_hi - select(0u, 1u, r_lo < mb);
         r_lo = r_lo - mb;
         q = q + 1u;
@@ -248,8 +249,9 @@ fn sf_sqrt(a_in: u32) -> u32 {
     let mid = (q0 * q1) << 1u;
     var p_lo = p00 + (mid << 16u);
     var p_hi = q1 * q1 + (mid >> 16u) + select(0u, 1u, p_lo < p00);
-    // Adjust q so q^2 <= X < (q + 1)^2 (exact RTZ square root).
-    while (p_hi > x_hi || (p_hi == x_hi && p_lo > x_lo)) {
+    // Adjust q so q^2 <= X < (q + 1)^2 (exact RTZ square root). Bounded to prevent a
+    // miscompiled native seed or borrow from hanging the GPU.
+    for (var iter = 0u; iter < 16u && (p_hi > x_hi || (p_hi == x_hi && p_lo > x_lo)); iter = iter + 1u) {
         let step = (q << 1u) - 1u;
         p_hi = p_hi - select(0u, 1u, p_lo < step);
         p_lo = p_lo - step;
@@ -257,7 +259,7 @@ fn sf_sqrt(a_in: u32) -> u32 {
     }
     var r_lo = x_lo - p_lo;
     var r_hi = x_hi - p_hi - select(0u, 1u, x_lo < p_lo);
-    loop {
+    for (var iter = 0u; iter < 16u; iter = iter + 1u) {
         let step = (q << 1u) + 1u;
         if (r_hi == 0u && r_lo < step) {
             break;

@@ -49,6 +49,7 @@ const char *const kDisplay[] = {"#settings.section.window",
                                 "#settings.section.picture",
                                 "video.scale",
                                 "video.aspect",
+                                "video.cutscene_aspect",
                                 "video.interface_width",
                                 "video.filter",
                                 "video.line_blend",
@@ -1232,8 +1233,8 @@ std::string settings_row_description(const SettingsRows *s, const SettingsRow &r
 bool settings_row_live(const SettingsRow &row) {
     if (row.kind != SETTINGS_ROW_VALUE || !row.option || zcfg_apply(row.option) != ZCFG_APPLY_NOW)
         return false;
-    for (const char *key : {"video.scale", "video.aspect", "video.interface_width", "video.filter", "video.line_blend",
-                            "video.hdr", "video.hdr_paper_white"})
+    for (const char *key : {"video.scale", "video.aspect", "video.cutscene_aspect", "video.interface_width",
+                            "video.filter", "video.line_blend", "video.hdr", "video.hdr_paper_white"})
         if (is(row.option, key))
             return true;
     char section[64] = "";

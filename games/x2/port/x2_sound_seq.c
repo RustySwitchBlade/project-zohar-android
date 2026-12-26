@@ -9,8 +9,8 @@
  * and value 1 where it ends, next to the texts "loop start" and "loop end". A repeating player
  * keeps the place of every track at the start mark and goes back there at the end mark, releasing
  * held non-one-shot notes with their normal release envelope while letting one-shot voices ring
- * out. The two values do not reach the channel as parameter numbers. A song without marks plays
- * once. */
+ * out. The two values also reach the channel as NRPN MSB (0 and 1), disarming any preceding FX
+ * NRPN (MSB 2 or 3) before later Data Entry messages. A song without marks plays once. */
 #include "x2_sound_internal.h"
 
 #include "zohar/zlog.h"
@@ -176,6 +176,9 @@ static void track_event(int index, int track) {
     track_next(seq, track, cursor);
 
     if ((status & 0xF0) == 0xB0 && data1 == CC_LOOP_MARK && (data2 == LOOP_MARK_START || data2 == LOOP_MARK_END)) {
+        /* CC 99 is also NRPN MSB: dispatch it so a preceding FX NRPN (e.g. 012_lasdan.mid's FX1
+         * feedback 3/19) does not stay armed across a subsequent Data Entry reset. */
+        x2_snd_dispatch(p->unit, status, data1, data2, index);
         if (!p->repeat)
             return;
         if (data2 == LOOP_MARK_START) {

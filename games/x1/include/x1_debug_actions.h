@@ -134,6 +134,8 @@ void x1_debug_state_text(char *buffer, int size, int detail);
 bool x1_debug_in_battle(void);
 /* ZGameModule.in_cutscene: an in-game cutscene (event mode or evXXXX scene) is running. */
 bool x1_debug_in_cutscene(void);
+/* ZGameModule.in_cutscene_view: an in-engine cutscene (event mode or evXXXX) is on screen. */
+bool x1_debug_in_cutscene_view(void);
 /* The where text in the chosen language, for the panel. */
 void x1_debug_where_text_translated(char *buffer, size_t size);
 

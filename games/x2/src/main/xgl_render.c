@@ -863,6 +863,9 @@ static void xglRenderMove(void) {
             zr_target_capture(frame, X2_FRAME_CAPTURE_SHOWN);
     }
     x2_frame_flip();
+    /* The drawing settings sent with a frame hold the scissor of the whole frame. Without it the rows that a list
+     * window limits its text to (msgWindowDrawLineList) would cut every menu and text of the frames after it. */
+    x2_grResetScissor();
     xglRenderPictureWidth();
     x2_pxyBeginFrame();
 }

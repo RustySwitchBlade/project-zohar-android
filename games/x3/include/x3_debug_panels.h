@@ -29,6 +29,8 @@ void x3_debug_where_text_translated(char *buffer, size_t size);
 bool x3_debug_in_battle(void);
 /* True while an in-game cutscene (the XEV event player) is running. */
 bool x3_debug_in_cutscene(void);
+/* True while an in-engine cutscene (the XEV event player) is on screen. */
+bool x3_debug_in_cutscene_view(void);
 /* Game state view for the script machine detectors (x3_detectors_set_game_view). */
 const X3DetectGameView *x3_debug_detector_game_view(void);
 

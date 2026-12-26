@@ -2686,9 +2686,18 @@ void x3_pxyDrawPartData(void) {
     if (x3_gPxySelectedPartStyle == 6 && !screen_sampled_part(&item, model))
         return;
     if (casters_on) {
+        const PxyPacket *root = batch_root_packet(packet);
         ZrCullBlock cull;
 
-        if (packet->modelHeader->nJointMatrix != 0 && packet->jointMatrices != 0 && packet->modelPosition.w > 0.0f) {
+        if (packet != root && root->modelHeader->nJointMatrix != 0 && root->jointMatrices != 0 &&
+            root->modelPosition.w > 0.0f) {
+            /* Attached child packets keep local/origin modelPosition; use the parent's animated world sphere. */
+            cull.sphere[0] = root->modelPosition.x;
+            cull.sphere[1] = root->modelPosition.y;
+            cull.sphere[2] = root->modelPosition.z;
+            cull.sphere[3] = root->modelPosition.w;
+        } else if (packet->modelHeader->nJointMatrix != 0 && packet->jointMatrices != 0 &&
+                   packet->modelPosition.w > 0.0f) {
             /* Skinned models animate away from bind-pose part->sphere, so use the animated world sphere. */
             cull.sphere[0] = packet->modelPosition.x;
             cull.sphere[1] = packet->modelPosition.y;

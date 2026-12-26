@@ -237,4 +237,5 @@ const ZGameModule x2_game_module = {
     &x2_save_transfer,
     ZGAME_PICTURE_REFLECTIONS | ZGAME_PICTURE_GLOW,
     &x2_achievements,
+    x2_debug_in_cutscene_view,
 };

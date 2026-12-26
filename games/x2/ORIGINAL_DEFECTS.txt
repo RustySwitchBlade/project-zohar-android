@@ -69,6 +69,20 @@ B2  Script images that the script machine stops on for good
     Port: the game does not go on either, but the thread yields every round, so that the window
           stays alive and the stop is reported.
 
+B3  Script calls on map records that do not exist
+    Reported: no run-time site
+    Sites: src/main/uwamono_objx.c (the objx natives, setStepMove, setStepRotate and x2_uwamonoSetTarget),
+          src/main/runtime_uwamono_door.c (x2_uwamonoSetDoorAll, x2_uwamonoSetKowaremonoAll,
+          x2_uwamonoSetCollisionSize, x2_setCollisionScale) and src/main/runtime.c (x2_runtimeSetPlayer,
+          x2_runtimeSetElevator, x2_runtimeSetItai).
+    Original: the lookup of a key that no record has gives -1, and the call reads and writes the
+          record before the table. The success script of the colour block puzzle in the Omega
+          System (place 5110) does this for every destroyed block.
+    Observable: nothing on the console. On the host the bytes there can be taken for the handles of
+          effects, and the game crashes when the puzzle is solved.
+    Port: such a call leaves the records alone. What it does besides them still happens: the range
+          over every record of a kind, and the settings of the player and of the shadows.
+
 # ==============================================================================================
 # Class c: reproduced by default, fixed by an option
 # ==============================================================================================
