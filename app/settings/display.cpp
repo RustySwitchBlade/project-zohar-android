@@ -705,7 +705,7 @@ double steady_share(const DisplayRuntime *d, int step) {
     return steady_part(steady_lines(d, step), steady_lines(d, 0));
 }
 
-/* Has the chosen resolution drawn, within the limit of video.steady_60. */
+/* Has the chosen resolution drawn, within the limit of video.steady_60 and at its step in force. */
 void set_chosen_resolution(DisplayRuntime *d) {
     int value = zcfg_get_int(d->options.resolution);
     if (steady_60(d->options) && value > DISPLAY_RESOLUTION_1080P &&
@@ -713,6 +713,10 @@ void set_chosen_resolution(DisplayRuntime *d) {
         value = DISPLAY_RESOLUTION_1080P;
     int width = 0, height = 0;
     display_resolution_size(value, &width, &height);
+    while (d->steady_step > 0 && steady_lines(d, d->steady_step) == 0)
+        d->steady_step--; /* a picture of few lines has fewer steps */
+    if (d->steady_step > 0)
+        zr_resolution_for_lines(steady_lines(d, d->steady_step), &width, &height);
     zr_context_set_resolution(d->render, width, height);
     if (width > 0)
         zlog_write(d->log, ZLOG_INFO, "internal resolution %s: %d x %d", zcfg_enum_name(d->options.resolution, value),
@@ -832,7 +836,7 @@ DisplayRuntime *display_start(const DisplayOptions &o, ZpWindow *window, ZrConte
         apply_picture(d);
     }
     if (o.steady_60)
-        for (ZcfgOption *option : {o.scale, o.integer_aspect, o.aspect})
+        for (ZcfgOption *option : {o.scale, o.integer_aspect, o.aspect, o.cutscene_aspect})
             if (option)
                 zcfg_on_change(option, apply_shape, d);
     if (o.steady_60)
@@ -1026,6 +1030,13 @@ void display_set_cutscene_active(DisplayRuntime *d, bool active) {
     if (!d || d->stopped || d->cutscene_active == active)
         return;
     d->cutscene_active = active;
-    if (d->options.cutscene_aspect && zcfg_get_int(d->options.cutscene_aspect) != 0)
-        apply_present(d);
+    if (!d->options.cutscene_aspect || zcfg_get_int(d->options.cutscene_aspect) == 0)
+        return;
+    apply_present(d);
+    if (!d->options.resolution || !steady_60(d->options))
+        return;
+    d->steady_settle = 1.5; /* the pictures of the second in which it changes are of both kinds */
+    /* Lines that follow the window: the other shape can be higher or lower in it. */
+    if (zcfg_get_int(d->options.resolution) == DISPLAY_RESOLUTION_WINDOW)
+        set_chosen_resolution(d);
 }

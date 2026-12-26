@@ -25,6 +25,14 @@ What this fork adds to the original:
 - *Steady 60 fps*, a setting that is off by default. It runs the game at 60 fps and, at higher resolutions such as 1080p, lowers the resolution when your phone can't keep up.
 - *Report a problem*, which fills in a bug report with your phone's details and lets you read it before anything is sent
 
+New in 0.4.3-android10:
+
+- Everything from [Project Zohar 0.4.3](https://github.com/OpokXeno/project-zohar/releases/tag/0.4.3), the newest version of the original.
+- Cutscenes can have a shape of their own: **Settings > Display > Cutscene aspect ratio**. For example, play in 16:9 and see the cutscenes in 4:3, as on the PlayStation 2. This is for the scenes the game draws itself, not for movies.
+- Fewer short stops during play, because more of the graphics is prepared when a game starts.
+- Bunnie's glass of carrot juice in Episode I no longer stays floating outside his house.
+- Episode II has several fixes, and in Episodes II and III weapons and mechs cast dynamic shadows too. Nobody has tried these two episodes on Android yet.
+
 New in 0.4.2-android9:
 
 - A disc image inside a `.7z` or `.zip` works as it is. Choose that file, and the app unpacks it while it converts. On a Pixel 8 Pro, a whole disc took about 15 minutes that way.
@@ -68,7 +76,7 @@ Choose **Report a problem** in the app's menu, or press and hold the app's icon 
 
 ## Credits and license
 
-Zohardroid is a fork of [Project Zohar](https://github.com/OpokXeno/project-zohar) 0.4.2. The decompilation and the PC port are the work of the Project Zohar contributors, who had no part in the Android version. Only the Android changes were made here. If you want to play on a computer, get the original.
+Zohardroid is a fork of [Project Zohar](https://github.com/OpokXeno/project-zohar) 0.4.3. The decompilation and the PC port are the work of the Project Zohar contributors, who had no part in the Android version. Only the Android changes were made here. If you want to play on a computer, get the original.
 
 Both are under the MIT License, see [LICENSE](LICENSE). Third-party components keep their own licenses, listed in [licenses/README.md](licenses/README.md).
 

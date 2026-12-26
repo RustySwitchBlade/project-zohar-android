@@ -980,21 +980,21 @@ static void test_character(void) {
         CHECK_INT(entry_count, face != 0 ? 2 : 1);
     }
 
-    /* Chr.setVisible(false) sets flag 8 without pausing motion: the hidden early-out in
-     * JNT_computeMatrix leaves matrix_buffer[0] at the identity (matching PS2, so un-hidden
-     * parented map units such as ST2510's Bunnie drink do not stay floating at the actor's
-     * last world position), while a visible frustum-clipped actor still keeps its world
-     * placement matrix so >30fps interpolation never flashes toward world origin. */
+    /* Chr.setVisible(false) sets flag 8 without pausing motion: the pose of the hidden character stops
+     * early, as that of one out of view does. Both keep their root, so neither the pictures between two
+     * logic frames nor a character that a script shows again after the poses of a logic frame jump to
+     * the world's origin. What a hidden character holds goes by the flags (x1_MAP_drawUnitAt). */
     {
         JntMatrix *root;
 
         actor->flags |= 8u;
         run_frame();
         CHECK_INT(entry_count, 0);
+        CHECK_INT(actor->jointProducer.pending_output & 0x240, 0x240);
         root = (JntMatrix *)actor->jointMatrices;
-        CHECK_NEAR(root[0].elements[3][0], 0.0f, 1e-6);
-        CHECK_NEAR(root[0].elements[3][1], 0.0f, 1e-6);
-        CHECK_NEAR(root[0].elements[3][2], 0.0f, 1e-6);
+        CHECK_NEAR(root[0].elements[3][0], 1.5f, 1e-6);
+        CHECK_NEAR(root[0].elements[3][1], 0.25f, 1e-6);
+        CHECK_NEAR(root[0].elements[3][2], -2.0f, 1e-6);
         actor->flags &= ~8u;
         run_frame();
         CHECK_INT(entry_count, face != 0 ? 2 : 1);

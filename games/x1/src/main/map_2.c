@@ -231,7 +231,17 @@ void x1_MAP_drawUnitAt(MapUnitRecord *unit) {
                 joint[0][3] = homogeneousZero;
                 x1_xglMatrixStackLoad(joint);
             } else {
-                memcpy(root, matrices[0], sizeof(Matrix4));
+                const Actor *holder = unit->parent_peer;
+
+                /* The pose of a hidden character stops early. The console left its root at the identity then, so what
+                 * the character holds went away with it (ST2510: a glass of juice). JNT_computeMatrix keeps the root,
+                 * for a script can show the character again after the poses of a logic frame, in the same picture. */
+                if ((holder->flags & ACTOR_FLAG_HIDDEN) != 0 &&
+                    (holder->jointProducer.pending_output & 0x240) == 0x240) {
+                    x1_xglMatrixUnit(root);
+                } else {
+                    memcpy(root, matrices[0], sizeof(Matrix4));
+                }
                 memcpy(joint, matrices[unit->parentMatrixIndex & MAP_PARENT_MATRIX_MASK], sizeof(Matrix4));
                 homogeneousZero = 0.0f;
                 joint[2][3] = homogeneousZero;

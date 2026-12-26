@@ -64,9 +64,11 @@ enum {
                                        * casts in the shadow maps and receives both */
     ZR_ITEM_NO_SSR = 1 << 7,          /* draws its reflection strip as original without feeding screen-space
                                        * reflections (e.g. stylized anime eye catchlights) */
-    ZR_ITEM_KEEP_SLOPED = 1 << 8      /* non-vertical triangles (world normal within ~63 deg of vertical,
+    ZR_ITEM_KEEP_SLOPED = 1 << 8,     /* non-vertical triangles (world normal within ~63 deg of vertical,
                                        * e.g. sloped glass canopies and water) are kept beyond the original
                                        * guard band, while vertical walls/holograms stay subject to the guard */
+    ZR_ITEM_HELD = 1 << 9             /* of a model that another holds (a weapon): the sphere given for its shadow
+                                       * is its holder's, which it can reach out of (zr_scene_shadow_draw) */
 };
 /* The arrays a block has, as the twin states them. */
 enum {

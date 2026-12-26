@@ -8439,6 +8439,42 @@ int zr_scene_shadow_cull(ZrFrame *f, const ZrCullBlock *block) {
     return scene.shadow.open && block ? shadow_mask(scene.shadow, block->sphere) : 0;
 }
 
+namespace {
+
+/* Widens a sphere to the smallest one that also holds the sphere around a block's box, brought to the world by m. */
+void sphere_hold_box(float sphere[4], const Block &block, const float *m) {
+    float half[3], centre[3], apart[3], far2 = 0.0f;
+    for (int i = 0; i < 3; i++) {
+        centre[i] = m[12 + i];
+        half[i] = 0.5f * (block.local_max[i] - block.local_min[i]);
+    }
+    for (int row = 0; row < 3; row++)
+        for (int i = 0; i < 3; i++)
+            centre[i] += m[row * 4 + i] * 0.5f * (block.local_min[row] + block.local_max[row]);
+    for (int corner = 0; corner < 4; corner++) { /* the other four lie opposite, as far away */
+        const float x = half[0], y = (corner & 1) ? half[1] : -half[1], z = (corner & 2) ? half[2] : -half[2];
+        const float away[3] = {m[0] * x + m[4] * y + m[8] * z, m[1] * x + m[5] * y + m[9] * z,
+                               m[2] * x + m[6] * y + m[10] * z};
+        far2 = std::max(far2, dot3f(away, away));
+    }
+    for (int i = 0; i < 3; i++)
+        apart[i] = centre[i] - sphere[i];
+    const float distance = std::sqrt(dot3f(apart, apart)), radius = std::sqrt(far2);
+    if (distance + radius <= sphere[3])
+        return;
+    if (distance + sphere[3] <= radius) {
+        std::copy(centre, centre + 3, sphere);
+        sphere[3] = radius;
+        return;
+    }
+    const float both = 0.5f * (distance + sphere[3] + radius);
+    for (int i = 0; i < 3; i++)
+        sphere[i] += apart[i] * ((both - sphere[3]) / distance);
+    sphere[3] = both;
+}
+
+} // namespace
+
 void zr_scene_shadow_draw(ZrFrame *f, const ZrDrawItem *item, const float sphere[4]) {
     Scene &scene = *scene_of(f);
     Scene::ShadowPass &sp = scene.shadow;
@@ -8464,13 +8500,15 @@ void zr_scene_shadow_draw(ZrFrame *f, const ZrDrawItem *item, const float sphere
     /* Episode I's sphere of a rigid part leaves the scale of its matrix out. Where the spheres only pick the cascades that
      * takes nothing away; where they bound the shadows (sp.trim, windowed) a part drawn larger needs it. No further than
      * the corners of the part's own box: the spheres of Episodes II and III hold the scale already. */
+    const float *const own_sphere = sphere;
     const float own_radius = std::fabs(sphere[3]);
     float scaled[4];
     if (sp.trim || (sp.out && sp.out->windowed)) {
         const float *m = item->world_matrix ? item->world_matrix : item->part_matrix;
         const bool jointed = item->bone_matrices && (block.info.arrays & ZR_ARRAY_SKIN) != 0;
+        const bool held = (item->flags & ZR_ITEM_HELD) != 0;
         float scale = 1.0f;
-        for (int row = 0; m && !jointed && row < 3; row++)
+        for (int row = 0; m && !jointed && !held && row < 3; row++)
             scale = std::max(scale, std::sqrt(dot3f(m + row * 4, m + row * 4)));
         std::copy(sphere, sphere + 4, scaled);
         scaled[3] = own_radius * scale;
@@ -8487,6 +8525,9 @@ void zr_scene_shadow_draw(ZrFrame *f, const ZrDrawItem *item, const float sphere
             }
             scaled[3] = std::max(own_radius, std::min(scaled[3], std::sqrt(far2)));
         }
+        /* The end of a weapon that reaches out of its holder's sphere would be cut off as well. */
+        if (held && m && block.bounds_valid)
+            sphere_hold_box(scaled, block, m);
         sphere = scaled;
     }
     const int mask = shadow_mask(sp, sphere);
@@ -8604,16 +8645,17 @@ void zr_scene_shadow_draw(ZrFrame *f, const ZrDrawItem *item, const float sphere
     record.owner = shadow_owner_number(sp, item->owner);
     if (item->owner != 0 && record.owner == 0 && sp.owners.size() < 0xFFFFFFu) {
         sp.owners.push_back(item->owner);
-        sp.owner_bounds.push_back({sphere[0], sphere[1], sphere[2], sphere[0], sphere[1], sphere[2]});
+        sp.owner_bounds.push_back(
+            {own_sphere[0], own_sphere[1], own_sphere[2], own_sphere[0], own_sphere[1], own_sphere[2]});
         record.owner = static_cast<uint32_t>(sp.owners.size());
     }
     if (record.owner != 0) {
         if (record.owner > out.max_owner)
             out.max_owner = record.owner;
         std::array<float, 6> &box = sp.owner_bounds[record.owner - 1];
-        for (int i = 0; i < 3; i++) {
-            box[i] = std::min(box[i], sphere[i] - own_radius);
-            box[3 + i] = std::max(box[3 + i], sphere[i] + own_radius);
+        for (int i = 0; i < 3; i++) { /* the ground it stands on (zr_scene_shadow_end): by the spheres as given */
+            box[i] = std::min(box[i], own_sphere[i] - own_radius);
+            box[3 + i] = std::max(box[3 + i], own_sphere[i] + own_radius);
         }
     }
     const uint32_t item_index = static_cast<uint32_t>(out.items.size());

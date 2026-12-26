@@ -23,6 +23,7 @@
  * there and the test was skipped. */
 #include "main/game_loop_state.h"
 #include "main/act_1.h"
+#include "main/exm_2.h"
 #include "main/sc_get.h"
 #include "ov01/m_cam.h"
 #include "main/sef.h"
@@ -59,6 +60,7 @@ void x1_sefHitEffect(void);
 int x1_sefCheckLoad(void);
 int x1_sefIsFinishEffect(int effect_no);
 void *x1_sefGetLineAdr(int line_index);
+void x1_sefGetParentMatrix(SchedulerState *scheduler, int index, Matrix4 *matrix);
 int x1_sefLerpVector(const SefKey5 *keys, void *state_data);
 
 #define PACK_PATH X1_TEST_MAIN_PACK
@@ -1290,6 +1292,37 @@ STAND_IN void x1_xglStudioEntry(void *argument) {
         x1_xglSleep();
 }
 
+/* An effect on a map unit that a character holds: the root matrix of the character times its joint's. On a hidden
+ * character whose pose stopped early the root counts as the identity, as in x1_MAP_drawUnitAt: the effect goes
+ * away with the unit. */
+static void test_held_unit(void) {
+    static SchedulerState scheduler;
+    static MapUnitRecord unit;
+    static Actor holder;
+    static Matrix4 joints[2];
+    Matrix4 place;
+    int i;
+
+    for (i = 0; i < 2; i++)
+        joints[i][0][0] = joints[i][1][1] = joints[i][2][2] = joints[i][3][3] = 1.0f;
+    joints[0][3][2] = 1000.0f;
+    joints[1][3][0] = 100.0f;
+    holder.jointMatrices = joints;
+    unit.position.y = 4.0f;
+    unit.scale.x = unit.scale.y = unit.scale.z = unit.scale.w = 1.0f;
+    unit.parent_peer = &holder;
+    unit.parentMatrixIndex = 1;
+    scheduler.flags = 2;
+    scheduler.casterUnit = &unit;
+    for (i = 0; i < 4; i++) {
+        holder.flags = (i & 1) ? ACTOR_FLAG_HIDDEN : 0;
+        holder.jointProducer.pending_output = (i & 2) ? 0x244 : 0;
+        x1_sefGetParentMatrix(&scheduler, 0, &place);
+        CHECK(place[3][0] == 100.0f && place[3][1] == 4.0f);
+        CHECK(place[3][2] == (i == 3 ? 0.0f : 1000.0f));
+    }
+}
+
 void x1_ControlEntry(void *argument) {
     X1SmInfo start;
     X1SmInfo end;
@@ -1306,6 +1339,7 @@ void x1_ControlEntry(void *argument) {
     x1_smGetInfo(&start);
     test_field();
     test_battle();
+    test_held_unit();
 
     /* The effect pool holds the common pack and the battle image only. */
     x1_sresFreeReloaderMemory(0);

@@ -5762,6 +5762,8 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                 rgb.color_mask = ZR_COLOR_MASK_RGB;
                 enqueue(rgb, true);
                 for (int k = 0; k < set_count; k++) {
+                    if (sets[k] != post_set)
+                        continue;
                     ZrGpuPipelineDesc mo = state;
                     mo.outputs = static_cast<uint8_t>(sets[k]);
                     mo.output_write = 0;
@@ -6296,8 +6298,6 @@ int zr_gpu_warm_draw_programs(ZrGpuDevice *d, const ZrGpuWarmDesc *desc, bool (*
                     for (int k = 0; k < plan.count; k++) {
                         const ZrGpuPipelineDesc adesc = above_part_desc(keyed, plan, k);
                         queue_spec(adesc, &plan.draws[k], k + 1, true);
-                        if (keyed.view == ZR_GPU_VIEW_NONE)
-                            queue_spec(adesc, &plan.draws[k], k + 1, false);
                     }
                     if (keyed.color_format != 0 && keyed.blend_enable && (keyed.color_mask & ZR_COLOR_MASK_RGB) != 0) {
                         WGPUBlendState bs = {};

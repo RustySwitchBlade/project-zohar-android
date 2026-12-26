@@ -495,7 +495,7 @@
 "settings.video.aspect.choice.21:9" = "21:9"
 "settings.video.aspect.choice.32:9" = "32:9"
 "settings.video.cutscene_aspect.label" = "Relación de aspecto en cinemáticas"
-"settings.video.cutscene_aspect" = "La forma de la imagen durante las cinemáticas con motor del juego.\n- Igual que el general: sigue el ajuste principal de relación de aspecto.\n- 4:3, 16:10, 16:9, 21:9, 32:9: cambia las cinemáticas in-engine a esa proporción (útil para conservar el encuadre original 4:3). Las películas prerrenderizadas siempre se mantienen en 4:3."
+"settings.video.cutscene_aspect" = "La forma de la imagen durante las cinemáticas con motor del juego.\n- Igual que el general: sigue el ajuste principal de relación de aspecto.\n- 4:3, 16:10, 16:9, 21:9, 32:9: solo en las cinemáticas in-engine (útil para conservar el encuadre original 4:3). Las películas prerrenderizadas siempre se mantienen en 4:3."
 "settings.video.cutscene_aspect.choice.match" = "igual que el general"
 "settings.video.cutscene_aspect.choice.4:3" = "4:3"
 "settings.video.cutscene_aspect.choice.16:10" = "16:10"

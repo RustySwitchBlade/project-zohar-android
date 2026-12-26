@@ -1372,6 +1372,18 @@ static void test_units(void) {
         x1_MAP_drawUnitAt(unit);
         CHECK_NEAR(calls[at].matrix[3][0], 303.0f, 1e-4);
         CHECK_NEAR(calls[at].matrix[3][2], 1005.0f, 1e-3);
+        /* On a hidden actor whose pose stopped early the root counts as the identity: the unit goes away with
+         * its holder. Shown again before the next pose, or hidden after this one, the two stay where they are. */
+        for (i = 0; i < 4; i++) {
+            actor->flags = (i & 1) ? ACTOR_FLAG_HIDDEN : 0;
+            actor->jointProducer.pending_output = (i & 2) ? 0x244 : 0;
+            call_count = 0;
+            x1_MAP_drawUnitAt(unit);
+            CHECK_NEAR(calls[at].matrix[3][0], 303.0f, 1e-4);
+            CHECK_NEAR(calls[at].matrix[3][2], i == 3 ? 5.0f : 1005.0f, 1e-3);
+        }
+        actor->flags = 0;
+        actor->jointProducer.pending_output = 0;
         unit->parent_peer = 0;
         unit->parentMatrixIndex = 0;
         free(joints);

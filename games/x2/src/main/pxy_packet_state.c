@@ -2504,6 +2504,7 @@ void x2_pxyDrawPartData(void) {
             cull.sphere[1] = root->center.y;
             cull.sphere[2] = root->center.z;
             cull.sphere[3] = root->center.w;
+            item.flags |= ZR_ITEM_HELD;
         } else if (packet->header->nJointMatrix != 0 && packet->matrixTable != 0 && packet->center.w > 0.0f) {
             /* Skinned models animate away from bind-pose part->sphere, so use the animated world sphere. */
             cull.sphere[0] = packet->center.x;

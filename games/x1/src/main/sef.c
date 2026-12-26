@@ -3181,7 +3181,13 @@ void x1_sefGetParentMatrix(SchedulerState *scheduler, int index, Matrix4 *matrix
                     selected[0][3] = selected[1][3] = selected[2][3] = 0.0f;
                     x1_xglMatrixStackLoad(selected);
                 } else {
-                    QuadwordCopyMatrixT0(base, accessory[0]);
+                    /* The effects on what a hidden character holds go away with it (x1_MAP_drawUnitAt). */
+                    if ((child->flags & ACTOR_FLAG_HIDDEN) != 0 &&
+                        (child->jointProducer.pending_output & 0x240) == 0x240) {
+                        x1_xglMatrixUnit(base);
+                    } else {
+                        QuadwordCopyMatrixT0(base, accessory[0]);
+                    }
                     QuadwordCopyMatrixT0(selected, accessory[matrixIndex & 0x7fff]);
                     base[0][3] = base[1][3] = base[2][3] = selected[0][3] = selected[1][3] = selected[2][3] = 0.0f;
                     x1_xglMatrixStackLoad(base);

@@ -496,7 +496,7 @@
 "settings.video.aspect.choice.21:9" = "21:9"
 "settings.video.aspect.choice.32:9" = "32:9"
 "settings.video.cutscene_aspect.label" = "Cutscene aspect ratio"
-"settings.video.cutscene_aspect" = "The shape of the picture during in-engine cutscenes.\n- Same as aspect ratio: follows the main aspect ratio setting.\n- 4:3, 16:10, 16:9, 21:9, 32:9: switches in-engine cutscenes to that ratio (useful to preserve original 4:3 framing). Pre-rendered movies always stay 4:3."
+"settings.video.cutscene_aspect" = "The shape of the picture during in-engine cutscenes.\n- Same as aspect ratio: follows the main aspect ratio setting.\n- 4:3, 16:10, 16:9, 21:9, 32:9: used for in-engine cutscenes instead (useful to preserve original 4:3 framing). Pre-rendered movies always stay 4:3."
 "settings.video.cutscene_aspect.choice.match" = "same as aspect ratio"
 "settings.video.cutscene_aspect.choice.4:3" = "4:3"
 "settings.video.cutscene_aspect.choice.16:10" = "16:10"

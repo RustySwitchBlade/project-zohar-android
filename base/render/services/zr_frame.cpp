@@ -604,7 +604,10 @@ void picture_rect(const ZrContext *c, const ZrPresentOptions &options, int *x, i
 /* The present description for the options and the line blend of the frame on screen. */
 void present_desc(const ZrContext *c, const ZrPresentOptions &options, ZrGpuPresentDesc *desc) {
     *desc = {};
-    picture_rect(c, options, &desc->dest_x, &desc->dest_y, &desc->dest_w, &desc->dest_h);
+    /* The picture on screen may have been begun before a change of the shape: it is shown in its own. */
+    ZrPresentOptions shown = options;
+    shown.picture_width = c->space_width;
+    picture_rect(c, shown, &desc->dest_x, &desc->dest_y, &desc->dest_w, &desc->dest_h);
     desc->filter = options.filter;
     if (c->shown_has_movie) {
         const int fmv_filter = c->present_fmv_filter.load(std::memory_order_relaxed);
